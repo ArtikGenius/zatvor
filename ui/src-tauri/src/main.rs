@@ -1,0 +1,311 @@
+//! zatvor-ui: the tray popup and the panel. The Rust core is the only UI code
+//! that talks to zatvord; the page calls the commands below and gets API
+//! bodies and daemon:* events, never the token (ADR 0009).
+//!
+//! Flags: --safe (passed on to a zatvord it starts), --data-dir <base>
+//! (the daemon's data directory), --autostart (started at login: exits when
+//! the settings say startAtLogin false, and opens no window).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod daemon;
+mod icon;
+mod place;
+mod tray;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::Value;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
+
+use api::{error, BAD_REQUEST, BODY_TOO_LARGE, FILE_UNREADABLE, INTERNAL};
+use daemon::{Daemon, Sink};
+
+/// The largest file pick_file reads.
+const MAX_PICK: u64 = 1 << 20;
+
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    safe: bool,
+    autostart: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
+    let mut a = Args::default();
+    while let Some(s) = it.next() {
+        match s.as_str() {
+            "--safe" => a.safe = true,
+            "--autostart" => a.autostart = true,
+            "--data-dir" => a.data_dir = it.next().map(PathBuf::from),
+            _ => {
+                if let Some(d) = s.strip_prefix("--data-dir=") {
+                    a.data_dir = Some(PathBuf::from(d));
+                }
+            }
+        }
+    }
+    a
+}
+
+type Core = Arc<Daemon>;
+
+/// Runs blocking work (HTTP, dialogs, files) off the async runtime's threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, Value> + Send + 'static) -> Result<T, Value> {
+    tauri::async_runtime::spawn_blocking(f).await.unwrap_or_else(|_| Err(error(INTERNAL, "the task failed")))
+}
+
+/// GET /v1/<path>: the API's body, or its {code, message}.
+#[tauri::command]
+async fn api_get(core: State<'_, Core>, path: String) -> Result<Value, Value> {
+    let d = core.inner().clone();
+    blocking(move || d.call("GET", &path, None)).await
+}
+
+/// POST, PUT, PATCH or DELETE /v1/<path> with an optional JSON body.
+#[tauri::command]
+async fn api_send(
+    app: AppHandle,
+    core: State<'_, Core>,
+    method: String,
+    path: String,
+    body: Option<Value>,
+) -> Result<Value, Value> {
+    if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        return Err(error(BAD_REQUEST, "bad method"));
+    }
+    let d = core.inner().clone();
+    let settings = method == "PUT" && path == "settings";
+    let res = blocking(move || d.call(&method, &path, body.as_ref())).await;
+    if let (true, Ok(saved)) = (settings, &res) {
+        tray::set_lang(&app, saved["ui"]["lang"].as_str().unwrap_or(""));
+    }
+    res
+}
+
+/// Starts zatvord if it is not running (the page's "Start" button) and
+/// returns its status.
+#[tauri::command]
+async fn start_daemon(core: State<'_, Core>) -> Result<Value, Value> {
+    let d = core.inner().clone();
+    blocking(move || {
+        d.ensure()?;
+        d.call("GET", "status", None)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_panel(app: AppHandle) -> Result<(), Value> {
+    show_panel(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_popup(app: AppHandle) {
+    tray::hide_popup(&app);
+}
+
+/// Asks where to save the diagnostics zip and streams GET /v1/diag there.
+/// Returns the path, or null when the user cancelled.
+#[tauri::command]
+async fn save_diag(app: AppHandle, core: State<'_, Core>) -> Result<Option<String>, Value> {
+    let d = core.inner().clone();
+    blocking(move || {
+        let Some(dest) = app
+            .dialog()
+            .file()
+            .set_file_name("zatvor-diagnostics.zip")
+            .add_filter("Zip", &["zip"])
+            .blocking_save_file()
+            .and_then(|p| p.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        d.download("diag", &dest)?;
+        Ok(Some(dest.display().to_string()))
+    })
+    .await
+}
+
+/// The text of a file the user picks (≤ 1 MiB), for import; null when the
+/// user cancelled.
+#[tauri::command]
+async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
+    blocking(move || {
+        let Some(path) = app.dialog().file().blocking_pick_file().and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        read_text(&path).map(Some)
+    })
+    .await
+}
+
+fn read_text(path: &std::path::Path) -> Result<String, Value> {
+    let unreadable = || error(FILE_UNREADABLE, "could not read the file");
+    let mut buf = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(MAX_PICK + 1).read_to_end(&mut buf)).map_err(|_| unreadable())?;
+    if buf.len() as u64 > MAX_PICK {
+        return Err(error(BODY_TOO_LARGE, "the file is larger than 1 MiB"));
+    }
+    let text = String::from_utf8(buf).map_err(|_| unreadable())?;
+    Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+}
+
+/// Asks the daemon to quit (it reverts what it changed), then exits.
+#[tauri::command]
+async fn quit(app: AppHandle, core: State<'_, Core>) -> Result<(), Value> {
+    let d = core.inner().clone();
+    let _ = blocking(move || d.call("POST", "quit", None)).await;
+    app.exit(0);
+    Ok(())
+}
+
+/// The tray menu's Quit.
+pub fn quit_app(app: &AppHandle) {
+    let (app, d) = (app.clone(), app.state::<Core>().inner().clone());
+    std::thread::spawn(move || {
+        let _ = d.call("POST", "quit", None);
+        app.exit(0);
+    });
+}
+
+/// Shows the panel window, creating it on first use; hides the popup.
+pub fn show_panel(app: &AppHandle) {
+    tray::hide_popup(app);
+    if let Some(w) = app.get_webview_window("panel") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
+        .title("Zatvor")
+        .inner_size(1040.0, 720.0)
+        .min_inner_size(960.0, 640.0)
+        .build();
+}
+
+/// Forwards the daemon's events to the page and the tray.
+struct AppSink(AppHandle);
+
+impl Sink for AppSink {
+    fn emit(&self, event: &str, data: Value) {
+        match event {
+            "daemon:state" => {
+                let phase = icon::Phase::from_api(data["phase"].as_str().unwrap_or(""));
+                tray::show_state(&self.0, Some((phase, data["country"].as_str().unwrap_or(""))));
+            }
+            "daemon:down" => tray::show_state(&self.0, None),
+            _ => {}
+        }
+        let _ = self.0.emit(event, data);
+    }
+
+    fn show(&self) {
+        show_panel(&self.0);
+    }
+}
+
+/// Starts the daemon if needed, applies --autostart and the tray language,
+/// then follows the event stream for the rest of the run.
+fn run_core(app: AppHandle, d: Core, args: Args) {
+    if let Ok((_, spawned)) = d.ensure() {
+        if let Ok(settings) = d.call("GET", "settings", None) {
+            if args.autostart && settings["startAtLogin"] == Value::Bool(false) {
+                // Started only to read the setting: stop it again.
+                if spawned {
+                    let _ = d.call("POST", "quit", None);
+                }
+                app.exit(0);
+                return;
+            }
+            tray::set_lang(&app, settings["ui"]["lang"].as_str().unwrap_or(""));
+        }
+    }
+    if !args.autostart {
+        show_panel(&app);
+    }
+    d.watch(&AppSink(app), &std::thread::sleep);
+}
+
+fn main() {
+    let args = parse_args(std::env::args().skip(1));
+    let base = args
+        .data_dir
+        .clone()
+        .or_else(|| daemon::default_base(std::env::consts::OS, |k| std::env::var_os(k)))
+        .unwrap_or_default();
+    let core: Core = Arc::new(Daemon::new(daemon::run_dir(&base), daemon::spawner(args.safe, args.data_dir.clone())));
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_panel(app)))
+        .plugin(tauri_plugin_dialog::init())
+        .manage(core.clone())
+        .manage(tray::Tray::default())
+        .invoke_handler(tauri::generate_handler![
+            api_get,
+            api_send,
+            start_daemon,
+            open_panel,
+            hide_popup,
+            save_diag,
+            pick_file,
+            quit
+        ])
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            tray::create_popup(app.handle())?;
+            tray::build(app.handle())?;
+            let h = app.handle().clone();
+            std::thread::spawn(move || run_core(h, core, args));
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("tauri build");
+    app.run(|_, ev| {
+        // Closing the panel must not end the app: it lives in the tray.
+        if let RunEvent::ExitRequested { code: None, api, .. } = ev {
+            api.prevent_exit();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Args {
+        parse_args(s.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn flags() {
+        assert_eq!(args(&[]), Args::default());
+        assert_eq!(
+            args(&["--safe", "--autostart", "--data-dir", "/d"]),
+            Args { safe: true, autostart: true, data_dir: Some("/d".into()) }
+        );
+        assert_eq!(args(&["--data-dir=/e", "--junk"]).data_dir, Some("/e".into()));
+    }
+
+    #[test]
+    fn picked_file_text() {
+        let dir = api::fake::tempdir("pick");
+        let p = dir.join("a.txt");
+        std::fs::write(&p, "\u{feff}vless://x").unwrap();
+        assert_eq!(read_text(&p).unwrap(), "vless://x");
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_text(&p).unwrap_err()["code"], FILE_UNREADABLE);
+        std::fs::write(&p, vec![b'a'; (MAX_PICK + 1) as usize]).unwrap();
+        assert_eq!(read_text(&p).unwrap_err()["code"], BODY_TOO_LARGE);
+        std::fs::write(&p, vec![b'a'; MAX_PICK as usize]).unwrap();
+        assert_eq!(read_text(&p).unwrap().len(), MAX_PICK as usize);
+        assert_eq!(read_text(&dir.join("none")).unwrap_err()["code"], FILE_UNREADABLE);
+    }
+}

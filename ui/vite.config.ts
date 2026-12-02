@@ -1,0 +1,21 @@
+import { resolve } from "node:path";
+import { defineConfig } from "vite";
+
+// Three pages: index (a fallback that only names the app), the tray popup and
+// the panel. Tauri loads popup.html and panel.html into their own windows.
+export default defineConfig({
+  clearScreen: false,
+  server: { port: 5173, strictPort: true, host: "localhost" },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    target: "es2022",
+    rollupOptions: {
+      input: {
+        index: resolve(import.meta.dirname, "index.html"),
+        popup: resolve(import.meta.dirname, "popup.html"),
+        panel: resolve(import.meta.dirname, "panel.html"),
+      },
+    },
+  },
+});

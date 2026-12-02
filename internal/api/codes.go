@@ -20,11 +20,13 @@ const (
 	CodeLatencyTimeout = "latency_timeout"
 )
 
-// UI-only codes: the page raises them itself when it cannot reach the
-// daemon; no route returns them.
+// UI-only codes: the UI raises them itself when it cannot reach the daemon
+// or cannot read or write a file the user picked; no route returns them.
 const (
 	CodeDaemonUnreachable = "daemon_unreachable"
 	CodeDaemonNotRunning  = "daemon_not_running"
+	CodeFileUnreadable    = "file_unreadable"
+	CodeFileUnwritable    = "file_unwritable"
 )
 
 // Codes is every code a client can meet: the API's own, the engine's (as
@@ -37,7 +39,7 @@ func Codes() []string {
 	cs := []string{
 		CodeForbidden, CodeBadRequest, CodeNotFound, CodeBodyTooLarge, CodeSettingsEmpty,
 		CodeInternal, CodeShuttingDown, CodeBusy, CodeLatencyFailed, CodeLatencyTimeout,
-		CodeDaemonUnreachable, CodeDaemonNotRunning,
+		CodeDaemonUnreachable, CodeDaemonNotRunning, CodeFileUnreadable, CodeFileUnwritable,
 
 		engine.CodeCanceled, engine.CodeSuperseded, engine.CodePortsUnavailable, engine.CodeBuildFailed,
 		engine.CodeGeoPrepareFailed, engine.CodeGeoMissingTag, engine.CodeConfigInvalid,

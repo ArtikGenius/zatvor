@@ -66,6 +66,25 @@ Onest typeface (SIL Open Font License 1.1)
   latin subsets) taken from the npm package @fontsource-variable/onest 5.3.1;
   bundled in proto/ui/shared/fonts with its licence (OFL.txt). Used by the UI.
 
+zatvor-ui (ui/src-tauri) Rust crates, compiled into zatvor-ui with their own
+dependencies (ui/src-tauri/Cargo.lock), among them the unmodified MPL-2.0
+crates cssparser, selectors, dtoa-short and option-ext:
+  Tauri 2 (Apache-2.0 OR MIT)  https://github.com/tauri-apps/tauri
+    tauri 2.12.7, tauri-build 2.7.6
+  tauri-plugin-single-instance 2.5.5, tauri-plugin-dialog 2.8.4 (Apache-2.0 OR MIT)
+    https://github.com/tauri-apps/plugins-workspace
+  ureq 3.5.2 (MIT OR Apache-2.0)  https://github.com/algesten/ureq
+  sys-locale 0.3.2 (MIT OR Apache-2.0)  https://github.com/1Password/sys-locale
+  serde 1.0.229, serde_json 1.0.154 (MIT OR Apache-2.0)  https://github.com/serde-rs
+  libc 0.2.191 (MIT OR Apache-2.0)  https://github.com/rust-lang/libc
+  windows 0.62.2, windows-sys 0.61.2 (MIT OR Apache-2.0)
+    https://github.com/microsoft/windows-rs
+  webview2-com 0.39.1 (MIT)  https://github.com/wravery/webview2-rs
+  rfd 0.17.2 (MIT), through tauri-plugin-dialog  https://github.com/PolyMeilex/rfd
+
+zatvor-ui build tools (npm, ui/package-lock.json; not shipped):
+  @tauri-apps/cli 2.12.6 (Apache-2.0 OR MIT), vite 8.3.8 (MIT).
+
 Prototype-only components (proto/ui, stage 0c; ADR 0005 picks one of them
 for zatvor-ui):
 

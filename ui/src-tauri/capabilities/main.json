@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The popup and the panel listen to the core's daemon:* events. Every other call goes through the app's own commands.",
+  "windows": ["popup", "panel"],
+  "permissions": ["core:event:default"]
+}
