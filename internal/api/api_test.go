@@ -49,6 +49,8 @@ type fakeBackend struct {
 	added     [2]string
 	updated   string
 	removed   string
+	edited    string
+	edit      subsvc.EditRequest
 	devtools  *bool
 	force     *bool
 	shows     int
@@ -163,6 +165,16 @@ func (f *fakeBackend) UpdateSubscription(_ context.Context, id string) (profile.
 		return profile.Diff{}, f.err
 	}
 	return profile.Diff{Changed: []string{"p1"}}, nil
+}
+
+func (f *fakeBackend) EditSubscription(id string, e subsvc.EditRequest) (profile.Subscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.edited, f.edit = id, e
+	if f.err != nil {
+		return profile.Subscription{}, f.err
+	}
+	return profile.Subscription{ID: id, URL: "sub.example.com", HappHint: true}, nil
 }
 
 func (f *fakeBackend) RemoveSubscription(id string) error {
@@ -758,7 +770,7 @@ func TestRoutesReachBackend(t *testing.T) {
 	check("DELETE", "/v1/subscriptions/s8", "", `{"ok":true}`)
 	check("POST", "/v1/devtools", `{"on":true}`, `{"targets":[{"name":"claude","path":"/x/settings.json","state":"on"}]}`)
 	check("PUT", "/v1/settings", `{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"logLevel":"info"}`,
-		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0}`)
+		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":""}}`)
 	check("POST", "/v1/show", "", `{"ok":true}`)
 	if f.connected != "p1" || f.updated != "s7" || f.removed != "s8" || f.devtools == nil || !*f.devtools ||
 		f.force == nil || *f.force || f.shows != 1 || f.set.LogLevel != "info" {
@@ -999,5 +1011,61 @@ func TestRepublishRewritesFiles(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(e.dirs.Run, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s there after Stop (%v)", name, err)
 		}
+	}
+}
+
+func TestEditUnknownField(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	for _, body := range []string{`{"url":"https://secret.example/x"}`, `{"ua":"X","extra":1}`, `{"routing":{"kind":"preset","preset":"all-proxy","x":1}}`, `[]`} {
+		code, resp := e.req("PATCH", "/v1/subscriptions/s1", body, nil)
+		if code != 400 || !strings.Contains(resp, `"code":"bad_request"`) {
+			t.Errorf("%s: %d %s", body, code, resp)
+		}
+		if strings.Contains(resp, "secret.example") {
+			t.Errorf("response echoes the URL: %s", resp)
+		}
+	}
+	if f.edited != "" {
+		t.Fatal("backend was called")
+	}
+	for _, body := range []string{`{"routing":{"kind":"nope"}}`, `{"routing":{"kind":"preset","preset":"x"}}`, `{"routing":{"kind":"happ","preset":"all-proxy"}}`} {
+		if code, resp := e.req("PATCH", "/v1/subscriptions/s1", body, nil); code != 400 {
+			t.Errorf("%s: %d %s", body, code, resp)
+		}
+	}
+}
+
+func TestEditSubscriptionRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("PATCH", "/v1/subscriptions/s1", `{"ua":"X/1","sendDevice":false,"routing":{"kind":"preset","preset":"all-except-ru"}}`, nil)
+	if code != 200 || !strings.Contains(body, `"happHint":true`) || !strings.Contains(body, `"subscription"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	if f.edited != "s1" || *f.edit.UA != "X/1" || *f.edit.SendDevice || f.edit.Routing.Preset != profile.PresetAllExceptRU {
+		t.Fatalf("%+v", f.edit)
+	}
+	f.setErr(&subsvc.Error{Code: "no_happ_routing", Message: "no Happ routing profile is imported for the subscription"})
+	code, body = e.req("PATCH", "/v1/subscriptions/s1", `{"routing":{"kind":"happ"}}`, nil)
+	if code != 422 || !strings.Contains(body, `"code":"no_happ_routing"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestGetSettingsNoSecrets(t *testing.T) {
+	f := newFake()
+	f.set.UI = settings.UIPrefs{Lang: "ru", Theme: "dark"}
+	e := startServer(t, f)
+	code, body := e.req("GET", "/v1/settings", "", nil)
+	if code != 200 {
+		t.Fatalf("%d %s", code, body)
+	}
+	want, _ := json.Marshal(f.set)
+	if strings.TrimSpace(body) != string(want) {
+		t.Fatalf("body %s, want %s", body, want)
+	}
+	if strings.Contains(body, e.token) {
+		t.Fatal("token in settings")
 	}
 }

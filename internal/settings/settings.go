@@ -17,7 +17,7 @@ import (
 )
 
 // CurrentVersion is the file format version this build reads and writes.
-const CurrentVersion = 1
+const CurrentVersion = 2
 
 // Settings are the persisted daemon settings.
 type Settings struct {
@@ -32,6 +32,18 @@ type Settings struct {
 	// separate from every Xray port. 0, also a file without the field, means
 	// none persisted.
 	LocalAPIPort int `json:"localApiPort"`
+	// StartAtLogin starts the UI with the user's session (v2).
+	StartAtLogin bool `json:"startAtLogin"`
+	// UI holds the UI's preferences (v2).
+	UI UIPrefs `json:"ui"`
+}
+
+// UIPrefs are the UI's own preferences.
+type UIPrefs struct {
+	// Lang is "" (follow the system), "ru" or "en".
+	Lang string `json:"lang"`
+	// Theme is "system", "light" or "dark".
+	Theme string `json:"theme"`
 }
 
 // Errors for errors.Is. Messages never hold file contents.
@@ -47,7 +59,7 @@ var (
 
 // Defaults are the settings used when no file exists.
 func Defaults() Settings {
-	return Settings{Version: CurrentVersion, LogLevel: "warning"}
+	return Settings{Version: CurrentVersion, LogLevel: "warning", StartAtLogin: true, UI: UIPrefs{Theme: "system"}}
 }
 
 // afterTemp is a test hook run after the temp file is written, before the
@@ -77,6 +89,12 @@ func parse(data []byte) (Settings, error) {
 		return Settings{}, fmt.Errorf("%w: version %d", ErrNewerVersion, s.Version)
 	case s.Version < 1:
 		return Settings{}, fmt.Errorf("%w: missing version", ErrCorrupt)
+	}
+	if s.Version < CurrentVersion {
+		// v1 -> v2: the fields v2 added get their defaults.
+		s.Version = CurrentVersion
+		s.StartAtLogin = true
+		s.UI.Theme = "system"
 	}
 	return s, nil
 }

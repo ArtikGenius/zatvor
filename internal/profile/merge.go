@@ -54,6 +54,7 @@ func Apply(old Subscription, res subfetch.Result, now time.Time) (Subscription, 
 		sub.Title = res.Info.Title
 	}
 	sub.LastGood = now
+	sub.HappHint = len(res.Body.Nodes) > 0 && res.Info.HappLike && !subfetch.IsHappUA(old.UA)
 	// The routing header applies to links only; JSON subscriptions keep the
 	// previous value untouched (spec 5.4 B4).
 	if len(res.Body.Nodes) > 0 {
@@ -125,9 +126,16 @@ func providerRouting(res subfetch.Result, prev *happ.Profile) *happ.Profile {
 	return &p
 }
 
-// defaultSource: a new link profile follows the provider's routing when the
+// defaultSource: the subscription's own choice when set; else a new link profile follows the provider's routing when the
 // subscription has one; everything else starts as proxy-all.
 func defaultSource(sub Subscription, p Profile) Source {
+	if sub.Routing != nil {
+		src := *sub.Routing
+		if src.Kind == SourceHapp {
+			src.Happ = sub.HappRouting
+		}
+		return src
+	}
 	if p.Node != nil && sub.ProviderRouting != nil {
 		return Source{Kind: SourceProvider}
 	}

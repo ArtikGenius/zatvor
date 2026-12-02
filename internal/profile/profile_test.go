@@ -263,3 +263,48 @@ func TestRoutingHeaderDecodeErrorKeepsOld(t *testing.T) {
 		t.Fatal("absent header must clear")
 	}
 }
+
+func TestSubscriptionRoutingAppliesToNewProfiles(t *testing.T) {
+	old := baseSub()
+	old.Routing = &Source{Kind: SourcePreset, Preset: PresetAllExceptRU}
+	got, _, err := Apply(old, linksResult(node("a.example.com", 443, "A")), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src := got.Profiles[0].RoutingSource; src.Kind != SourcePreset || src.Preset != PresetAllExceptRU {
+		t.Fatalf("new profile source = %+v", src)
+	}
+	// An existing profile keeps its own source.
+	got.Profiles[0].RoutingSource = Source{Kind: SourcePreset, Preset: PresetSelectedOnly}
+	again, _, err := Apply(got, linksResult(node("a.example.com", 443, "A"), node("b.example.com", 443, "B")), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Profiles[0].RoutingSource.Preset != PresetSelectedOnly || again.Profiles[1].RoutingSource.Preset != PresetAllExceptRU {
+		t.Fatalf("sources = %+v / %+v", again.Profiles[0].RoutingSource, again.Profiles[1].RoutingSource)
+	}
+}
+
+func TestHappHintFromFetch(t *testing.T) {
+	links := linksResult(node("a.example.com", 443, "A"))
+	links.Info = subhdr.Info{HappLike: true}
+	got, _, _ := Apply(baseSub(), links, t0)
+	if !got.HappHint {
+		t.Fatal("links body from a Happ-like provider: want a hint")
+	}
+	for _, ua := range []string{subfetch.HappCompatibleUA("1.0.0", "linux"), subfetch.HappUA("1.0.0", "windows")} {
+		s := baseSub()
+		s.UA = ua
+		if g, _, _ := Apply(s, links, t0); g.HappHint {
+			t.Fatalf("UA %q already Happ: want no hint", ua)
+		}
+	}
+	jres := subfetch.Result{
+		Body:   subbody.Result{Kind: subbody.XrayJSON, Configs: []*ojson.Object{mustConfig(t, `{"outbounds":[{"protocol":"vless","settings":{"address":"a.example.com","port":443,"id":"u"}}]}`)}},
+		Info:   subhdr.Info{HappLike: true},
+		Status: 200,
+	}
+	if g, _, _ := Apply(baseSub(), jres, t0); g.HappHint {
+		t.Fatal("JSON body: want no hint")
+	}
+}

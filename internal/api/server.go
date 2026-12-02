@@ -30,6 +30,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
 const (
@@ -72,6 +73,8 @@ type Backend interface {
 	// UpdateSubscription is the user's update button.
 	UpdateSubscription(ctx context.Context, id string) (profile.Diff, error)
 	RemoveSubscription(id string) error
+	// EditSubscription changes a subscription's settings without fetching.
+	EditSubscription(id string, e subsvc.EditRequest) (profile.Subscription, error)
 	// Settings are the current settings; LocalAPIPort is the port Start
 	// tries first.
 	Settings() settings.Settings

@@ -198,6 +198,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/subscriptions", s.addSubscription)
 	mux.HandleFunc("POST /v1/subscriptions/{id}/update", s.updateSubscription)
 	mux.HandleFunc("DELETE /v1/subscriptions/{id}", s.removeSubscription)
+	mux.HandleFunc("PATCH /v1/subscriptions/{id}", s.editSubscription)
+	mux.HandleFunc("GET /v1/settings", s.getSettings)
 	mux.HandleFunc("PUT /v1/settings", s.putSettings)
 	mux.HandleFunc("POST /v1/devtools", s.devtools)
 	mux.HandleFunc("POST /v1/proxy/resolve-conflict", s.resolveConflict)
@@ -325,6 +327,68 @@ func (s *Server) removeSubscription(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, okJSON)
 }
 
+func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Settings())
+}
+
+// editSubscription: PATCH /v1/subscriptions/{id}. Unknown fields, the URL
+// included, are refused.
+func (s *Server) editSubscription(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UA         *string `json:"ua"`
+		SendDevice *bool   `json:"sendDevice"`
+		Routing    *struct {
+			Kind   string `json:"kind"`
+			Preset string `json:"preset"`
+		} `json:"routing"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		var mb *http.MaxBytesError
+		if errors.As(err, &mb) {
+			writeError(w, err)
+		} else {
+			writeError(w, badRequest("body is not a valid subscription edit"))
+		}
+		return
+	}
+	if dec.More() {
+		writeError(w, badRequest("more than one JSON value in the body"))
+		return
+	}
+	e := subsvc.EditRequest{UA: req.UA, SendDevice: req.SendDevice}
+	if rt := req.Routing; rt != nil {
+		src := profile.Source{Kind: profile.SourceKind(rt.Kind), Preset: profile.Preset(rt.Preset)}
+		switch src.Kind {
+		case profile.SourceProvider, profile.SourceHapp:
+			if rt.Preset != "" {
+				writeError(w, badRequest("routing.preset is only for kind preset"))
+				return
+			}
+		case profile.SourcePreset:
+			switch src.Preset {
+			case profile.PresetAllProxy, profile.PresetAllExceptRU, profile.PresetSelectedOnly:
+			default:
+				writeError(w, badRequest("routing.preset must be all-proxy, all-except-ru or selected-only"))
+				return
+			}
+		default:
+			writeError(w, badRequest("routing.kind must be provider, preset or happ"))
+			return
+		}
+		e.Routing = &src
+	}
+	sub, err := s.b.EditSubscription(r.PathValue("id"), e)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Subscription SubscriptionInfo `json:"subscription"`
+	}{subscriptionInfo(sub)})
+}
+
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req settings.Settings
 	if err := decode(r, &req); err != nil {
@@ -425,21 +489,30 @@ func profileInfo(p profile.Profile) ProfileInfo {
 // SubscriptionInfo is a subscription as the API lists it: the URL reduced to
 // its host, no profiles (only their count), no provider links.
 type SubscriptionInfo struct {
-	ID               string     `json:"id"`
-	Host             string     `json:"host"`
-	Title            string     `json:"title"`
-	UA               string     `json:"ua"`
-	SendDevice       bool       `json:"sendDevice"`
-	Upload           int64      `json:"upload"`
-	Download         int64      `json:"download"`
-	Total            int64      `json:"total"`
-	Expire           *time.Time `json:"expire,omitempty"`
-	UpdateInterval   int64      `json:"updateIntervalSec"`
-	Announce         string     `json:"announce,omitempty"`
-	HWIDNotSupported bool       `json:"hwidNotSupported"`
-	HWIDLimitReached bool       `json:"hwidLimitReached"`
-	LastGood         *time.Time `json:"lastGood,omitempty"`
-	Profiles         int        `json:"profiles"`
+	ID               string      `json:"id"`
+	Host             string      `json:"host"`
+	Title            string      `json:"title"`
+	UA               string      `json:"ua"`
+	SendDevice       bool        `json:"sendDevice"`
+	Upload           int64       `json:"upload"`
+	Download         int64       `json:"download"`
+	Total            int64       `json:"total"`
+	Expire           *time.Time  `json:"expire,omitempty"`
+	UpdateInterval   int64       `json:"updateIntervalSec"`
+	Announce         string      `json:"announce,omitempty"`
+	HWIDNotSupported bool        `json:"hwidNotSupported"`
+	HWIDLimitReached bool        `json:"hwidLimitReached"`
+	LastGood         *time.Time  `json:"lastGood,omitempty"`
+	Profiles         int         `json:"profiles"`
+	HappHint         bool        `json:"happHint"`
+	Routing          RoutingInfo `json:"routing"`
+}
+
+// RoutingInfo is a subscription's routing choice. Preset is set for kind
+// "preset" only.
+type RoutingInfo struct {
+	Kind   string `json:"kind"`
+	Preset string `json:"preset,omitempty"`
 }
 
 func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
@@ -448,7 +521,15 @@ func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
 		Upload: s.Info.Upload, Download: s.Info.Download, Total: s.Info.Total,
 		UpdateInterval: int64(s.Info.UpdateInterval / time.Second), Announce: s.Info.Announce,
 		HWIDNotSupported: s.Info.HWIDNotSupported, HWIDLimitReached: s.Info.HWIDLimitReached,
-		Profiles: len(s.Profiles),
+		Profiles: len(s.Profiles), HappHint: s.HappHint,
+	}
+	switch {
+	case s.Routing != nil:
+		si.Routing = RoutingInfo{string(s.Routing.Kind), string(s.Routing.Preset)}
+	case s.ProviderRouting != nil:
+		si.Routing = RoutingInfo{Kind: string(profile.SourceProvider)}
+	default:
+		si.Routing = RoutingInfo{string(profile.SourcePreset), string(profile.PresetAllProxy)}
 	}
 	if !s.Info.Expire.IsZero() {
 		t := s.Info.Expire

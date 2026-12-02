@@ -25,16 +25,17 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 )
 
 const tmpPrefix = "profiles.zst.tmp-"
 
 const (
-	fileName   = "profiles.zst"
-	formatVer  = 1
-	headerLen  = 5 // magic + version
-	nonceLen   = 12
+	fileName  = "profiles.zst"
+	formatVer = 1
+	headerLen = 5 // magic + version
+	nonceLen  = 12
 	// docVersion 2 stores a provider profile without its Happ profile (the
 	// subscription's ProviderRouting holds it once). Version 1 documents
 	// carry a copy per profile and still load.
@@ -152,6 +153,9 @@ func (s *Store) Load() ([]profile.Subscription, error) {
 	}
 	for i := range doc.Subscriptions {
 		sub := &doc.Subscriptions[i]
+		if sub.Routing != nil {
+			sub.Routing.Happ = routingHapp(sub.Routing.Kind, *sub)
+		}
 		for j := range sub.Profiles {
 			if src := &sub.Profiles[j].RoutingSource; isProvider(*src) {
 				src.Happ = sub.ProviderRouting
@@ -213,6 +217,18 @@ func (s *Store) Save(subs []profile.Subscription) error {
 	return nil
 }
 
+// routingHapp is the Happ profile a subscription-level source of this kind
+// points at; Load re-links it, Save does not store it twice.
+func routingHapp(k profile.SourceKind, sub profile.Subscription) *happ.Profile {
+	switch k {
+	case profile.SourceHapp:
+		return sub.HappRouting
+	case profile.SourceProvider, "":
+		return sub.ProviderRouting
+	}
+	return nil
+}
+
 // isProvider reports whether src follows the subscription's routing (a zero
 // Kind means SourceProvider).
 func isProvider(src profile.Source) bool {
@@ -233,6 +249,11 @@ func withoutProviderHapp(subs []profile.Subscription) []profile.Subscription {
 				}
 			}
 			sub.Profiles = profs
+		}
+		if sub.Routing != nil {
+			r := *sub.Routing
+			r.Happ = nil
+			sub.Routing = &r
 		}
 		out[i] = sub
 	}

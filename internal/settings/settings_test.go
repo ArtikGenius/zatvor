@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ArtikGenius/zatvor/internal/gen"
@@ -13,13 +14,15 @@ import (
 
 func full() Settings {
 	return Settings{
-		Version:       1,
+		Version:       2,
 		Ports:         gen.Ports{Mixed: 10801, Probe: 10802, DevTools: 10803, API: 10804},
 		ActiveProfile: "profile-7",
 		DevTools:      true,
 		LogLevel:      "debug",
 		UpdateOnStart: true,
 		LocalAPIPort:  10805,
+		StartAtLogin:  true,
+		UI:            UIPrefs{Lang: "ru", Theme: "dark"},
 	}
 }
 
@@ -57,6 +60,7 @@ func TestLoadWithoutLocalAPIPort(t *testing.T) {
 	}
 	want := full()
 	want.LocalAPIPort = 0 // none persisted
+	want.UI = UIPrefs{Theme: "system"}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
@@ -88,7 +92,7 @@ func TestLoadAbsentGivesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != Defaults() || got.Version != 1 || got.LogLevel == "" {
+	if got != Defaults() || got.Version != 2 || got.LogLevel == "" {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -222,3 +226,33 @@ func TestSaveRejectsNewerVersion(t *testing.T) {
 		t.Fatal("file written")
 	}
 }
+
+func TestLoadV1Migrates(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "settings.json")
+	old := `{"version":1,"ports":{"Mixed":10801,"Probe":10802,"DevTools":10803,"API":10804},"activeProfile":"profile-7","devTools":true,"logLevel":"debug","updateOnStart":true,"localApiPort":10805}`
+	if err := os.WriteFile(p, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := full()
+	want.UI = UIPrefs{Lang: "", Theme: "system"}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	d := Defaults()
+	if d.Version != 2 || !d.StartAtLogin || d.UI.Theme != "system" || d.UI.Lang != "" {
+		t.Fatalf("Defaults = %+v", d)
+	}
+	if err := Save(p, got); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	if !json.Valid(raw) || !contains(raw, `"version": 2`) {
+		t.Fatalf("saved file is not version 2: %s", raw)
+	}
+}
+
+func contains(b []byte, sub string) bool { return strings.Contains(string(b), sub) }

@@ -76,6 +76,12 @@ func New(timeout time.Duration) *Fetcher { return &Fetcher{timeout: timeout} }
 // DefaultUA is the UA sent unless the profile says otherwise.
 func DefaultUA(version, os string) string { return "Zatvor/" + version + " (" + os + ")" }
 
+// IsHappUA reports whether ua is one of the Happ presets (HappCompatibleUA or
+// HappUA), whatever their version and OS.
+func IsHappUA(ua string) bool {
+	return strings.HasPrefix(ua, "Happ/") || strings.Contains(ua, "; happ-compatible)")
+}
+
 // HappCompatibleUA marks us as Happ-compatible without impersonating it.
 func HappCompatibleUA(version, os string) string {
 	return "Zatvor/" + version + " (" + os + "; happ-compatible)"

@@ -518,3 +518,24 @@ func TestLoadsDocumentVersion1(t *testing.T) {
 		t.Fatalf("v1 load = %+v", got)
 	}
 }
+
+func TestSubscriptionEditFieldsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	st := open(t, dir, filepath.Join(dir, "key"))
+	sub := profile.Subscription{
+		ID: "s1", URL: "https://x.example/p",
+		HappRouting: &happ.Profile{Name: "Mine"},
+		HappHint:    true,
+		Routing:     &profile.Source{Kind: profile.SourceHapp, Happ: &happ.Profile{Name: "Mine"}},
+	}
+	if err := st.Save([]profile.Subscription{sub}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got[0].HappHint || got[0].HappRouting.Name != "Mine" || got[0].Routing.Kind != profile.SourceHapp || got[0].Routing.Happ != got[0].HappRouting {
+		t.Fatalf("%+v", got[0])
+	}
+}

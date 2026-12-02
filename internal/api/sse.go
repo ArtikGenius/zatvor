@@ -42,7 +42,7 @@ func WarningEvent(w engine.Error) Event { return Event{Kind: EventWarning, Warni
 // subscriptionJSON is the data of a subscription event.
 type subscriptionJSON struct {
 	ID     string   `json:"id"`
-	Result string   `json:"result"` // "updated" or "failed"
+	Result string   `json:"result"` // "updated", "failed" or "edited"
 	Code   string   `json:"code,omitempty"`
 	Diff   diffJSON `json:"diff"`
 }
@@ -51,8 +51,11 @@ func (e Event) data() any {
 	switch e.Kind {
 	case EventSubscription:
 		res := "updated"
-		if e.Subscription.Kind == subsvc.Failed {
+		switch e.Subscription.Kind {
+		case subsvc.Failed:
 			res = "failed"
+		case subsvc.Edited:
+			res = "edited"
 		}
 		return subscriptionJSON{e.Subscription.ID, res, e.Subscription.Code, diffOf(e.Subscription.Diff)}
 	case EventWarning:

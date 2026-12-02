@@ -281,6 +281,15 @@ func (b *backend) UpdateSubscription(ctx context.Context, id string) (profile.Di
 	return b.svc.Update(ctx, id, subsvc.User)
 }
 
+func (b *backend) EditSubscription(id string, e subsvc.EditRequest) (profile.Subscription, error) {
+	_, done, err := b.enter(context.Background())
+	defer done()
+	if err != nil {
+		return profile.Subscription{}, err
+	}
+	return b.svc.Edit(id, e)
+}
+
 func (b *backend) RemoveSubscription(id string) error {
 	_, done, err := b.enter(context.Background())
 	defer done()
@@ -335,6 +344,15 @@ func (b *backend) PutSettings(s settings.Settings) (settings.Settings, error) {
 	}
 	if s.LocalAPIPort != 0 && (s.LocalAPIPort < 1 || s.LocalAPIPort > 65535 || seen[s.LocalAPIPort]) {
 		return settings.Settings{}, badRequest("localApiPort must be a port none of Xray's ports uses")
+	}
+	if s.UI.Theme == "" {
+		s.UI.Theme = "system"
+	}
+	if s.UI.Theme != "system" && s.UI.Theme != "light" && s.UI.Theme != "dark" {
+		return settings.Settings{}, badRequest("ui.theme must be one of system, light, dark")
+	}
+	if s.UI.Lang != "" && s.UI.Lang != "ru" && s.UI.Lang != "en" {
+		return settings.Settings{}, badRequest("ui.lang must be empty, ru or en")
 	}
 	if s.LogLevel != "" && !logLevels[s.LogLevel] {
 		return settings.Settings{}, badRequest("logLevel must be one of debug, info, warning, error, none")

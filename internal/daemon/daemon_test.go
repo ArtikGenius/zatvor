@@ -616,7 +616,9 @@ func TestPutSettingsValidates(t *testing.T) {
 	base := cur()
 	for name, edit := range map[string]func(*settings.Settings){
 		"version 0":       func(s *settings.Settings) { s.Version = 0 },
-		"version 2":       func(s *settings.Settings) { s.Version = 2 },
+		"version 3":       func(s *settings.Settings) { s.Version = 3 },
+		"bad theme":       func(s *settings.Settings) { s.UI.Theme = "neon" },
+		"bad lang":        func(s *settings.Settings) { s.UI.Lang = "de" },
 		"duplicate ports": func(s *settings.Settings) { s.Ports.Probe = s.Ports.Mixed },
 		"port too big":    func(s *settings.Settings) { s.Ports.Mixed = 70000 },
 		"bad log level":   func(s *settings.Settings) { s.LogLevel = "loud" },

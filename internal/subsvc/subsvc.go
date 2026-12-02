@@ -25,20 +25,23 @@ import (
 // Error codes. Messages never contain the subscription URL, the HWID or the
 // machine ID.
 const (
-	CodeNoTunnel         = "no_tunnel"
-	CodeDeviceLimit      = "device_limit"
-	CodeHWIDRequired     = "hwid_required"
-	CodeEncrypted        = "encrypted"
-	CodeClashUnsupported = "clash_unsupported"
-	CodeNotSubscription  = "not_subscription"
-	CodeEmpty            = "empty"
-	CodeNetwork          = "network"
-	CodeHTTPStatus       = "http_status"
-	CodeInvalidProfiles  = "invalid_profiles"
-	CodeNotFound         = "not_found"
-	CodeInvalidURL       = "invalid_url"
-	CodeStore            = "store"
-	CodeCanceled         = "canceled"
+	CodeNoTunnel          = "no_tunnel"
+	CodeDeviceLimit       = "device_limit"
+	CodeHWIDRequired      = "hwid_required"
+	CodeEncrypted         = "encrypted"
+	CodeClashUnsupported  = "clash_unsupported"
+	CodeNotSubscription   = "not_subscription"
+	CodeEmpty             = "empty"
+	CodeNetwork           = "network"
+	CodeHTTPStatus        = "http_status"
+	CodeInvalidProfiles   = "invalid_profiles"
+	CodeNotFound          = "not_found"
+	CodeInvalidURL        = "invalid_url"
+	CodeStore             = "store"
+	CodeCanceled          = "canceled"
+	CodeNoProviderRouting = "no_provider_routing"
+	CodeNoHappRouting     = "no_happ_routing"
+	CodeInvalidRouting    = "invalid_routing"
 )
 
 // Error is the typed error of every Service method.
@@ -260,6 +263,7 @@ func (s *Service) update(ctx context.Context, id string, trig Trigger) (profile.
 		cur.Info = next.Info
 		cur.Title = next.Title
 		cur.ProviderRouting = next.ProviderRouting
+		cur.HappHint = next.HappHint
 		cur.LastGood = next.LastGood
 	}
 	if !found {
@@ -473,4 +477,88 @@ func redacted(sub profile.Subscription) profile.Subscription {
 	sub.URL = host
 	sub.Profiles = append([]profile.Profile(nil), sub.Profiles...)
 	return sub
+}
+
+// EditRequest holds the fields Edit changes; nil fields stay as they are.
+// The URL is deliberately not editable.
+type EditRequest struct {
+	// UA: empty means the default. Changing it clears HappHint until the
+	// next fetch.
+	UA         *string
+	SendDevice *bool
+	// Routing is the choice for the whole subscription: it applies to every
+	// profile now and to new ones at the next update.
+	Routing *profile.Source
+}
+
+// Edit changes a subscription's settings and saves them with one store
+// write. It does not fetch.
+func (s *Service) Edit(id string, e EditRequest) (profile.Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	subs, err := s.d.Store.Load()
+	if err != nil {
+		return profile.Subscription{}, fail(CodeStore, "cannot read the profile store")
+	}
+	var cur *profile.Subscription
+	for i := range subs {
+		if subs[i].ID == id {
+			cur = &subs[i]
+		}
+	}
+	if cur == nil {
+		return profile.Subscription{}, fail(CodeNotFound, "no such subscription")
+	}
+	var src *profile.Source
+	if e.Routing != nil {
+		r := *e.Routing
+		switch r.Kind {
+		case profile.SourceProvider:
+			if cur.ProviderRouting == nil {
+				return profile.Subscription{}, fail(CodeNoProviderRouting, "the subscription has no provider routing")
+			}
+			r.Preset, r.Happ = "", cur.ProviderRouting
+		case profile.SourceHapp:
+			if cur.HappRouting == nil {
+				return profile.Subscription{}, fail(CodeNoHappRouting, "no Happ routing profile is imported for the subscription")
+			}
+			r.Preset, r.Happ = "", cur.HappRouting
+		case profile.SourcePreset:
+			switch r.Preset {
+			case profile.PresetAllProxy, profile.PresetAllExceptRU, profile.PresetSelectedOnly:
+			default:
+				return profile.Subscription{}, fail(CodeInvalidRouting, "unknown routing preset")
+			}
+			r.Happ = nil
+		default:
+			return profile.Subscription{}, fail(CodeInvalidRouting, "unknown routing kind")
+		}
+		src = &r
+	}
+	if e.UA != nil {
+		ua := *e.UA
+		if ua == "" {
+			ua = subfetch.DefaultUA(s.d.Version, s.d.OS)
+		}
+		cur.UA = ua
+		cur.HappHint = false
+	}
+	if e.SendDevice != nil {
+		cur.SendDevice = *e.SendDevice
+	}
+	if src != nil {
+		stored := *src
+		cur.Routing = &stored
+		profs := make([]profile.Profile, len(cur.Profiles))
+		copy(profs, cur.Profiles)
+		for i := range profs {
+			profs[i].RoutingSource = *src
+		}
+		cur.Profiles = profs
+	}
+	if err := s.d.Store.Save(subs); err != nil {
+		return profile.Subscription{}, fail(CodeStore, "cannot save the profile store")
+	}
+	s.events.publish(Event{Kind: Edited, ID: id})
+	return redacted(*cur), nil
 }

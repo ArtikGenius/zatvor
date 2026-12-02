@@ -21,6 +21,8 @@ type EventKind int
 const (
 	Updated EventKind = iota
 	Failed
+	// Edited: Edit saved changes; nothing was fetched.
+	Edited
 )
 
 // Event reports an update result for the API's event stream. Code is set for
