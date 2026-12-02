@@ -39,28 +39,30 @@ const (
 
 // fakeBackend is an in-memory api.Backend.
 type fakeBackend struct {
-	mu        sync.Mutex
-	state     engine.State
-	subs      []profile.Subscription
-	profiles  []profile.Profile
-	set       settings.Settings
-	err       error // returned by every mutating call when set
-	connected string
-	added     [2]string
-	imported  string
-	importOpt subsvc.ImportOptions
-	updated   string
-	removed   string
-	edited    string
-	edit      subsvc.EditRequest
-	devtools  *bool
-	force     *bool
-	shows     int
-	panicMsg  string // Status panics with it when set
-	listeners map[chan api.Event]struct{}
-	checkRes  engine.CheckResult
-	checks    int
-	diagBody  []byte // what Diag writes, also before it fails with err
+	mu         sync.Mutex
+	state      engine.State
+	subs       []profile.Subscription
+	profiles   []profile.Profile
+	set        settings.Settings
+	err        error // returned by every mutating call when set
+	connected  string
+	added      [2]string
+	imported   string
+	importOpt  subsvc.ImportOptions
+	updated    string
+	removed    string
+	edited     string
+	edit       subsvc.EditRequest
+	devtools   *bool
+	force      *bool
+	shows      int
+	quits      int
+	latencyIDs []string
+	panicMsg   string // Status panics with it when set
+	listeners  map[chan api.Event]struct{}
+	checkRes   engine.CheckResult
+	checks     int
+	diagBody   []byte // what Diag writes, also before it fails with err
 }
 
 func newFake() *fakeBackend {
@@ -224,6 +226,19 @@ func (f *fakeBackend) SetDevTools(on bool) ([]devtools.Target, error) {
 }
 
 func (f *fakeBackend) Show() { f.mu.Lock(); f.shows++; f.mu.Unlock() }
+
+func (f *fakeBackend) Latency(_ context.Context, ids []string) ([]api.LatencyResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.latencyIDs = ids
+	if f.err != nil {
+		return nil, f.err
+	}
+	ms := 42
+	return []api.LatencyResult{{ID: "p1", MS: &ms}, {ID: "p2", Code: api.CodeLatencyFailed}}, nil
+}
+
+func (f *fakeBackend) Quit() { f.mu.Lock(); f.quits++; f.mu.Unlock() }
 
 func (f *fakeBackend) Check(context.Context) (engine.CheckResult, error) {
 	f.mu.Lock()
@@ -1124,5 +1139,69 @@ func TestGetSettingsNoSecrets(t *testing.T) {
 	}
 	if strings.Contains(body, e.token) {
 		t.Fatal("token in settings")
+	}
+}
+
+func TestLatencyRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("POST", "/v1/latency", `{"ids":["p1","p2"]}`, nil)
+	if code != 200 || strings.TrimSpace(body) != `{"results":[{"id":"p1","ms":42},{"id":"p2","code":"latency_failed"}]}` {
+		t.Fatalf("latency = %d %s", code, body)
+	}
+	if len(f.latencyIDs) != 2 {
+		t.Fatalf("backend saw ids %v", f.latencyIDs)
+	}
+	// No body at all means every profile.
+	if code, body = e.req("POST", "/v1/latency", "", nil); code != 200 || len(f.latencyIDs) != 0 {
+		t.Fatalf("latency without body = %d %s, ids %v", code, body, f.latencyIDs)
+	}
+	f.setErr(&api.Error{Code: api.CodeBusy, Message: "a latency test is running"})
+	if code, body = e.req("POST", "/v1/latency", `{}`, nil); code != 409 || !strings.Contains(body, `"busy"`) {
+		t.Fatalf("busy = %d %s, want 409 busy", code, body)
+	}
+	f.setErr(&api.Error{Code: api.CodeNotFound, Message: "no such profile"})
+	if code, _ = e.req("POST", "/v1/latency", `{"ids":["zz"]}`, nil); code != 404 {
+		t.Fatalf("unknown id = %d, want 404", code)
+	}
+}
+
+func TestQuitRouteAnswers202First(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("POST", "/v1/quit", "", nil)
+	if code != 202 || strings.TrimSpace(body) != `{"ok":true}` {
+		t.Fatalf("quit = %d %s, want 202", code, body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.mu.Lock()
+		n := f.quits
+		f.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("backend saw %d quits, want 1", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestShowEventWire(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	r, _ := http.NewRequest("GET", "http://"+e.addr+"/v1/events", nil)
+	r.Header.Set("Authorization", "Bearer "+e.token)
+	resp, err := client.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	sr := &sseReader{bufio.NewScanner(resp.Body)}
+	sr.next(t) // the state
+	f.emit(api.ShowEvent())
+	if name, data := sr.next(t); name != "show" || data != "{}" {
+		t.Fatalf("event %q data %q, want show with {}", name, data)
 	}
 }

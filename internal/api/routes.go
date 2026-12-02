@@ -33,6 +33,8 @@ const (
 	CodeShuttingDown = "shutting_down"
 )
 
+// CodeBusy, CodeLatencyFailed and CodeLatencyTimeout are in codes.go.
+
 // Error is an API error with a stable code and an English developer
 // message. A Backend returns it for failures that have no domain error, such
 // as an unknown profile ID (CodeNotFound).
@@ -56,6 +58,7 @@ var codeStatus = map[string]int{
 	CodeSettingsEmpty:                   http.StatusBadRequest,
 	CodeInternal:                        http.StatusInternalServerError,
 	CodeShuttingDown:                    http.StatusServiceUnavailable,
+	CodeBusy:                            http.StatusConflict,
 	subsvc.CodeInvalidURL:               http.StatusBadRequest,
 	subsvc.CodeRoutingNeedsSubscription: http.StatusBadRequest,
 	subsvc.CodeManualSubscription:       http.StatusConflict,
@@ -208,6 +211,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/devtools", s.devtools)
 	mux.HandleFunc("POST /v1/proxy/resolve-conflict", s.resolveConflict)
 	mux.HandleFunc("POST /v1/show", s.show)
+	mux.HandleFunc("POST /v1/latency", s.latency)
+	mux.HandleFunc("POST /v1/quit", s.quit)
 	mux.HandleFunc("POST /v1/check", s.check)
 	mux.HandleFunc("GET /v1/diag", s.diag)
 }
@@ -462,6 +467,47 @@ func (s *Server) devtools(w http.ResponseWriter, r *http.Request) {
 func (s *Server) show(w http.ResponseWriter, _ *http.Request) {
 	s.b.Show()
 	writeJSON(w, http.StatusOK, okJSON)
+}
+
+// LatencyResult is the outcome for one profile: the time to the response
+// headers in milliseconds, or a code.
+type LatencyResult struct {
+	ID   string `json:"id"`
+	MS   *int   `json:"ms,omitempty"`
+	Code string `json:"code,omitempty"`
+}
+
+// latency: POST /v1/latency {"ids"?: [...]}; no ids means every profile. The
+// body may be empty.
+func (s *Server) latency(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	res, err := s.b.Latency(opContext(r), req.IDs)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if res == nil {
+		res = []LatencyResult{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Results []LatencyResult `json:"results"`
+	}{res})
+}
+
+// quit answers 202 first; only then does it ask the daemon to stop, which
+// disconnects, reverts its journal and exits.
+func (s *Server) quit(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusAccepted, okJSON)
+	_ = http.NewResponseController(w).Flush()
+	s.b.Quit()
 }
 
 // check answers with the engine.CheckResult of a fresh tunnel check.

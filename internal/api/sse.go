@@ -19,6 +19,9 @@ const (
 	EventSubscription EventKind = "subscription"
 	EventWarning      EventKind = "warning"
 	EventTraffic      EventKind = "traffic"
+	// EventShow: someone asked the UI to show its window. It has no data
+	// of its own; the stream carries {}, as an SSE event needs a data line.
+	EventShow EventKind = "show"
 )
 
 // Event is one entry of GET /v1/events. Only the field of its Kind is used.
@@ -36,6 +39,9 @@ type Traffic struct {
 	Up, Down           int64 // B/s
 	UpTotal, DownTotal int64 // bytes
 }
+
+// ShowEvent asks the subscribers (the UI) to show their window.
+func ShowEvent() Event { return Event{Kind: EventShow} }
 
 // TrafficEvent reports a traffic sample.
 func TrafficEvent(t Traffic) Event { return Event{Kind: EventTraffic, Traffic: t} }
@@ -80,6 +86,8 @@ func (e Event) data() any {
 	case EventTraffic:
 		t := e.Traffic
 		return trafficJSON{t.Up, t.Down, t.UpTotal, t.DownTotal}
+	case EventShow:
+		return struct{}{}
 	case EventWarning:
 		return errorJSON{e.Warning.Code, e.Warning.Message}
 	default:

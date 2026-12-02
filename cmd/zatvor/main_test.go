@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -441,5 +442,137 @@ func TestDiagOversizedResponse(t *testing.T) {
 	})
 	if code, _, errOut := zatvor(t, f.token, "diag", "-o", out, "--data-dir", f.dataDir); code != 0 {
 		t.Errorf("diag at the limit = %d (%q)", code, errOut)
+	}
+}
+
+// zatvorIn is zatvor with a stdin.
+func zatvorIn(t *testing.T, token, stdin string, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code = runWith(args, func(string) string { return "" }, strings.NewReader(stdin), &out, &errb)
+	if token != "" && (strings.Contains(out.String(), token) || strings.Contains(errb.String(), token)) {
+		t.Errorf("zatvor %q printed the token", args)
+	}
+	return code, out.String(), errb.String()
+}
+
+const secretLink = "https://sub.example.org/api/v1/client/subscribe?token=fake-sub-tok-0001"
+
+func TestAddReadsStdin(t *testing.T) {
+	var bodies []string
+	f := newFakeAPI(t, map[string]http.HandlerFunc{"POST /v1/import": func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		writeJSON(w, 200, `{"kind":"subscription","subscription":{"id":"s1","host":"sub.example.org","title":"My VPN","profiles":3},"diff":{"added":["a","b","c"],"removed":[],"changed":[],"warnings":[]}}`)
+	}})
+
+	// A link on the command line is a usage error: it would land in the
+	// shell history. Nothing is sent.
+	code, out, errOut := zatvorIn(t, f.token, "", "add", secretLink, "--data-dir", f.dataDir)
+	if code != 2 || f.hits.Load() != 0 || strings.Contains(out+errOut, "fake-sub-tok") {
+		t.Fatalf("add with argv = %d (%q, %q) after %d requests, want 2 and none", code, out, errOut, f.hits.Load())
+	}
+
+	code, out, errOut = zatvorIn(t, f.token, secretLink+"\n", "add", "--data-dir", f.dataDir)
+	if code != 0 || f.hits.Load() != 1 || len(bodies) != 1 {
+		t.Fatalf("add = %d (%q, %q) after %d requests, want 0 and one import", code, out, errOut, f.hits.Load())
+	}
+	var req struct{ Text string }
+	if err := json.Unmarshal([]byte(bodies[0]), &req); err != nil || req.Text != secretLink {
+		t.Fatalf("import body = %s (%v)", bodies[0], err)
+	}
+	if strings.Contains(out+errOut, "fake-sub-tok") || !strings.Contains(out, "My VPN") || !strings.Contains(out, "3") {
+		t.Errorf("add printed %q / %q; want the subscription title and count, never the link", out, errOut)
+	}
+
+	// An empty stdin is a usage error and sends nothing.
+	if code, _, _ = zatvorIn(t, f.token, "\n", "add", "--data-dir", f.dataDir); code != 2 || f.hits.Load() != 1 {
+		t.Fatalf("add with empty stdin = %d after %d requests, want 2 and no new request", code, f.hits.Load())
+	}
+}
+
+func TestAddReportsAPIError(t *testing.T) {
+	f := newFakeAPI(t, map[string]http.HandlerFunc{"POST /v1/import": serve(422, `{"code":"unrecognized","message":"cannot tell what this text is"}`)})
+	code, _, errOut := zatvorIn(t, f.token, secretLink+"\n", "add", "--data-dir", f.dataDir)
+	if code != 1 || !strings.Contains(errOut, "unrecognized") || strings.Contains(errOut, "fake-sub-tok") {
+		t.Fatalf("add = %d %q, want 1 with the code and no link", code, errOut)
+	}
+	if code, _, _ := zatvorIn(t, "", secretLink+"\n", "add", "--data-dir", newDataDir(t)); code != 3 {
+		t.Fatalf("add without a daemon = %d, want 3", code)
+	}
+}
+
+func TestProfilesTable(t *testing.T) {
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"GET /v1/profiles": serve(200, `{"profiles":[
+			{"id":"p1","name":"DE Hysteria2-DNS","subscription":"s1","kind":"link","protocol":"hysteria2","routing":"preset","disabled":false},
+			{"id":"p2","name":"NL XHTTP Vision","subscription":"s1","kind":"link","protocol":"vless","routing":"preset","disabled":false},
+			{"id":"p3","name":"Full config","subscription":"s2","kind":"json","routing":"provider","disabled":false}]}`),
+		"GET /v1/subscriptions": serve(200, `{"subscriptions":[{"id":"s1","host":"a.example.org","title":"Alpha"},{"id":"s2","host":"b.example.org","title":""}]}`),
+	})
+	code, out, errOut := zatvor(t, f.token, "profiles", "--data-dir", f.dataDir)
+	if code != 0 || errOut != "" {
+		t.Fatalf("profiles = %d %q", code, errOut)
+	}
+	for _, want := range []string{"ID", "NAME", "PROTOCOL", "SUBSCRIPTION", "p1", "DE Hysteria2-DNS", "hysteria2", "NL XHTTP Vision", "vless", "Alpha", "b.example.org", "json"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("profiles output lacks %q:\n%s", want, out)
+		}
+	}
+	code, out, _ = zatvor(t, f.token, "profiles", "--json", "--data-dir", f.dataDir)
+	var got struct {
+		Profiles []struct{ ID, Name, Protocol string }
+	}
+	if err := json.Unmarshal([]byte(out), &got); code != 0 || err != nil || len(got.Profiles) != 3 || got.Profiles[1].Protocol != "vless" {
+		t.Fatalf("profiles --json = %d %q (%v)", code, out, err)
+	}
+}
+
+func TestConnectDisconnectQuit(t *testing.T) {
+	var connectBody string
+	state := `{"phase":"connected","profile":"p2","ports":{"Mixed":31001},"check":{"status":"ok","ipv4":"203.0.113.9","at":"2026-11-22T10:00:00Z"},"safe":true}`
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"POST /v1/connect": func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			connectBody = string(b)
+			writeJSON(w, 200, state)
+		},
+		"POST /v1/disconnect": serve(200, `{"phase":"disconnected","ports":{},"check":{},"safe":true}`),
+		"POST /v1/quit":       serve(202, `{"ok":true}`),
+	})
+	code, out, errOut := zatvor(t, f.token, "connect", "p2", "--data-dir", f.dataDir)
+	if code != 0 || connectBody != `{"profile":"p2"}` || !strings.Contains(out, "connected") {
+		t.Fatalf("connect = %d %q %q body %q", code, out, errOut, connectBody)
+	}
+	// The flags may follow the ID.
+	if code, _, _ = zatvor(t, f.token, "connect", "p2", "--data-dir", f.dataDir); code != 0 {
+		t.Fatalf("connect with the flag last = %d", code)
+	}
+	if code, out, _ = zatvor(t, f.token, "disconnect", "--data-dir", f.dataDir); code != 0 || !strings.Contains(out, "disconnected") {
+		t.Fatalf("disconnect = %d %q", code, out)
+	}
+	if code, out, errOut = zatvor(t, f.token, "quit", "--data-dir", f.dataDir); code != 0 {
+		t.Fatalf("quit = %d %q %q, want 0 on 202", code, out, errOut)
+	}
+	if code, _, _ = zatvor(t, f.token, "connect", "--data-dir", f.dataDir); code != 2 {
+		t.Fatalf("connect without an ID = %d, want 2", code)
+	}
+	if code, _, _ = zatvor(t, f.token, "connect", "a", "b", "--data-dir", f.dataDir); code != 2 {
+		t.Fatalf("connect with two IDs = %d, want 2", code)
+	}
+}
+
+func TestConnectErrorsAndNotRunning(t *testing.T) {
+	f := newFakeAPI(t, map[string]http.HandlerFunc{"POST /v1/connect": serve(409, `{"code":"proxy_conflict","message":"another program set the proxy"}`)})
+	code, _, errOut := zatvor(t, f.token, "connect", "p1", "--data-dir", f.dataDir)
+	if code != 1 || !strings.Contains(errOut, "proxy_conflict") {
+		t.Fatalf("connect = %d %q, want 1 with the code", code, errOut)
+	}
+	dir := newDataDir(t)
+	for _, c := range []string{"connect p1", "disconnect", "quit", "profiles"} {
+		args := append(strings.Fields(c), "--data-dir", dir)
+		if code, _, errOut := zatvor(t, "", args...); code != 3 || !strings.Contains(errOut, "not running") {
+			t.Errorf("zatvor %s = %d %q, want 3", c, code, errOut)
+		}
 	}
 }

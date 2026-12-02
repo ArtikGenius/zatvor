@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -194,6 +196,59 @@ func TestKilledSupervisorStopsChild(t *testing.T) {
 	}
 	_ = cmd.Wait()
 	waitFile(t, disc, false)
+}
+
+// TestSupervisorStopsOnQuit: POST /v1/quit makes the --supervised child exit
+// 0 after its normal shutdown; the supervisor does not restart a clean exit,
+// so the whole zatvord process exits 0 and leaves no discovery file.
+func TestSupervisorStopsOnQuit(t *testing.T) {
+	bin := build(t)
+	data := filepath.Join(t.TempDir(), "zatvor")
+	cmd := exec.Command(bin, "--data-dir", data)
+	cmd.Env = fakeUserEnv(t)
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	dirs := appdir.Dirs{Run: filepath.Join(data, "run")}
+	disc := filepath.Join(dirs.Run, api.DiscoveryFile)
+	waitFile(t, disc, true)
+	d, err := api.ReadDiscovery(dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := api.ReadToken(dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/v1/quit", d.Port), nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("quit = %d, want 202", resp.StatusCode)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("zatvord exit: %v\n%s", err, errOut.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("zatvord did not exit after quit")
+	}
+	if _, err := os.Stat(disc); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("api.json left behind after quit")
+	}
+	if strings.Contains(errOut.String(), "crashed") {
+		t.Fatalf("the supervisor saw a crash:\n%s", errOut.String())
+	}
 }
 
 // cleanEnv drops the mode switches so the build default shows.

@@ -85,8 +85,16 @@ type Backend interface {
 	PutSettings(s settings.Settings) (settings.Settings, error)
 	// SetDevTools turns developer-tool routing on or off.
 	SetDevTools(on bool) ([]devtools.Target, error)
-	// Show asks the UI to show its window (a second launch, K43).
+	// Show asks the UI to show its window (a second launch, K43, or
+	// POST /v1/show); the daemon sends the "show" event to the subscribers.
 	Show()
+	// Latency measures the profiles with these IDs (none: every profile)
+	// through Xray, one result per profile in order. An unknown ID is an
+	// *Error with CodeNotFound; a test already running is CodeBusy.
+	Latency(ctx context.Context, ids []string) ([]LatencyResult, error)
+	// Quit asks the daemon to stop: disconnect, revert the journal, exit 0.
+	// It returns at once; the API has answered 202 before it is called.
+	Quit()
 	// Check runs a fresh tunnel check (engine.Recheck); not connected is
 	// an *engine.Error with engine.CodeNotConnected.
 	Check(ctx context.Context) (engine.CheckResult, error)

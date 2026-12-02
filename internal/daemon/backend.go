@@ -21,6 +21,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/gen"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/ports"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -52,6 +53,11 @@ type backend struct {
 	dev          *devtools.Manager
 	fan          *fanout
 	onShow       func()
+	onQuit       func() // asks Run to shut down
+	xrayPath     string // the Xray binary of the latency tests
+	geoDir       string // the asset directory of the latency tests
+	latency      func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
+	latBusy      atomic.Bool // a latency test is running
 	clock        xrayrun.Clock
 	putState     func(path, v string) error // writeState; tests inject failures
 	version      string                     // zatvord's version, for the diagnostics
@@ -81,6 +87,10 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 	_, _ = rand.Read(seed[:])
 	ops, stop := context.WithCancel(context.Background())
 	put := writeState
+	latency := xrayrun.Latency
+	if d.opts.hooks.latency != nil {
+		latency = d.opts.hooks.latency
+	}
 	if d.opts.hooks.writeState != nil {
 		put = d.opts.hooks.writeState
 	}
@@ -88,7 +98,8 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 		clock: d.opts.Clock, putState: put,
 		logf: d.logf, settingsPath: settingsPath, stateFile: stateFile, dev: sys.dev,
 		version: d.opts.Version, journal: sys.journal, logPath: filepath.Join(d.opts.Dirs.Logs, LogFile), store: gs,
-		fan: newFanout(), onShow: d.opts.hooks.onShow, st: st,
+		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st,
+		xrayPath: d.opts.XrayPath, geoDir: d.opts.BundledGeo, latency: latency,
 		rnd: mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:])))),
 		ops: ops, stopOps: stop,
 	}
@@ -441,11 +452,16 @@ func (b *backend) devToolsExit() {
 }
 
 func (b *backend) Show() {
-	b.logf("a second launch asked to show the window")
+	b.logf("a request to show the window")
+	b.fan.publish(api.ShowEvent())
 	if b.onShow != nil {
 		b.onShow()
 	}
 }
+
+// Quit asks Run to shut down: the usual exit path disconnects, reverts the
+// journal and stops the API, and Run returns nil.
+func (b *backend) Quit() { b.onQuit() }
 
 // Check runs a fresh tunnel check through the connected tunnel.
 func (b *backend) Check(ctx context.Context) (engine.CheckResult, error) {
