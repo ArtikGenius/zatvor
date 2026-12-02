@@ -23,10 +23,10 @@ func TestRecorderWritesAndChangesNothing(t *testing.T) {
 		t.Fatalf("Get = %+v, want %+v", got, want)
 	}
 	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("log has %d lines, want 2:\n%s", len(lines), buf.String())
+	if len(lines) != 1 {
+		t.Fatalf("log has %d lines, want 1 (reads are not recorded):\n%s", len(lines), buf.String())
 	}
-	for i, op := range []string{"proxy.set", "proxy.get"} {
+	for i, op := range []string{"proxy.set"} {
 		var e struct {
 			TS   string          `json:"ts"`
 			Op   string          `json:"op"`
@@ -66,7 +66,7 @@ func TestRecorderGetZeroAndProcessOps(t *testing.T) {
 		}
 	}
 	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
-	wantOps := []string{"proxy.get", "proc.suspend", "proc.resume", "proc.terminate"}
+	wantOps := []string{"proc.suspend", "proc.resume", "proc.terminate"}
 	if len(lines) != len(wantOps) {
 		t.Fatalf("got %d lines:\n%s", len(lines), buf.String())
 	}
@@ -75,9 +75,48 @@ func TestRecorderGetZeroAndProcessOps(t *testing.T) {
 			t.Fatalf("line %d = %s, want op %s", i, lines[i], op)
 		}
 	}
-	if !strings.Contains(lines[1], `"pid":4242`) {
-		t.Fatalf("suspend args missing pid: %s", lines[1])
+	if !strings.Contains(lines[0], `"pid":4242`) {
+		t.Fatalf("suspend args missing pid: %s", lines[0])
 	}
 }
 
 var _ SystemProxy = (*Recorder)(nil)
+
+func TestRecorderPerConnection(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRecorder(&buf)
+	names, err := r.Connections()
+	if err != nil || len(names) != 0 {
+		t.Fatalf("Connections = %v, %v; want none", names, err)
+	}
+	lan := ProxyState{Enabled: true, Server: "127.0.0.1:10808"}
+	ras := ProxyState{PACURL: "http://pac.example.test/p.pac", AutoDetect: true}
+	if err := r.SetConn("", lan); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetConn("Office VPN", ras); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Get(); err != nil || got.Server != lan.Server || !got.Enabled {
+		t.Fatalf("Get after SetConn(\"\") = %+v, %v; want %+v", got, err, lan)
+	}
+	if got, err := r.GetConn("Office VPN"); err != nil || got.PACURL != ras.PACURL || !got.AutoDetect || got.Enabled {
+		t.Fatalf("GetConn(Office VPN) = %+v, %v; want %+v", got, err, ras)
+	}
+	if got, err := r.GetConn("Other"); err != nil || got.Enabled || got.PACURL != "" {
+		t.Fatalf("GetConn(unset) = %+v, %v; want zero", got, err)
+	}
+	wantOps := []string{"proxy.set", "proxy.set_conn"}
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) != len(wantOps) {
+		t.Fatalf("got %d lines, want %d:\n%s", len(lines), len(wantOps), buf.String())
+	}
+	for i, op := range wantOps {
+		if !strings.Contains(lines[i], `"op":"`+op+`"`) {
+			t.Fatalf("line %d = %s, want op %s", i, lines[i], op)
+		}
+	}
+	if !strings.Contains(lines[1], `"conn":"Office VPN"`) || !strings.Contains(lines[1], `"auto_detect":true`) {
+		t.Fatalf("set_conn args = %s, want conn and state", lines[1])
+	}
+}

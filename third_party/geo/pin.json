@@ -1,0 +1,30 @@
+{
+  "roscomvpn": {
+    "tag": "202611221113 (geoip), 202610120948 (geosite)",
+    "geoip": {
+      "url": "https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/202611221113/release/geoip.dat",
+      "sha256": "d5720327810967e8e48629d0bc7f0c954372ebdb02ecc061b297361f4e228ae5",
+      "aliases": [
+        "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip@202611221113/release/geoip.dat"
+      ]
+    },
+    "geosite": {
+      "url": "https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/202610120948/release/geosite.dat",
+      "sha256": "95f15c43e6f3356c51e14a444bc9d99a5e4810640070089b7ba46b31d6cdf001",
+      "aliases": [
+        "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite@202610120948/release/geosite.dat"
+      ]
+    }
+  },
+  "v2fly": {
+    "tag": "202611080027 (geoip), 20261122062944 (geosite = dlc.dat)",
+    "geoip": {
+      "url": "https://github.com/v2fly/geoip/releases/download/202611080027/geoip.dat",
+      "sha256": "eedb24b3b9fcba27e06b92c0428dab90d9496083091ae4cf39e11387fd99d0e2"
+    },
+    "geosite": {
+      "url": "https://github.com/v2fly/domain-list-community/releases/download/20261122062944/dlc.dat",
+      "sha256": "29b46dae5d10e8f6bad5ee15bc1ad34107946b552f4e52218681079d56c50854"
+    }
+  }
+}

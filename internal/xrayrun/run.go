@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -35,7 +36,7 @@ func (RealClock) After(d time.Duration) <-chan time.Time { return time.After(d) 
 type EventKind int
 
 const (
-	Started    EventKind = iota // process launched
+	Started    EventKind = iota // process launched (Err: see Event)
 	Exited                      // process ended (Err is set for a crash)
 	Restarting                  // a crash restart is scheduled after Delay
 	GaveUp                      // too many crashes; no more restarts until Stop, then Start
@@ -45,7 +46,10 @@ func (k EventKind) String() string {
 	return [...]string{"Started", "Exited", "Restarting", "GaveUp"}[k]
 }
 
-// Event is a supervisor notification.
+// Event is a supervisor notification. A Started event has Err set when the
+// child runs but could not be tied to this process's lifetime (on Windows,
+// a job object with kill-on-close, so Xray dies with the daemon even when
+// the daemon is killed); the child is not stopped for it.
 type Event struct {
 	Kind  EventKind
 	Err   error
@@ -117,8 +121,12 @@ type Runner struct {
 	stopping bool
 	gen      uint64 // bumped by each Start; Stop clears only its own
 	cur      *os.Process
-	stopCh   chan struct{}
-	done     chan struct{} // closed when the supervisor loop has ended
+	// output collects every child's output since the last Start; outCfg
+	// is that Start's config, to scrub it with.
+	output *ringBuf
+	outCfg []byte
+	stopCh chan struct{}
+	done   chan struct{} // closed when the supervisor loop has ended
 
 	// afterStopWait is a test hook run by Stop after the child has ended,
 	// before Stop clears the state.
@@ -152,6 +160,26 @@ func (r *Runner) emit(ev Event) {
 	}
 }
 
+// Output is the last 64 KiB of what Xray printed since the last Start,
+// across its restarts, with every secret value of that Start's config
+// replaced by ***. Once older output was dropped, the first line may begin
+// in the middle of a secret the scrubber would not recognize, so Output
+// then starts after the first newline. It stays readable after Stop; ""
+// before any Start.
+func (r *Runner) Output() string {
+	r.mu.Lock()
+	out, cfg := r.output, r.outCfg
+	r.mu.Unlock()
+	if out == nil {
+		return ""
+	}
+	text, wrapped := out.snapshot()
+	if wrapped {
+		_, text, _ = strings.Cut(text, "\n")
+	}
+	return validate.Scrub(text, cfg)
+}
+
 // Pid is the process id of the running child, or 0.
 func (r *Runner) Pid() int {
 	r.mu.Lock()
@@ -163,24 +191,25 @@ func (r *Runner) Pid() int {
 }
 
 // Start launches Xray with cfg on stdin (never on disk). cfg is kept in
-// memory for restarts only. With a ready check, Start returns once it
-// passes; if it fails, or Xray exits first, the child is stopped and the
-// error is returned. ctx bounds the readiness wait only; the child lives
-// until Stop.
+// memory only, for restarts and to scrub Output. With a ready check, Start
+// returns once it passes; if it fails, or Xray exits first, the child is
+// stopped and the error is returned. ctx bounds the readiness wait only;
+// the child lives until Stop.
 func (r *Runner) Start(ctx context.Context, cfg []byte, ready ReadyCheck) error {
 	r.mu.Lock()
 	if r.running {
 		r.mu.Unlock()
 		return ErrAlreadyStarted
 	}
+	cfg = append([]byte(nil), cfg...)
 	r.gen++
 	gen := r.gen
 	r.running, r.stopping = true, false
 	r.stopCh, r.done = make(chan struct{}), make(chan struct{})
+	r.output, r.outCfg = newRingBuf(outputCap), cfg
 	r.mu.Unlock()
 	firstCrash := make(chan error, 1) // this Start's first crash only
 
-	cfg = append([]byte(nil), cfg...)
 	w, err := r.spawn(cfg)
 	if err != nil {
 		r.mu.Lock()
@@ -235,15 +264,18 @@ func (r *Runner) spawn(cfg []byte) (*waiter, error) {
 	}
 	cmd.Stdin = bytes.NewReader(cfg)
 	out := newRingBuf(outputCap)
-	cmd.Stdout, cmd.Stderr = out, out
+	all := io.MultiWriter(out, r.output) // one writer: exec serializes its Writes
+	cmd.Stdout, cmd.Stderr = all, all
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrSpawn, validate.Scrub(err.Error(), cfg))
 	}
 	r.cur = cmd.Process
+	// Before Wait starts: see assignJob.
+	jobErr := assignJob(cmd.Process)
 	w := &waiter{cmd: cmd, out: out, end: make(chan error, 1)}
 	go func() { w.end <- cmd.Wait() }()
-	r.emit(Event{Kind: Started})
+	r.emit(Event{Kind: Started, Err: jobErr})
 	return w, nil
 }
 
@@ -396,9 +428,10 @@ func ignoreDone(err error) error {
 
 // ringBuf keeps the last cap bytes written to it.
 type ringBuf struct {
-	mu  sync.Mutex
-	buf []byte
-	cap int
+	mu      sync.Mutex
+	buf     []byte
+	cap     int
+	wrapped bool // older bytes were dropped
 }
 
 func newRingBuf(capacity int) *ringBuf { return &ringBuf{cap: capacity} }
@@ -409,6 +442,7 @@ func (b *ringBuf) Write(p []byte) (int, error) {
 	b.buf = append(b.buf, p...)
 	if len(b.buf) > b.cap {
 		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.cap:]...)
+		b.wrapped = true
 	}
 	return len(p), nil
 }
@@ -417,4 +451,11 @@ func (b *ringBuf) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return string(b.buf)
+}
+
+// snapshot is String and whether older bytes were dropped.
+func (b *ringBuf) snapshot() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf), b.wrapped
 }

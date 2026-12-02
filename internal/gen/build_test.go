@@ -671,3 +671,30 @@ func mustMarshal(t *testing.T, v any) []byte {
 	}
 	return b
 }
+
+// R56b: DevToolsInbound builds the dev-tools inbound and its proxy rule
+// without the AI-domain rule, which only the DevTools feature adds.
+func TestDevToolsInboundOnly(t *testing.T) {
+	src := profile.Source{Kind: profile.SourcePreset, Preset: profile.PresetAllProxy}
+	in := baseInput(nodeProfile(t, realityLink, src))
+	in.DevToolsInbound = true
+	out, _ := mustBuild(t, in)
+	ib := decode(t, out)["inbounds"].([]any)
+	if len(ib) != 4 || dig(ib, 2, "tag") != TagDevTools || dig(ib, 2, "port") != float64(20003) || dig(ib, 2, "listen") != "127.0.0.1" {
+		t.Fatalf("inbounds = %v", ib)
+	}
+	want := []any{
+		map[string]any{"type": "field", "inboundTag": []any{"api"}, "outboundTag": "api"},
+		map[string]any{"type": "field", "inboundTag": []any{"probe-in"}, "outboundTag": "proxy"},
+		map[string]any{"type": "field", "inboundTag": []any{"devtools-in"}, "outboundTag": "proxy"},
+		map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}, // source default
+	}
+	if got := ruleList(t, out); marshalAny(t, got) != marshalAny(t, want) {
+		t.Fatalf("rules:\n%s\nwant:\n%s", marshalAny(t, got), marshalAny(t, want))
+	}
+	// Its port is checked like the others.
+	in.Ports.DevTools = in.Ports.Mixed
+	if _, _, err := Build(in); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("duplicate dev-tools port with the inbound on: %v", err)
+	}
+}

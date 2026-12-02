@@ -42,6 +42,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: third_party/geo/files
+          key: geo-${{ hashFiles('third_party/geo/pin.json') }}
+      - run: go run ./tools/geofetch -dest third_party/geo/files
       - run: go run ./tools/xrayfetch -platform ${{ matrix.platform }} -dest third_party/xray/bin/${{ matrix.platform }}
       - run: echo "ZATVOR_XRAY=$GITHUB_WORKSPACE/third_party/xray/bin/${{ matrix.platform }}/${{ matrix.exe }}" >> "$GITHUB_ENV"
       - run: go vet -tags xrayint ./...
@@ -57,7 +62,7 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            pkgs: ./internal/systest/... ./internal/proc/freeze/...
+            pkgs: ./internal/systest/... ./internal/proc/freeze/... ./internal/sysproxy/... ./internal/store/... ./internal/daemon/...
           - os: ubuntu-latest
             pkgs: ./internal/systest/...
     runs-on: ${{ matrix.os }}
@@ -71,8 +76,20 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: third_party/geo/files
+          key: geo-${{ hashFiles('third_party/geo/pin.json') }}
+      - run: go run ./tools/geofetch -dest third_party/geo/files
+      # The live daemon tests (internal/daemon) run the pinned Xray.
+      - if: matrix.os == 'windows-latest'
+        run: go run ./tools/xrayfetch -platform windows-amd64 -dest third_party/xray/bin/windows-amd64
+      - if: matrix.os == 'windows-latest'
+        run: echo "ZATVOR_XRAY=$GITHUB_WORKSPACE/third_party/xray/bin/windows-amd64/xray.exe" >> "$GITHUB_ENV"
       - run: go vet -tags systemtest ./...
-      - run: go test -tags systemtest -v ${{ matrix.pkgs }}
+      # -p 1: the live tests of different packages share the runner's
+      # system proxy (HKCU), so their test binaries must not overlap.
+      - run: go test -tags systemtest -p 1 -v ${{ matrix.pkgs }}
 
   secrets:
     runs-on: ubuntu-latest

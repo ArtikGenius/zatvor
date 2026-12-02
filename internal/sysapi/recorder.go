@@ -9,11 +9,14 @@ import (
 )
 
 // Recorder implements every sysapi interface without touching the system.
-// Each call appends one JSON line {"ts","op","args"} to the writer.
+// Each call that would change the system appends one JSON line
+// {"ts","op","args"} to the writer; reads are answered from memory and not
+// recorded, so a poll (the engine's drift check) does not grow the log.
 type Recorder struct {
 	mu    sync.Mutex
 	w     io.Writer
-	proxy ProxyState
+	proxy ProxyState            // LAN settings
+	conns map[string]ProxyState // RAS entries set through SetConn
 }
 
 // NewRecorder returns a Recorder that logs to w.
@@ -44,9 +47,6 @@ func copyState(s ProxyState) ProxyState {
 func (r *Recorder) Get() (ProxyState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.record("proxy.get", struct{}{}); err != nil {
-		return ProxyState{}, err
-	}
 	return copyState(r.proxy), nil
 }
 
@@ -58,6 +58,43 @@ func (r *Recorder) Set(s ProxyState) error {
 		return err
 	}
 	r.proxy = copyState(s)
+	return nil
+}
+
+// Connections reports no RAS entries: the Recorder has none of its own.
+func (r *Recorder) Connections() ([]string, error) { return nil, nil }
+
+type connArgs struct {
+	Conn  string      `json:"conn"`
+	State *ProxyState `json:"state,omitempty"`
+}
+
+// GetConn returns the last state passed to SetConn for name, or the zero
+// state. Name "" is the LAN settings, the same as Get.
+func (r *Recorder) GetConn(name string) (ProxyState, error) {
+	if name == "" {
+		return r.Get()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return copyState(r.conns[name]), nil
+}
+
+// SetConn records the state of one connection; the OS is not changed. Name
+// "" is the LAN settings, the same as Set.
+func (r *Recorder) SetConn(name string, s ProxyState) error {
+	if name == "" {
+		return r.Set(s)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.record("proxy.set_conn", connArgs{Conn: name, State: &s}); err != nil {
+		return err
+	}
+	if r.conns == nil {
+		r.conns = map[string]ProxyState{}
+	}
+	r.conns[name] = copyState(s)
 	return nil
 }
 

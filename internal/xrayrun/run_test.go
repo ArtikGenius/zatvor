@@ -17,10 +17,14 @@ import (
 
 // TestMain turns the test binary into a fake "xray": when it is started as
 // `<bin> run -config stdin:` it reads the behaviour from the file "mode" in
-// XRAY_LOCATION_ASSET instead of running tests.
+// XRAY_LOCATION_ASSET instead of running tests. helperMain adds the
+// per-OS helper modes (the Windows job-object parent).
 func TestMain(m *testing.M) {
 	if len(os.Args) >= 4 && os.Args[1] == "run" && os.Args[2] == "-config" && os.Args[3] == "stdin:" {
 		os.Exit(fakeXray())
+	}
+	if code, ok := helperMain(); ok {
+		os.Exit(code)
 	}
 	os.Exit(m.Run())
 }
@@ -29,6 +33,14 @@ func fakeXray() int {
 	dir := os.Getenv("XRAY_LOCATION_ASSET")
 	modeB, _ := os.ReadFile(filepath.Join(dir, "mode"))
 	mode := strings.TrimSpace(string(modeB))
+	if m, ok := strings.CutSuffix(mode, "count"); ok { // count invocations first, before anything can kill us
+		mode = m
+		f, err := os.OpenFile(filepath.Join(dir, "runs"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.WriteString("run\n")
+			f.Close()
+		}
+	}
 	in, _ := io.ReadAll(os.Stdin)
 	switch mode {
 	case "echo":
@@ -446,5 +458,58 @@ func TestFailedStartKeepsNewerStart(t *testing.T) {
 	}
 	if err := r.Stop(5 * time.Second); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOutputIsScrubbedAndKeptAfterStop(t *testing.T) {
+	clk := newFakeClock()
+	r, dir := newRunner(t, "crash", clk)
+	if out := r.Output(); out != "" {
+		t.Fatalf("Output before Start = %q", out)
+	}
+	if err := r.Start(context.Background(), []byte(`{"password":"SECRET_OUT_REPLACE"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	next(t, r, Exited)
+	rs := next(t, r, Restarting)
+	clk.Advance(rs.Delay)
+	next(t, r, Exited) // the restart crashed too: its output is appended
+	if err := r.Stop(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	out := r.Output()
+	if strings.Count(out, "boom") != 2 || strings.Contains(out, "SECRET_OUT_REPLACE") || !strings.Contains(out, "***") {
+		t.Errorf("Output = %q, want both crashes, scrubbed", out)
+	}
+	// A new Start of the same runner begins a new output.
+	if err := os.WriteFile(filepath.Join(dir, "mode"), []byte("sleep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(context.Background(), []byte("{}"), nil); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop(time.Second)
+	if out := r.Output(); out != "" {
+		t.Errorf("Output after a second Start = %q, want it empty", out)
+	}
+}
+
+// Once the ring has wrapped, its first line may begin in the middle of a
+// secret, which the scrubber cannot recognize: Output drops it.
+func TestOutputDropsCutFirstLine(t *testing.T) {
+	r := New("xray-not-run", t.TempDir(), nil)
+	r.output, r.outCfg = newRingBuf(32), []byte(`{"password":"SECRETVALUE1"}`)
+	io.WriteString(r.output, "x SECRETVALUE1\nkept\n")
+	if out := r.Output(); out != "x ***\nkept\n" {
+		t.Fatalf("Output before the wrap = %q", out)
+	}
+	io.WriteString(r.output, "aaaaaaaa SECRETVALUE1 bbbb\nkept line\n") // the ring keeps only its last 32 bytes
+	out := r.Output()
+	if out != "kept line\n" {
+		t.Errorf("Output after the wrap = %q, want only the whole lines", out)
+	}
+	io.WriteString(r.output, strings.Repeat("y", 40)) // no newline left at all
+	if out := r.Output(); out != "" {
+		t.Errorf("Output of one cut line = %q, want it empty", out)
 	}
 }

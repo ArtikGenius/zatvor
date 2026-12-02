@@ -21,16 +21,23 @@ var (
 )
 
 // Ports are the loopback ports of our listeners, chosen and persisted by the
-// daemon. DevTools is used only when Input.DevTools is set.
+// daemon. DevTools is used only when Input.DevTools or DevToolsInbound is
+// set.
 type Ports struct{ Mixed, Probe, DevTools, API int }
 
 // Input is everything Build needs.
 type Input struct {
-	Profile           profile.Profile
-	Ports             Ports
-	ProbeUser         string
-	ProbePass         string
-	DevTools          bool
+	Profile   profile.Profile
+	Ports     Ports
+	ProbeUser string
+	ProbePass string
+	// DevTools is the developer-tools feature: the dev-tools inbound, its
+	// proxy rule and the AI-domain rule for every inbound.
+	DevTools bool
+	// DevToolsInbound builds the dev-tools inbound and its proxy rule
+	// without the AI-domain rule (R56b), so the feature can be turned on
+	// while connected.
+	DevToolsInbound   bool
 	AIDomains         []string // empty: the default AIDomains
 	UserBlocks        []string
 	SelectedSites     []string // selected-only preset
@@ -114,7 +121,7 @@ func Build(in Input) ([]byte, Report, error) {
 
 func validate(in Input) error {
 	ports := []int{in.Ports.Mixed, in.Ports.Probe, in.Ports.API}
-	if in.DevTools {
+	if in.devToolsInbound() {
 		ports = append(ports, in.Ports.DevTools)
 	}
 	seen := map[int]bool{}
@@ -199,6 +206,8 @@ func replacementFor(in Input, proxy, direct, block string, forLink bool) (*repla
 	}
 	return r, nil
 }
+
+func (in Input) devToolsInbound() bool { return in.DevTools || in.DevToolsInbound }
 
 func aiDomains(in Input) []string {
 	if len(in.AIDomains) == 0 {
