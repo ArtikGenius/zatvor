@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,6 +74,23 @@ func TestImportURL(t *testing.T) {
 	}
 	if strings.Contains(res.Subscription.URL, "token") {
 		t.Fatal("URL not reduced")
+	}
+}
+
+func TestImportURLThroughTunnel(t *testing.T) {
+	p := newProvider(t, nodeA)
+	e := newEnv(t, nil)
+	var dials atomic.Int32
+	e.tun.dial = func(ctx context.Context, n, a string) (net.Conn, error) {
+		dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, n, a)
+	}
+	e.tun.up.Store(true)
+	if _, err := e.svc.Import(context.Background(), p.URL+"/s", ImportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 1 || p.hits.Load() != 1 {
+		t.Fatalf("dials=%d hits=%d", dials.Load(), p.hits.Load())
 	}
 }
 
@@ -199,7 +219,7 @@ func TestImportRefusals(t *testing.T) {
 	var logs []string
 	var mu sync.Mutex
 	e := newEnv(t, func(d *Deps) {
-		d.Logf = func(f string, a ...any) { mu.Lock(); logs = append(logs, f); mu.Unlock() }
+		d.Logf = func(f string, a ...any) { mu.Lock(); logs = append(logs, fmt.Sprintf(f, a...)); mu.Unlock() }
 	})
 	const secret = "S3CR3T-pass-0000"
 	cases := []struct{ name, text, code string }{

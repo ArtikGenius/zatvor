@@ -1070,6 +1070,9 @@ func TestImportRoute(t *testing.T) {
 	f := newFake()
 	e := startServer(t, f)
 	code, body := e.req("POST", "/v1/import", `{"text":"vless://x","subscription":"s1","ua":"U/1"}`, nil)
+	if strings.Contains(body, "vless://x") {
+		t.Fatalf("response echoes the pasted text: %s", body)
+	}
 	if code != 200 || !strings.Contains(body, `"kind":"profiles"`) || !strings.Contains(body, `"manual":true`) || !strings.Contains(body, `"added":["p1"]`) {
 		t.Fatalf("%d %s", code, body)
 	}
@@ -1089,6 +1092,21 @@ func TestImportRoute(t *testing.T) {
 		if code != tc.status || !strings.Contains(body, `"code":"`+tc.code+`"`) {
 			t.Fatalf("%s: %d %s", tc.code, code, body)
 		}
+	}
+}
+
+func TestManualCannotUpdateRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	f.setErr(&subsvc.Error{Code: "manual_subscription", Message: "m"})
+	code, body := e.req("POST", "/v1/subscriptions/manual/update", "", nil)
+	if code != 409 || !strings.Contains(body, `"code":"manual_subscription"`) || f.updated != "manual" {
+		t.Fatalf("%d %s", code, body)
+	}
+	f.setErr(nil)
+	code, body = e.req("DELETE", "/v1/subscriptions/manual", "", nil)
+	if code != 200 || f.removed != "manual" {
+		t.Fatalf("%d %s", code, body)
 	}
 }
 
