@@ -60,7 +60,7 @@ Each line has its test in the owning task.
 - Produces: `settings.Settings` v2 fields `StartAtLogin bool \`json:"startAtLogin"\``, `UI UIPrefs \`json:"ui"\`` with `UIPrefs{Lang string \`json:"lang"\` ("" | "ru" | "en"); Theme string \`json:"theme"\` ("system" | "light" | "dark")}`; `settings.CurrentVersion = 2`.
 - Produces: `profile.Subscription.Routing *profile.Source` (the user's choice for the whole subscription; nil = 1a defaults) and `profile.Subscription.HappHint bool`.
 - Produces: `subsvc.(*Service).Edit(id string, e subsvc.EditRequest) (profile.Subscription, error)` with `EditRequest{UA *string; SendDevice *bool; Routing *profile.Source}`.
-- Produces routes: `GET /v1/settings` → `Settings` JSON; `PATCH /v1/subscriptions/{id}` body `{"ua"?, "sendDevice"?, "routing"?: {"kind":"provider"|"preset"|"happ", "preset"?: "all-proxy"|"all-except-ru"|"selected-only"}}` → `{"subscription": SubscriptionInfo}`. `SubscriptionInfo` gains `"happHint": bool` and `"routing": {"kind","preset"}`.
+- Produces routes: `GET /v1/settings` → `Settings` JSON; `PATCH /v1/subscriptions/{id}` body `{"ua"?, "sendDevice"?, "routing"?: {"kind":"provider"|"preset"|"happ", "preset"?: "all-proxy"|"all-except-ru"|"selected-only"}}` → `{"subscription": SubscriptionInfo}`. Kind `happ` selects the Happ routing profile already imported for this subscription (Task 2); without one → 422 `no_happ_routing`. `SubscriptionInfo` gains `"happHint": bool` and `"routing": {"kind","preset"}`.
 
 - [ ] **Step 1: Failing tests.**
   - `TestLoadV1Migrates`: a v1 file loads as v2 with `StartAtLogin == true`, `UI.Theme == "system"`, `UI.Lang == ""`, other fields unchanged; `Defaults()` has the same three values.
@@ -86,7 +86,7 @@ Each line has its test in the owning task.
 - [ ] **Step 1: Failing tests** (fixtures from `testdata/`):
   - `TestImportURL`: `https://…` (trimmed, one line) → same path as `Add` (exactly one fetch, through the tunnel when connected).
   - `TestImportLinks`: one or several share links, or base64 of them, or an Xray JSON object/array → profiles in the single manual subscription (ID `manual`, title "Мои серверы"/"My servers" chosen by the UI, `Manual true`, never fetched, never scheduled). A second import adds to it; a link with the same content is not duplicated (Diff shows it unchanged).
-  - `TestImportHappRouting`: `happ://routing/onadd/<b64>` or Happ routing JSON → stored as a Happ routing profile on the subscription named by `?sub=<id>` in the request (`{"text","subscription"}`); without a target → 400 `routing_needs_subscription`.
+  - `TestImportHappRouting`: `happ://routing/onadd/<b64>` or Happ routing JSON → stored as a Happ routing profile on the subscription named by the request field `subscription` (`{"text","subscription"}`); without a target → 400 `routing_needs_subscription`.
   - `TestImportRefusals`: `happ://crypt…` → `encrypted_not_supported`; Clash YAML → `clash_not_supported`; garbage → `unrecognized`; empty → `bad_request`. No error message or log line contains the input text (assert with a secret-looking input).
   - `TestImportValidates`: a JSON profile that fails `validate` (schema or `xray -test` fake) is refused as a whole with `invalid_profile`, and the manual subscription is unchanged.
   - `TestManualCannotUpdate`: `POST /v1/subscriptions/manual/update` → 409 `manual_subscription`; `DELETE` works and removes its profiles.
@@ -119,7 +119,7 @@ Each line has its test in the owning task.
 
 **Interfaces:**
 - Produces routes: `POST /v1/latency {"ids"?: [string]}` → `{"results":[{"id","ms"?,"code"?}]}` (via `xrayrun.Latency`, one run per outbound as the 1a note says, at most one flight at a time: a second call while one runs → 409 `busy`); `POST /v1/quit` → 202, then the daemon disconnects (journal revert), stops the API and exits 0 so the supervisor stops too. SSE event `show` (no data) when `/v1/show` is called.
-- Produces: `api.Codes() []string` — every code any route can return (API, engine, subsvc, devtools, plus Task 1–2 codes).
+- Produces: `api.Codes() []string` — every code any route can return (API, engine, subsvc, devtools, plus Task 1–2 codes), plus the UI-only `daemon_unreachable` and `daemon_not_running`.
 - Produces CLI: `zatvor profiles` (table: id, name, protocol, subscription), `zatvor add` (reads the link from stdin, never from argv, so it stays out of shell history), `zatvor connect <id>`, `zatvor disconnect`, `zatvor quit`. Exit codes as `status`: 3 daemon not running; 1 an API error (message printed from the code).
 
 - [ ] **Step 1: Failing tests.**
@@ -223,7 +223,7 @@ Sections in the nav: Обзор, Профили и подписки, Маршр�
 
 **Files:** Create `ui/src-tauri/src/selftest.rs` (cargo feature `selftest`, off in release), `scripts/ci/ui-selftest.ps1`; modify `.github/workflows/ci.yml`.
 
-- [ ] **Step 1:** The script installs the MSI built with the `selftest` feature, starts `zatvor-ui --autostart` and checks: the daemon comes up through the UI; after 50 s hidden, the UI tree's private working set ≤ 120 MB; 20 programmatic popup opens with the external `pixelwatch` median ≤ 150 ms; the page reports `styles=ok` and made no network request; a connect through the UI command path to the 1b test server reaches Connected with the tray icon state Connected; "quit" reverts the proxy (registry equals the snapshot) and leaves no zatvor process. Results go to the job summary and an artifact.
+- [ ] **Step 1:** The script installs the MSI built with the `selftest` feature, starts `zatvor-ui --autostart` and checks: the daemon comes up through the UI; after 50 s hidden, the UI tree's private working set ≤ 120 MB; 20 programmatic popup opens with the external `pixelwatch` median ≤ 150 ms; the page reports `styles=ok` and made no network request; a connect through the UI command path to the 1b test server reaches Connected with the tray icon state Connected; "quit" reverts the proxy (registry equals the snapshot) and leaves no zatvor process; at no point does a `conhost.exe` or visible console window belong to our process tree (brief §6 Windows). Results go to the job summary and an artifact.
 - [ ] **Step 2:** Run in CI; fix until green twice in a row.
 - [ ] **Step 3: Commit** `test(ui): live UI self-test on windows-latest`.
 
