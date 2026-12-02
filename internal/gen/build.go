@@ -253,6 +253,7 @@ func buildLink(in Input) (*ojson.Object, Report, error) {
 	root.Set("log", logSection(logLevel(in)))
 	root.Set("api", apiSection())
 	root.Set("stats", &ojson.Object{})
+	statsPolicy(root)
 	if rp.dns != nil {
 		root.Set("dns", rp.dns)
 	}
@@ -378,6 +379,7 @@ func buildConfig(in Input) (*ojson.Object, Report, error) {
 	root.Set("log", logSection(logLevel(in)))
 	root.Set("api", apiSection())
 	root.Set("stats", &ojson.Object{})
+	statsPolicy(root)
 	root.Set("inbounds", inbounds(in, mixedTag, fakedns))
 	root.Set("outbounds", outs)
 	root.Set("routing", rt)
@@ -590,4 +592,24 @@ func clone(v any) (any, error) {
 	default:
 		return v, nil
 	}
+}
+
+// statsPolicy turns on the outbound traffic counters (policy.system), which
+// the tray's speed reads through the stats service; Xray counts nothing
+// without them. A provider's own policy is kept, only these two keys are set.
+func statsPolicy(root *ojson.Object) {
+	pol, _ := root.Get("policy")
+	po, ok := pol.(*ojson.Object)
+	if !ok {
+		po = &ojson.Object{}
+	}
+	sys, _ := po.Get("system")
+	so, ok := sys.(*ojson.Object)
+	if !ok {
+		so = &ojson.Object{}
+	}
+	so.Set("statsOutboundUplink", true)
+	so.Set("statsOutboundDownlink", true)
+	po.Set("system", so)
+	root.Set("policy", po)
 }

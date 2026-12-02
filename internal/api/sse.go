@@ -18,6 +18,7 @@ const (
 	EventState        EventKind = "state"
 	EventSubscription EventKind = "subscription"
 	EventWarning      EventKind = "warning"
+	EventTraffic      EventKind = "traffic"
 )
 
 // Event is one entry of GET /v1/events. Only the field of its Kind is used.
@@ -26,6 +27,24 @@ type Event struct {
 	State        engine.State
 	Subscription subsvc.Event
 	Warning      engine.Error
+	Traffic      Traffic
+}
+
+// Traffic is one sample of the tunnel's traffic: the speed in bytes per
+// second over the last interval and the totals since Xray started.
+type Traffic struct {
+	Up, Down           int64 // B/s
+	UpTotal, DownTotal int64 // bytes
+}
+
+// TrafficEvent reports a traffic sample.
+func TrafficEvent(t Traffic) Event { return Event{Kind: EventTraffic, Traffic: t} }
+
+type trafficJSON struct {
+	Up        int64 `json:"up"`
+	Down      int64 `json:"down"`
+	UpTotal   int64 `json:"upTotal"`
+	DownTotal int64 `json:"downTotal"`
 }
 
 // StateEvent reports an engine state.
@@ -58,6 +77,9 @@ func (e Event) data() any {
 			res = "edited"
 		}
 		return subscriptionJSON{e.Subscription.ID, res, e.Subscription.Code, diffOf(e.Subscription.Diff)}
+	case EventTraffic:
+		t := e.Traffic
+		return trafficJSON{t.Up, t.Down, t.UpTotal, t.DownTotal}
 	case EventWarning:
 		return errorJSON{e.Warning.Code, e.Warning.Message}
 	default:

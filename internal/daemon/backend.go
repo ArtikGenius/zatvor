@@ -607,9 +607,29 @@ type fanout struct {
 	next   int
 	subs   map[int]chan api.Event
 	closed bool
+	// wake gets a signal (never blocking) whenever the subscriber count
+	// changes; the traffic sampler sleeps on it while nobody listens.
+	wake chan struct{}
 }
 
-func newFanout() *fanout { return &fanout{subs: map[int]chan api.Event{}} }
+func newFanout() *fanout {
+	return &fanout{subs: map[int]chan api.Event{}, wake: make(chan struct{}, 1)}
+}
+
+// count is the number of subscribers.
+func (f *fanout) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.subs)
+}
+
+// changed is called with mu held.
+func (f *fanout) changed() {
+	select {
+	case f.wake <- struct{}{}:
+	default:
+	}
+}
 
 func (f *fanout) subscribe(ctx context.Context) <-chan api.Event {
 	ch := make(chan api.Event, fanoutBuffer)
@@ -622,6 +642,7 @@ func (f *fanout) subscribe(ctx context.Context) <-chan api.Event {
 	id := f.next
 	f.next++
 	f.subs[id] = ch
+	f.changed()
 	context.AfterFunc(ctx, func() { f.drop(id) })
 	return ch
 }
@@ -632,6 +653,7 @@ func (f *fanout) drop(id int) {
 	if ch, ok := f.subs[id]; ok {
 		delete(f.subs, id)
 		close(ch)
+		f.changed()
 	}
 }
 
@@ -646,6 +668,7 @@ func (f *fanout) publish(e api.Event) {
 		default:
 			delete(f.subs, id)
 			close(ch)
+			f.changed()
 		}
 	}
 }
@@ -658,6 +681,7 @@ func (f *fanout) close() {
 		delete(f.subs, id)
 		close(ch)
 	}
+	f.changed()
 }
 
 // ---- the store guard ----

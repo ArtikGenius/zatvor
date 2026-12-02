@@ -14,6 +14,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,6 +116,9 @@ type Deps struct {
 	Options func() BuildOptions
 	// Safe is reported in State.
 	Safe bool
+	// Country maps the exit address to its country code (default none; State
+	// then has no country).
+	Country func(netip.Addr) string
 }
 
 func (d *Deps) defaults() {

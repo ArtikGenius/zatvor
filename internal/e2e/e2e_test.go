@@ -31,6 +31,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/validate"
 	"github.com/ArtikGenius/zatvor/internal/xraybin"
 	"github.com/ArtikGenius/zatvor/internal/xrayrun"
+	"github.com/ArtikGenius/zatvor/internal/xraystats"
 )
 
 var (
@@ -479,4 +480,61 @@ func TestE2EAwkwardSecret(t *testing.T) {
 		t.Fatal("generated config does not carry the auth and obfs password unchanged")
 	}
 	checkCarried(t, srv, echo, getThrough(t, mixed, echo, srv))
+}
+
+// TestStatsAgainstXray reads the traffic counters of a real client Xray
+// through its api inbound after one request through the tunnel.
+func TestStatsAgainstXray(t *testing.T) {
+	bin := xrayBin(t)
+	keys := NewKeys(t, bin)
+	echo := StartEcho(t)
+	target := StartTLSEcho(t, keys)
+	srv := StartReality(t, bin, keys, target.Addr)
+	n := link.Node{
+		Scheme:  "vless",
+		Remark:  "e2e stats",
+		Address: "127.0.0.1",
+		Port:    srv.Port,
+		Params: map[string]string{
+			"id":         keys.UUID,
+			"encryption": "none",
+			"flow":       "xtls-rprx-vision",
+			"security":   "reality",
+			"sni":        RealitySNI,
+			"fp":         "chrome",
+			"pbk":        keys.RealityPublic,
+			"sid":        keys.ShortID,
+			"type":       "tcp",
+		},
+	}
+	mixed, cfg := runClient(t, bin, []byte(link.Export(n)+"\n"), allProxy)
+	checkCarried(t, srv, echo, getThrough(t, mixed, echo, srv))
+
+	var root struct {
+		Inbounds []struct {
+			Tag  string `json:"tag"`
+			Port int    `json:"port"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(cfg, &root); err != nil {
+		t.Fatal(err)
+	}
+	var apiPort int
+	for _, in := range root.Inbounds {
+		if in.Tag == gen.TagAPI {
+			apiPort = in.Port
+		}
+	}
+	if apiPort == 0 {
+		t.Fatal("no api inbound in the config")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	up, down, err := xraystats.Client{Addr: fmt.Sprintf("127.0.0.1:%d", apiPort)}.Traffic(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if down <= 0 || up <= 0 {
+		t.Fatalf("traffic up %d down %d, want both > 0", up, down)
+	}
 }

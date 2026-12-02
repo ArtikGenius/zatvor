@@ -32,6 +32,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/api"
@@ -39,6 +40,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/geo/assets"
+	"github.com/ArtikGenius/zatvor/internal/geo/ipcountry"
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
@@ -247,6 +249,7 @@ func (d *daemon) run(ctx context.Context) error {
 		Clock:        o.Clock,
 		Options:      b.buildOptions,
 		Safe:         o.Mode == safemode.Safe,
+		Country:      ipcountry.Lazy(filepath.Join(o.BundledGeo, assets.V2flyGeoIP)),
 	}
 	if len(o.CheckServices) > 0 {
 		ed.CheckServices = append([]string(nil), o.CheckServices...)
@@ -271,7 +274,17 @@ func (d *daemon) run(ctx context.Context) error {
 
 	pumpCtx, stopPump := context.WithCancel(context.Background())
 	pumpDone := make(chan struct{})
-	go func() { defer close(pumpDone); b.pump(pumpCtx) }()
+	smp := &sampler{
+		clock: o.Clock, subs: b.fan.count, wake: b.fan.wake, state: b.eng.State,
+		query: queryXray, publish: b.fan.publish, logf: d.logf,
+	}
+	go func() {
+		defer close(pumpDone)
+		var wg sync.WaitGroup
+		wg.Go(func() { b.pump(pumpCtx) })
+		wg.Go(func() { smp.run(pumpCtx) })
+		wg.Wait()
+	}()
 
 	if b.settings().DevTools {
 		if _, err := b.setDevTools(true); err != nil {
