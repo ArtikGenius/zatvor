@@ -1201,3 +1201,51 @@ func TestSafeModeLogRotates(t *testing.T) {
 		t.Fatal("nothing recorded after the rotation")
 	}
 }
+
+// R56b: the dev-tools inbound is always built, but the AI-domain rule for
+// the other inbounds follows the dev-tools setting.
+func TestDevToolsInboundWithoutAIRule(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprintf("devtools=%v", on), func(t *testing.T) {
+			r := newRig(t)
+			id := r.seed()
+			r.saveSettings(func(s *settings.Settings) { s.DevTools = on })
+			run := r.start()
+			run.connect(id)
+			var cfg struct {
+				Inbounds []struct {
+					Tag string `json:"tag"`
+				} `json:"inbounds"`
+				Routing struct {
+					Rules []struct {
+						InboundTag  []string `json:"inboundTag"`
+						Domain      []string `json:"domain"`
+						OutboundTag string   `json:"outboundTag"`
+					} `json:"rules"`
+				} `json:"routing"`
+			}
+			if err := json.Unmarshal(r.runner.lastConfig(), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			inbound := false
+			for _, in := range cfg.Inbounds {
+				inbound = inbound || in.Tag == gen.TagDevTools
+			}
+			devRule, aiRule := false, false
+			for _, ru := range cfg.Routing.Rules {
+				if len(ru.InboundTag) == 1 && ru.InboundTag[0] == gen.TagDevTools && ru.OutboundTag == "proxy" {
+					devRule = true
+				}
+				for _, d := range ru.Domain {
+					aiRule = aiRule || d == gen.AIDomains[0]
+				}
+			}
+			if !inbound || !devRule {
+				t.Fatalf("inbound %v, its proxy rule %v; want both always", inbound, devRule)
+			}
+			if aiRule != on {
+				t.Fatalf("AI-domain rule present = %v with dev tools %v", aiRule, on)
+			}
+		})
+	}
+}

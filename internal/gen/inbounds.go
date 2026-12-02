@@ -87,7 +87,7 @@ func inbounds(in Input, mixedTag string, fakedns bool) []any {
 		mixedInbound(mixedTag, in.Ports.Mixed, fakedns),
 		probeInbound(in.Ports.Probe, in.ProbeUser, in.ProbePass),
 	}
-	if in.DevTools {
+	if in.devToolsInbound() {
 		list = append(list, mixedInbound(TagDevTools, in.Ports.DevTools, fakedns))
 	}
 	return append(list, apiInbound(in.Ports.API))

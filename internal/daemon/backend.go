@@ -155,9 +155,12 @@ func (b *backend) savePorts(p gen.Ports) error {
 
 // buildOptions always builds the dev-tools inbound (R56, loopback only),
 // so turning dev tools on while connected works at once: the state file
-// and the tool settings then name a port Xray already serves.
+// and the tool settings then name a port Xray already serves. The
+// AI-domain rule for the other inbounds follows the setting (R56b), so a
+// change of it applies to browser traffic at the next connect.
 func (b *backend) buildOptions() engine.BuildOptions {
-	return engine.BuildOptions{DevTools: true, LogLevel: b.settings().LogLevel}
+	s := b.settings()
+	return engine.BuildOptions{DevTools: s.DevTools || b.devOn.Load(), DevToolsInbound: true, LogLevel: s.LogLevel}
 }
 
 // ---- the operation gate ----

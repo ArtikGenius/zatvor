@@ -71,11 +71,14 @@ type Checker func(ctx context.Context, dial subfetch.Dialer) CheckResult
 
 // BuildOptions are the settings that shape the generated config.
 type BuildOptions struct {
-	DevTools      bool
-	AIDomains     []string
-	UserBlocks    []string
-	SelectedSites []string
-	LogLevel      string
+	DevTools bool // the feature: dev-tools inbound and AI-domain rule
+	// DevToolsInbound builds the dev-tools inbound without the AI-domain
+	// rule (gen.Input.DevToolsInbound).
+	DevToolsInbound bool
+	AIDomains       []string
+	UserBlocks      []string
+	SelectedSites   []string
+	LogLevel        string
 }
 
 // Deps is everything the engine works with. Assets and Proxy are required;
@@ -475,7 +478,7 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 
 	o := e.d.Options()
 	in := gen.Input{Profile: p, Ports: pp, ProbeUser: randHex(16), ProbePass: randHex(16),
-		DevTools: o.DevTools, AIDomains: o.AIDomains, UserBlocks: o.UserBlocks,
+		DevTools: o.DevTools, DevToolsInbound: o.DevToolsInbound, AIDomains: o.AIDomains, UserBlocks: o.UserBlocks,
 		SelectedSites: o.SelectedSites, LogLevel: o.LogLevel}
 	cfg, _, err := gen.Build(in)
 	if err != nil {

@@ -42,6 +42,7 @@ Known CI incident: the `secrets` CI job failed from 1f7ccd3 until eec06c6. The p
 ## Known limitations in 1b
 
 - Without autostart, a killed process tree or a power loss leaves the system proxy on a dead port until the next launch (spec §8). Revisit with autostart in 1c.
+- Turning dev tools on or off while connected changes the AI-domain rule for browser traffic (spec §6.3 layer 4) only at the next connect. The dev tools themselves use the dev-tools inbound at once.
 - With dev tools on and the daemon not connected, Claude Code and VS Code have no network: their JSON keys name the dev-tools port statically (fail-closed). Shells and the wrappers read the state file and go direct (fail-open). The 1c UI must show this next to the toggle ([ADR 0013](decisions/0013-devtool-routing-targets.md)).
 - Xray and the bundled geo files are expected next to the executable (`XrayPath`, `BundledGeo`). This matters for the installer layout in 1c.
 - Diagnostics do not redact standalone secrets shorter than 6 bytes, such as a very short Reality shortId shown alone (R52).
@@ -51,11 +52,11 @@ Known CI incident: the `secrets` CI job failed from 1f7ccd3 until eec06c6. The p
 
 ## Done in the 1b final fix wave
 
-From the final whole-branch review (rulings R56, R57). Report: `.superpowers/sdd/2026-11-22-stage-1b-zatvord-windows/final-wave-report.md`.
+From the final whole-branch review (rulings R56, R56b, R57). Report: `.superpowers/sdd/2026-11-22-stage-1b-zatvord-windows/final-wave-report.md`.
 
 - `subsvc`: a failed start-up refresh enters the 1, 2, 4, 8... minute backoff (tunnel only) instead of blocking scheduled updates for a full interval; a canceled update returns `canceled` and grows no backoff.
 - `engine`, `xrayrun`: ready checks speak each inbound's protocol (`xrayrun.SOCKSReady`: no-auth SOCKS5 on the mixed inbound, password SOCKS5 with the probe credentials on the probe inbound), so a foreign listener never yields Connected. The re-check after a failed recovery backs off 10 s, 20 s, 40 s... up to 5 minutes.
-- `daemon`: the dev-tools inbound is always built (R56), so the toggle applies at once; vanished discovery files are rewritten without restarting the API, so operations in flight survive (R57); the supervisor's revert also empties `Run/devtools.proxy`.
+- `daemon`: the dev-tools inbound and its proxy rule are always built (R56), so the dev tools can use it as soon as the toggle is on; the AI-domain rule for browser traffic still follows the setting (R56b); vanished discovery files are rewritten without restarting the API, so operations in flight survive (R57); the supervisor's revert also empties `Run/devtools.proxy`.
 - `sysapi`, `rotlog`: `safe-mode.jsonl` records writes only and rotates at 5 MiB like `zatvord.log`.
 - `api`: `shutting_down` is HTTP 503.
 - `diag`: the query of a foreign PAC URL is masked.

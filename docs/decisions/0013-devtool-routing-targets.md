@@ -50,8 +50,11 @@ overwrite the user's own edits.
   default on client Windows is Restricted) lets profiles run. Otherwise the target is `Missing` with a note.
   An existing profile is edited regardless.
 - **Toggle.** The setting is saved in `settings`. Every connect builds the dev-tools inbound, loopback only,
-  whether dev tools are on or not (R56), so a change while connected applies at once: the targets name a
-  port Xray already serves. When a connect re-picks the dev-tool port, the daemon enables the targets again
+  with its rule that sends its traffic to the proxy, whether dev tools are on or not (R56). So turning dev
+  tools on while connected makes the inbound usable at once: the targets name a port Xray already serves.
+  The AI-domain rule, which sends the AI provider domains of every inbound (the browser's too) to the proxy
+  (spec §6.3 layer 4), is built only while the setting is on (R56b). A change of the setting reaches that
+  rule at the next connect. When a connect re-picks the dev-tool port, the daemon enables the targets again
   with the new port.
 
 ## Consequences

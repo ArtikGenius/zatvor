@@ -73,13 +73,17 @@ func blockRules(blocks []string, blockTag string) []any {
 	return []any{rule("domain", strList(blocks), target{tag: blockTag})}
 }
 
-// devToolRules is layer 4: the dev-tools inbound and the AI domains go to
-// the proxy target. Layer 3 (per-app rules) is empty in stage 1a.
-func devToolRules(on bool, domains []string, proxy target) []any {
-	if !on {
+// devToolRules is layer 4: the dev-tools inbound goes to the proxy target
+// whenever it is built, and the AI domains of every inbound only when the
+// feature is on. Layer 3 (per-app rules) is empty in stage 1a.
+func devToolRules(inbound, on bool, domains []string, proxy target) []any {
+	if !inbound && !on {
 		return nil
 	}
 	rules := []any{rule("inboundTag", []any{TagDevTools}, proxy)}
+	if !on {
+		return rules
+	}
 	if domains = nonEmpty(domains); len(domains) > 0 {
 		rules = append(rules, rule("domain", strList(domains), proxy))
 	}
@@ -104,7 +108,7 @@ func prependedRules(in Input, proxy target, blockTag string) []any {
 	var out []any
 	out = append(out, internalRules(proxy)...)
 	out = append(out, blockRules(in.UserBlocks, blockTag)...)
-	out = append(out, devToolRules(in.DevTools, domains, proxy)...)
+	out = append(out, devToolRules(in.devToolsInbound(), in.DevTools, domains, proxy)...)
 	out = append(out, bootstrapRules(in.BootstrapAllProxy, proxy)...)
 	return out
 }
