@@ -35,6 +35,8 @@
   "error.encrypted.hint": "Zatvor cannot read it yet. Ask the provider for a regular link.",
   "error.encrypted_not_supported": "Encrypted links are not supported yet",
   "error.encrypted_not_supported.hint": "Ask the provider for a regular link.",
+  "error.file_too_large": "The file is too large",
+  "error.file_too_large.hint": "Choose a file with only the subscription link or a single config (up to 63 KB).",
   "error.file_unreadable": "Could not read the file",
   "error.file_unreadable.hint": "Pick a text file with the subscription link or the config.",
   "error.file_unwritable": "Could not save the file",

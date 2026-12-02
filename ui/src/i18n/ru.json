@@ -35,6 +35,8 @@
   "error.encrypted.hint": "Zatvor пока не умеет её читать. Попросите у поставщика обычную ссылку.",
   "error.encrypted_not_supported": "Зашифрованные ссылки пока не поддерживаются",
   "error.encrypted_not_supported.hint": "Попросите у поставщика обычную ссылку.",
+  "error.file_too_large": "Файл слишком большой",
+  "error.file_too_large.hint": "Выберите файл только со ссылкой на подписку или одним конфигом (до 63 КБ).",
   "error.file_unreadable": "Не удалось прочитать файл",
   "error.file_unreadable.hint": "Выберите текстовый файл со ссылкой на подписку или конфигом.",
   "error.file_unwritable": "Не удалось сохранить файл",

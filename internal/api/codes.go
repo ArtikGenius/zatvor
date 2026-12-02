@@ -27,6 +27,8 @@ const (
 	CodeDaemonNotRunning  = "daemon_not_running"
 	CodeFileUnreadable    = "file_unreadable"
 	CodeFileUnwritable    = "file_unwritable"
+	// CodeFileTooLarge: a picked file does not fit in one import request.
+	CodeFileTooLarge = "file_too_large"
 )
 
 // Codes is every code a client can meet: the API's own, the engine's (as
@@ -40,6 +42,7 @@ func Codes() []string {
 		CodeForbidden, CodeBadRequest, CodeNotFound, CodeBodyTooLarge, CodeSettingsEmpty,
 		CodeInternal, CodeShuttingDown, CodeBusy, CodeLatencyFailed, CodeLatencyTimeout,
 		CodeDaemonUnreachable, CodeDaemonNotRunning, CodeFileUnreadable, CodeFileUnwritable,
+		CodeFileTooLarge,
 
 		engine.CodeCanceled, engine.CodeSuperseded, engine.CodePortsUnavailable, engine.CodeBuildFailed,
 		engine.CodeGeoPrepareFailed, engine.CodeGeoMissingTag, engine.CodeConfigInvalid,

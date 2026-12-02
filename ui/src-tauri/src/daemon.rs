@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -115,6 +115,18 @@ impl Daemon {
 
     /// The daemon of the discovery file, if it checks out (see the module
     /// comment). It never starts one.
+    /// Whether --autostart should go on. A running daemon answers through
+    /// GET /v1/settings; without one, startAtLogin is read (never written)
+    /// from the settings file, so that nothing is started to learn it.
+    pub fn start_at_login(&self) -> bool {
+        if self.current().is_some() {
+            if let Ok(s) = self.call("GET", "settings", None) {
+                return s["startAtLogin"] != Value::Bool(false);
+            }
+        }
+        self.run.parent().is_none_or(|base| start_at_login_file(&base.join(SETTINGS_FILE)))
+    }
+
     pub fn verify(&self) -> Option<Conn> {
         let d = api::read_discovery(&self.run)?;
         if !pid_alive(d.pid) {
@@ -238,6 +250,24 @@ impl Daemon {
             }
             sleep(backoff.next_delay());
         }
+    }
+}
+
+/// The daemon's settings file in the data directory (Go appdir.SettingsFile);
+/// safe and live mode share it.
+const SETTINGS_FILE: &str = "settings.json";
+
+/// startAtLogin as Go's settings.Load sees it: a missing, damaged or newer
+/// file gives the default (true), and a version 1 file migrates to true.
+fn start_at_login_file(path: &Path) -> bool {
+    let mut raw = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(1 << 20).read_to_end(&mut raw));
+    let Ok(v) = read.map_err(|_| ()).and_then(|_| serde_json::from_slice::<Value>(&raw).map_err(|_| ())) else {
+        return true;
+    };
+    match v["version"].as_u64() {
+        Some(2) => v["startAtLogin"].as_bool().unwrap_or(false),
+        _ => true,
     }
 }
 
@@ -548,6 +578,55 @@ mod tests {
         wait_for(|| slept.lock().unwrap().len() >= 7);
         assert_eq!(*rec.events.lock().unwrap(), ["daemon:down"], "down once, not per attempt");
         assert_eq!(*slept.lock().unwrap(), [500, 1000, 2000, 4000, 8000, 10000, 10000]);
+    }
+
+    #[test]
+    fn start_at_login_from_the_file_without_a_daemon() {
+        let base = tempdir("sal-file");
+        std::fs::create_dir_all(base.join("run")).unwrap();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let sp = spawns.clone();
+        let d = Daemon::new(
+            run_dir(&base),
+            Box::new(move || {
+                sp.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let file = base.join("settings.json");
+        assert!(d.start_at_login(), "no file: the Go default (true)");
+        for (body, want) in [
+            (r#"{"version":2,"startAtLogin":false,"ui":{"lang":"","theme":"system"}}"#, false),
+            (r#"{"version":2,"startAtLogin":true}"#, true),
+            (r#"{"version":1,"logLevel":"warning"}"#, true), // v1 migrates to true
+            (r#"{"version":9,"startAtLogin":false}"#, true), // newer: the daemon refuses it
+            ("{damaged", true),
+            ("", true),
+        ] {
+            std::fs::write(&file, body).unwrap();
+            assert_eq!(d.start_at_login(), want, "{body}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "the file is never written");
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 0, "reading the setting starts nothing");
+        assert!(!base.join("settings.json.bak").exists());
+    }
+
+    #[test]
+    fn start_at_login_from_a_running_daemon() {
+        let base = tempdir("sal-api");
+        let run = run_dir(&base);
+        std::fs::create_dir_all(&run).unwrap();
+        // The file says true, the running daemon (whose view wins) says false.
+        std::fs::write(base.join("settings.json"), r#"{"version":2,"startAtLogin":true}"#).unwrap();
+        let f = fake::start(Arc::new(|_, r: &Req, s: &mut TcpStream| match r.path.as_str() {
+            "/v1/settings" => fake::json(s, 200, r#"{"version":2,"startAtLogin":false}"#),
+            _ => fake::json(s, 200, r#"{"phase":"disconnected"}"#),
+        }));
+        write_discovery(&run, f.port, std::process::id());
+        let d = Daemon::new(run, no_spawn());
+        assert!(!d.start_at_login());
+        let paths: Vec<String> = f.reqs.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, ["/v1/status", "/v1/settings"]);
     }
 
     #[test]

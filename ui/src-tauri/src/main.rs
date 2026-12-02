@@ -4,7 +4,7 @@
 //!
 //! Flags: --safe (passed on to a zatvord it starts), --data-dir <base>
 //! (the daemon's data directory), --autostart (started at login: exits when
-//! the settings say startAtLogin false, and opens no window).
+//! startAtLogin is false, without starting the daemon, and opens no window).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -22,11 +22,17 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
-use api::{error, BAD_REQUEST, BODY_TOO_LARGE, FILE_UNREADABLE, INTERNAL};
+use api::{error, BAD_REQUEST, FILE_TOO_LARGE, FILE_UNREADABLE, INTERNAL};
 use daemon::{Daemon, Sink};
 
-/// The largest file pick_file reads.
-const MAX_PICK: u64 = 1 << 20;
+/// The API's request body limit (internal/api MaxBody).
+const MAX_BODY: usize = 64 << 10;
+/// Room in an import request for everything but the text ({"text":…,} and
+/// the ua and subscription fields the page may add).
+const ENVELOPE: usize = 1 << 10;
+/// The largest file pick_file reads: its text, as a JSON string (two quotes
+/// included), must leave ENVELOPE free in MAX_BODY.
+const MAX_PICK: usize = MAX_BODY - ENVELOPE - 2;
 
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -132,8 +138,8 @@ async fn save_diag(app: AppHandle, core: State<'_, Core>) -> Result<Option<Strin
     .await
 }
 
-/// The text of a file the user picks (≤ 1 MiB), for import; null when the
-/// user cancelled.
+/// The text of a file the user picks, for import: at most what fits in one
+/// API request body (file_too_large otherwise); null when the user cancelled.
 #[tauri::command]
 async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
     blocking(move || {
@@ -147,13 +153,21 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
 
 fn read_text(path: &std::path::Path) -> Result<String, Value> {
     let unreadable = || error(FILE_UNREADABLE, "could not read the file");
+    let too_large = || error(FILE_TOO_LARGE, "the file does not fit in an import request");
     let mut buf = Vec::new();
-    std::fs::File::open(path).and_then(|f| f.take(MAX_PICK + 1).read_to_end(&mut buf)).map_err(|_| unreadable())?;
-    if buf.len() as u64 > MAX_PICK {
-        return Err(error(BODY_TOO_LARGE, "the file is larger than 1 MiB"));
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_PICK as u64 + 1).read_to_end(&mut buf))
+        .map_err(|_| unreadable())?;
+    if buf.len() > MAX_PICK {
+        return Err(too_large());
     }
     let text = String::from_utf8(buf).map_err(|_| unreadable())?;
-    Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+    let text = text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text);
+    // JSON escaping can grow the text (control characters six-fold).
+    if Value::String(text.clone()).to_string().len() > MAX_PICK + 2 {
+        return Err(too_large());
+    }
+    Ok(text)
 }
 
 /// Asks the daemon to quit (it reverts what it changed), then exits.
@@ -214,16 +228,14 @@ impl Sink for AppSink {
 /// Starts the daemon if needed, applies --autostart and the tray language,
 /// then follows the event stream for the rest of the run.
 fn run_core(app: AppHandle, d: Core, args: Args) {
-    if let Ok((_, spawned)) = d.ensure() {
+    // At login with start-at-login off, exit before anything starts: a
+    // daemon start would re-apply dev tools and update subscriptions.
+    if args.autostart && !d.start_at_login() {
+        app.exit(0);
+        return;
+    }
+    if d.ensure().is_ok() {
         if let Ok(settings) = d.call("GET", "settings", None) {
-            if args.autostart && settings["startAtLogin"] == Value::Bool(false) {
-                // Started only to read the setting: stop it again.
-                if spawned {
-                    let _ = d.call("POST", "quit", None);
-                }
-                app.exit(0);
-                return;
-            }
             tray::set_lang(&app, settings["ui"]["lang"].as_str().unwrap_or(""));
         }
     }
@@ -302,10 +314,19 @@ mod tests {
         assert_eq!(read_text(&p).unwrap(), "vless://x");
         std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
         assert_eq!(read_text(&p).unwrap_err()["code"], FILE_UNREADABLE);
-        std::fs::write(&p, vec![b'a'; (MAX_PICK + 1) as usize]).unwrap();
-        assert_eq!(read_text(&p).unwrap_err()["code"], BODY_TOO_LARGE);
-        std::fs::write(&p, vec![b'a'; MAX_PICK as usize]).unwrap();
-        assert_eq!(read_text(&p).unwrap().len(), MAX_PICK as usize);
+        // The import request ({"text": ...} plus the page's other fields)
+        // must fit the API's 64 KiB body limit.
+        std::fs::write(&p, vec![b'a'; MAX_PICK]).unwrap();
+        assert_eq!(read_text(&p).unwrap().len(), MAX_PICK);
+        let body = serde_json::json!({"text": read_text(&p).unwrap(), "ua": "x".repeat(200), "subscription": "s"});
+        assert!(body.to_string().len() <= 64 << 10);
+        std::fs::write(&p, vec![b'a'; MAX_PICK + 1]).unwrap();
+        assert_eq!(read_text(&p).unwrap_err()["code"], FILE_TOO_LARGE);
+        std::fs::write(&p, vec![b'a'; 1 << 20]).unwrap();
+        assert_eq!(read_text(&p).unwrap_err()["code"], FILE_TOO_LARGE);
+        // short on disk, but JSON escaping makes it too large
+        std::fs::write(&p, vec![b'\x01'; MAX_PICK / 2]).unwrap();
+        assert_eq!(read_text(&p).unwrap_err()["code"], FILE_TOO_LARGE);
         assert_eq!(read_text(&dir.join("none")).unwrap_err()["code"], FILE_UNREADABLE);
     }
 }

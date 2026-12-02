@@ -18,9 +18,9 @@ pub const DAEMON_UNREACHABLE: &str = "daemon_unreachable";
 pub const DAEMON_NOT_RUNNING: &str = "daemon_not_running";
 pub const BAD_REQUEST: &str = "bad_request";
 pub const INTERNAL: &str = "internal";
-pub const BODY_TOO_LARGE: &str = "body_too_large";
 pub const FILE_UNREADABLE: &str = "file_unreadable";
 pub const FILE_UNWRITABLE: &str = "file_unwritable";
+pub const FILE_TOO_LARGE: &str = "file_too_large";
 
 /// An error body like the API's: {code, message}.
 pub fn error(code: &str, message: &str) -> Value {
@@ -651,7 +651,7 @@ mod tests {
                 DAEMON_NOT_RUNNING,
                 BAD_REQUEST,
                 INTERNAL,
-                BODY_TOO_LARGE,
+                FILE_TOO_LARGE,
                 FILE_UNREADABLE,
                 FILE_UNWRITABLE,
             ] {
