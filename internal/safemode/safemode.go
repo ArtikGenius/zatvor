@@ -1,15 +1,24 @@
 // Package safemode decides whether a Zatvor binary may change the system.
 //
 // In safe mode nothing on the host is touched: system calls go to the
-// recorder in package sysapi instead. Every build (dev and, until a stage
-// ships releases, release too) defaults to safe and refuses live mode unless
-// ZATVOR_ALLOW_LIVE=1 is also set (only CI jobs set it: systemtest-windows, proto-tun). Any doubt resolves to safe.
+// recorder in package sysapi instead. The build default (ADR 0004, "Release
+// builds") is "safe" for dev builds and tests, "live" for the MSI and the
+// macOS CLI build, "safe-only" for the portable zip. A safe build refuses
+// live mode unless ZATVOR_ALLOW_LIVE=1 is also set (only CI jobs set it:
+// systemtest-windows, proto-tun). Any doubt resolves to safe, and an
+// unknown build default never resolves to live.
 package safemode
 
 import (
+	"runtime"
 	"strconv"
 	"strings"
 )
+
+// buildDefault is set at link time:
+// -ldflags "-X github.com/ArtikGenius/zatvor/internal/safemode.buildDefault=live"
+// Values: "safe", "live", "safe-only". Anything else is refused.
+var buildDefault = "safe"
 
 // Mode is safe or live.
 type Mode int
@@ -36,7 +45,30 @@ const (
 	// SourceLiveRefused: live was asked for but this build needs
 	// ZATVOR_ALLOW_LIVE=1, which was not set; the mode is safe.
 	SourceLiveRefused
+	// SourceBuild: the mode comes from the build ("live" or "safe-only"
+	// build default), not from a flag or ZATVOR_SAFE.
+	SourceBuild
+	// SourceSafeOnlyRefused: --live was given to a safe-only build. The
+	// mode is safe and the caller must exit 2.
+	SourceSafeOnlyRefused
+	// SourceBadBuild: the build default is not a known value. The mode is
+	// safe and the caller must exit 2.
+	SourceBadBuild
 )
+
+// Fatal reports whether the caller must refuse to start (exit 2).
+func (s Source) Fatal() bool { return s == SourceSafeOnlyRefused || s == SourceBadBuild }
+
+// Message is the text for a fatal source, empty for the others.
+func (s Source) Message() string {
+	switch s {
+	case SourceSafeOnlyRefused:
+		return "this build is safe-only"
+	case SourceBadBuild:
+		return "invalid build default mode"
+	}
+	return ""
+}
 
 func (s Source) String() string {
 	switch s {
@@ -46,6 +78,12 @@ func (s Source) String() string {
 		return "flag"
 	case SourceLiveRefused:
 		return "live refused: ZATVOR_ALLOW_LIVE=1 not set"
+	case SourceBuild:
+		return "build default"
+	case SourceSafeOnlyRefused:
+		return "live refused: this build is safe-only"
+	case SourceBadBuild:
+		return "invalid build default"
 	default:
 		return "build default"
 	}
@@ -59,11 +97,30 @@ func (s Source) String() string {
 // through to env/default. Args after "--" are not flags. A live result
 // needs env ZATVOR_ALLOW_LIVE=1 exactly (all builds for now); otherwise the
 // result is (Safe, SourceLiveRefused).
+//
+// Build defaults: "safe" is all of the above. "live" (MSI, macOS CLI) is
+// live unless --safe or ZATVOR_SAFE=1 (any other non-empty ZATVOR_SAFE value
+// except 0 is doubt: safe) and needs no ZATVOR_ALLOW_LIVE; off Windows,
+// where live does not exist, it is safe with SourceBuild. "safe-only" (the
+// portable zip) is always safe; --live gives SourceSafeOnlyRefused. Any
+// other value gives (Safe, SourceBadBuild).
 func Resolve(args []string, env func(string) string) (Mode, Source) {
+	return resolve(args, env, runtime.GOOS, buildDefault)
+}
+
+func resolve(args []string, env func(string) string, goos, def string) (Mode, Source) {
 	if env == nil {
 		env = func(string) string { return "" }
 	}
-	mode, src := buildDefault, SourceBuildDefault
+	switch def {
+	case "safe", "live", "safe-only":
+	default:
+		return Safe, SourceBadBuild
+	}
+	mode, src := Safe, SourceBuildDefault
+	if def == "live" {
+		mode, src = Live, SourceBuild
+	}
 
 	var sawSafe, sawLive bool
 	for _, a := range args {
@@ -93,6 +150,12 @@ func Resolve(args []string, env func(string) string) (Mode, Source) {
 			sawLive = true
 		}
 	}
+	if def == "safe-only" {
+		if sawLive && !sawSafe {
+			return Safe, SourceSafeOnlyRefused
+		}
+		return Safe, SourceBuild
+	}
 	switch {
 	case sawSafe:
 		mode, src = Safe, SourceFlag
@@ -109,7 +172,13 @@ func Resolve(args []string, env func(string) string) (Mode, Source) {
 		}
 	}
 
-	if mode == Live && liveNeedsAllow && env("ZATVOR_ALLOW_LIVE") != "1" {
+	if def == "live" {
+		if mode == Live && goos != "windows" {
+			return Safe, SourceBuild
+		}
+		return mode, src
+	}
+	if mode == Live && env("ZATVOR_ALLOW_LIVE") != "1" {
 		return Safe, SourceLiveRefused
 	}
 	return mode, src

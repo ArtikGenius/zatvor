@@ -7,8 +7,10 @@
 // the daemon until its stdin closes, which is how the supervisor stops it
 // (and why a killed supervisor takes its child down cleanly).
 //
-// Safe mode is the default; live mode needs --live (or ZATVOR_SAFE=0)
-// together with ZATVOR_ALLOW_LIVE=1, and Windows (ADR 0004).
+// Dev builds are safe by default; live mode needs --live (or ZATVOR_SAFE=0)
+// together with ZATVOR_ALLOW_LIVE=1, and Windows. Release builds set the
+// default at link time: live (MSI, macOS CLI), safe-only (portable zip)
+// (ADR 0004). The child gets the mode the parent resolved as --safe/--live.
 package main
 
 import (
@@ -40,7 +42,7 @@ func run(args []string, env func(string) string, stdin io.Reader, stdout, stderr
 	fs.SetOutput(stderr)
 	showVersion := fs.Bool("version", false, "print the version and exit")
 	fs.Bool("safe", false, "safe mode: change nothing on the system (the default)")
-	fs.Bool("live", false, "live mode: change the system; needs ZATVOR_ALLOW_LIVE=1 and Windows")
+	fs.Bool("live", false, "live mode: change the system; dev builds also need ZATVOR_ALLOW_LIVE=1; Windows only")
 	printMode := fs.Bool("print-mode", false, "print the resolved mode and its source, then exit")
 	supervised := fs.Bool("supervised", false, "run the daemon itself (the supervisor's child) until stdin closes")
 	dataDir := fs.String("data-dir", "", "the data directory (default: the per-user directory of this OS)")
@@ -59,7 +61,14 @@ func run(args []string, env func(string) string, stdin io.Reader, stdout, stderr
 		return 0
 	case *printMode:
 		fmt.Fprintf(stdout, "%s (%s)\n", mode, src)
+		if src.Fatal() {
+			return 2
+		}
 		return 0
+	}
+	if src.Fatal() {
+		fmt.Fprintf(stderr, "zatvord: %s\n", src.Message())
+		return 2
 	}
 	if src == safemode.SourceLiveRefused {
 		fmt.Fprintln(stderr, "zatvord: live mode refused (ZATVOR_ALLOW_LIVE=1 is not set); running in safe mode")
