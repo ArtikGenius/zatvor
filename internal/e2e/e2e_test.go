@@ -530,7 +530,7 @@ func TestStatsAgainstXray(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	up, down, err := xraystats.Client{Addr: fmt.Sprintf("127.0.0.1:%d", apiPort)}.Traffic(ctx)
+	up, down, err := xraystats.Client{Addr: fmt.Sprintf("127.0.0.1:%d", apiPort), Tags: []string{"proxy"}}.Traffic(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

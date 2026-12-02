@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,12 +23,18 @@ const timeout = 2 * time.Second
 // Client talks to the api inbound of one Xray run.
 type Client struct {
 	Addr string // host:port, loopback only
+	// Tags are the exact tags of the outbounds that carry tunnel traffic
+	// (gen.Report.ProxyOutbounds). With none, Traffic reads nothing.
+	Tags []string
 }
 
-// Traffic returns the bytes sent (up) and received (down) through every
-// outbound whose tag starts with "proxy" since Xray started
-// (outbound>>>proxy*>>>traffic>>>uplink|downlink).
+// Traffic returns the bytes sent (up) and received (down) since Xray started
+// through the outbounds named in Tags
+// (outbound>>>TAG>>>traffic>>>uplink|downlink, exact tag match).
 func (c Client) Traffic(ctx context.Context) (up, down int64, err error) {
+	if len(c.Tags) == 0 {
+		return 0, 0, nil
+	}
 	host, _, err := net.SplitHostPort(c.Addr)
 	if err != nil {
 		return 0, 0, errors.New("xraystats: bad address")
@@ -42,13 +49,13 @@ func (c Client) Traffic(ctx context.Context) (up, down int64, err error) {
 		return 0, 0, fmt.Errorf("xraystats: %w", err)
 	}
 	defer conn.Close()
-	resp, err := command.NewStatsServiceClient(conn).QueryStats(ctx, &command.QueryStatsRequest{Pattern: "outbound>>>proxy"})
+	resp, err := command.NewStatsServiceClient(conn).QueryStats(ctx, &command.QueryStatsRequest{Pattern: "outbound>>>"})
 	if err != nil {
 		return 0, 0, fmt.Errorf("xraystats: query: %w", err)
 	}
 	for _, s := range resp.GetStat() {
 		parts := strings.Split(s.GetName(), ">>>")
-		if len(parts) != 4 || parts[0] != "outbound" || !strings.HasPrefix(parts[1], "proxy") || parts[2] != "traffic" {
+		if len(parts) != 4 || parts[0] != "outbound" || !slices.Contains(c.Tags, parts[1]) || parts[2] != "traffic" {
 			continue
 		}
 		switch parts[3] {

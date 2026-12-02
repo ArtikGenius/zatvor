@@ -275,7 +275,7 @@ func (d *daemon) run(ctx context.Context) error {
 	pumpCtx, stopPump := context.WithCancel(context.Background())
 	pumpDone := make(chan struct{})
 	smp := &sampler{
-		clock: o.Clock, subs: b.fan.count, wake: b.fan.wake, state: b.eng.State,
+		clock: o.Clock, subs: b.fan.count, wake: b.fan.wake, state: b.eng.State, tags: b.eng.ProxyTags,
 		query: queryXray, publish: b.fan.publish, logf: d.logf,
 	}
 	go func() {

@@ -3,9 +3,12 @@ package engine_test
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/ojson"
+	"github.com/ArtikGenius/zatvor/internal/profile"
 )
 
 func TestSinceAndCountry(t *testing.T) {
@@ -38,5 +41,33 @@ func TestSinceAndCountry(t *testing.T) {
 	}
 	if st := g.e.State(); st.Country != "" || st.Since != nil {
 		t.Fatalf("after disconnect: country %q since %v", st.Country, st.Since)
+	}
+}
+
+func TestProxyTags(t *testing.T) {
+	g := newRig(t, nil)
+	if g.e.ProxyTags() != nil {
+		t.Fatal("tags before connect")
+	}
+	if err := g.e.Connect(context.Background(), linkProfile(t)); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, g.e, engine.Connected)
+	if got := g.e.ProxyTags(); !slices.Equal(got, []string{"proxy"}) {
+		t.Fatalf("link tags = %v", got)
+	}
+
+	cfg, err := ojson.Parse([]byte(`{"outbounds":[{"tag":"vless-nl","protocol":"vless"},{"tag":"proxy-dialer","protocol":"socks"}],
+	"routing":{"rules":[{"type":"field","network":"tcp,udp","outboundTag":"vless-nl"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := profile.Profile{ID: "json-1", Name: "J", Config: cfg.(*ojson.Object)}
+	if err := g.e.Connect(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, g.e, engine.Connected)
+	if got := g.e.ProxyTags(); !slices.Equal(got, []string{"vless-nl"}) {
+		t.Fatalf("json tags = %v, want [vless-nl]", got)
 	}
 }

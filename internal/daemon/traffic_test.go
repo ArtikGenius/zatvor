@@ -34,8 +34,10 @@ func (f *statsFake) QueryStats(context.Context, *command.QueryStatsRequest) (*co
 	}
 	d := f.down[min(n, len(f.down))-1]
 	return &command.QueryStatsResponse{Stat: []*command.Stat{
-		{Name: "outbound>>>proxy>>>traffic>>>downlink", Value: d},
-		{Name: "outbound>>>proxy>>>traffic>>>uplink", Value: d / 10},
+		{Name: "outbound>>>vless-nl>>>traffic>>>downlink", Value: d},
+		{Name: "outbound>>>vless-nl>>>traffic>>>uplink", Value: d / 10},
+		// a helper outbound that is not the proxy tag must not count
+		{Name: "outbound>>>proxy-dialer>>>traffic>>>downlink", Value: 1_000_000},
 	}}, nil
 }
 
@@ -68,6 +70,7 @@ func startSampler(t *testing.T, f *statsFake, phase engine.Phase) *samplerRig {
 	s := &sampler{
 		clock: r.clk, subs: r.fan.count, wake: r.fan.wake,
 		state:   func() engine.State { return engine.State{Phase: phase, Ports: gen.Ports{API: f.port}} },
+		tags:    func() []string { return []string{"vless-nl"} },
 		query:   queryXray,
 		publish: func(e api.Event) { r.events <- e },
 		logf:    func(string, ...any) { r.logs.Add(1) },

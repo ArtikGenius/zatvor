@@ -35,16 +35,19 @@ func serve(t *testing.T, f *fake) string {
 	return l.Addr().String()
 }
 
-func TestTrafficSumsProxyOutbounds(t *testing.T) {
+func TestTrafficSumsExactTags(t *testing.T) {
 	f := &fake{stats: []*command.Stat{
-		{Name: "outbound>>>proxy>>>traffic>>>uplink", Value: 10},
-		{Name: "outbound>>>proxy>>>traffic>>>downlink", Value: 100},
-		{Name: "outbound>>>proxy2>>>traffic>>>uplink", Value: 1},
-		{Name: "outbound>>>proxy2>>>traffic>>>downlink", Value: 2},
+		{Name: "outbound>>>vless-nl>>>traffic>>>uplink", Value: 10},
+		{Name: "outbound>>>vless-nl>>>traffic>>>downlink", Value: 100},
+		{Name: "outbound>>>vless-de>>>traffic>>>uplink", Value: 1},
+		{Name: "outbound>>>vless-de>>>traffic>>>downlink", Value: 2},
+		{Name: "outbound>>>proxy-dialer>>>traffic>>>downlink", Value: 9000},
+		{Name: "outbound>>>vless-nl2>>>traffic>>>downlink", Value: 9001},
 		{Name: "outbound>>>direct>>>traffic>>>downlink", Value: 5000},
-		{Name: "inbound>>>proxy>>>traffic>>>downlink", Value: 7000},
+		{Name: "inbound>>>vless-nl>>>traffic>>>downlink", Value: 7000},
 	}}
-	up, down, err := Client{Addr: serve(t, f)}.Traffic(context.Background())
+	c := Client{Addr: serve(t, f), Tags: []string{"vless-nl", "vless-de"}}
+	up, down, err := c.Traffic(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,9 +56,17 @@ func TestTrafficSumsProxyOutbounds(t *testing.T) {
 	}
 }
 
+func TestTrafficNoTags(t *testing.T) {
+	f := &fake{}
+	up, down, err := Client{Addr: serve(t, f)}.Traffic(context.Background())
+	if err != nil || up != 0 || down != 0 || f.calls.Load() != 0 {
+		t.Fatalf("up %d down %d err %v calls %d", up, down, err, f.calls.Load())
+	}
+}
+
 func TestTrafficRefusesNonLoopback(t *testing.T) {
 	for _, a := range []string{"192.0.2.1:1", "example.com:80", "nonsense"} {
-		if _, _, err := (Client{Addr: a}).Traffic(context.Background()); err == nil {
+		if _, _, err := (Client{Addr: a, Tags: []string{"x"}}).Traffic(context.Background()); err == nil {
 			t.Errorf("%q: want an error", a)
 		}
 	}
@@ -65,7 +76,7 @@ func TestTrafficError(t *testing.T) {
 	f := &fake{}
 	addr := serve(t, f)
 	f.err = context.DeadlineExceeded
-	if _, _, err := (Client{Addr: addr}).Traffic(context.Background()); err == nil {
+	if _, _, err := (Client{Addr: addr, Tags: []string{"x"}}).Traffic(context.Background()); err == nil {
 		t.Fatal("want an error")
 	}
 }

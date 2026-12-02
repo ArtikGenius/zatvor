@@ -26,14 +26,15 @@ type sampler struct {
 	subs    func() int
 	wake    <-chan struct{}
 	state   func() engine.State
-	query   func(ctx context.Context, addr string) (up, down int64, err error)
+	tags    func() []string // the outbounds that carry tunnel traffic
+	query   func(ctx context.Context, addr string, tags []string) (up, down int64, err error)
 	publish func(api.Event)
 	logf    func(string, ...any)
 }
 
 // queryXray reads the totals from the stats API at addr.
-func queryXray(ctx context.Context, addr string) (int64, int64, error) {
-	return xraystats.Client{Addr: addr}.Traffic(ctx)
+func queryXray(ctx context.Context, addr string, tags []string) (int64, int64, error) {
+	return xraystats.Client{Addr: addr, Tags: tags}.Traffic(ctx)
 }
 
 type totals struct {
@@ -78,7 +79,7 @@ func (s *sampler) sample(ctx context.Context, prev **totals, lastLog *time.Time)
 		return
 	}
 	now := s.clock.Now()
-	up, down, err := s.query(ctx, "127.0.0.1:"+strconv.Itoa(st.Ports.API))
+	up, down, err := s.query(ctx, "127.0.0.1:"+strconv.Itoa(st.Ports.API), s.tags())
 	if err != nil {
 		if lastLog.IsZero() || now.Sub(*lastLog) >= statsLogEvery {
 			*lastLog = now

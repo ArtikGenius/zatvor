@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -721,5 +722,25 @@ func TestOutboundStatsPolicy(t *testing.T) {
 	m := decode(t, out)
 	if dig(m, "policy", "levels", "0", "handshake") == nil || dig(m, "policy", "system", "statsInboundUplink") != true {
 		t.Fatalf("provider policy not kept: %v", m["policy"])
+	}
+}
+
+func TestProxyOutbounds(t *testing.T) {
+	in := func(cfg string) Input {
+		return baseInput(profile.Profile{Config: parseObj(t, []byte(cfg)), RoutingSource: profile.Source{}})
+	}
+	_, rep := mustBuild(t, in(`{"outbounds":[{"tag":"vless-nl","protocol":"vless"},{"tag":"proxy-dialer","protocol":"socks"}],
+	"routing":{"rules":[{"type":"field","network":"tcp,udp","outboundTag":"vless-nl"}]}}`))
+	if rep.ProxyTag != "vless-nl" || !slices.Equal(rep.ProxyOutbounds, []string{"vless-nl"}) {
+		t.Fatalf("report = %+v", rep)
+	}
+	_, rep = mustBuild(t, in(`{"outbounds":[{"tag":"proxy-dialer","protocol":"socks"},{"tag":"nl-1","protocol":"vless"},{"tag":"nl-2","protocol":"vless"},{"tag":"de-1","protocol":"vless"}],
+	"routing":{"balancers":[{"tag":"bal","selector":["nl-"]}],"rules":[{"type":"field","network":"tcp,udp","balancerTag":"bal"}]}}`))
+	if rep.ProxyTag != "bal" || !slices.Equal(rep.ProxyOutbounds, []string{"nl-1", "nl-2"}) {
+		t.Fatalf("balancer report = %+v", rep)
+	}
+	_, rep = mustBuild(t, baseInput(nodeProfile(t, realityLink, profile.Source{})))
+	if !slices.Equal(rep.ProxyOutbounds, []string{"proxy"}) {
+		t.Fatalf("link report = %+v", rep)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -211,6 +212,7 @@ type session struct {
 	in        gen.Input // the profile's own build input (no bootstrap)
 	pg        *assets.ProfileGeo
 	cfg       []byte               // config running now
+	proxyTags []string             // outbounds that carry tunnel traffic (gen.Report.ProxyOutbounds)
 	dir       string               // its geo set
 	runner    Runner               // the adopted runner (Start succeeded)
 	events    <-chan xrayrun.Event // its events; nil when none is adopted
@@ -270,6 +272,17 @@ func (e *Engine) ProbeDialer() (subfetch.Dialer, bool) {
 		return nil, false
 	}
 	return socksDialer(s.in.Ports.Probe, s.in.ProbeUser, s.in.ProbePass), true
+}
+
+// ProxyTags are the tags of the running config's outbounds that carry
+// tunnel traffic, for the traffic counters; nil without a session.
+func (e *Engine) ProxyTags() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sess == nil {
+		return nil
+	}
+	return slices.Clone(e.sess.proxyTags)
 }
 
 // newRunner makes the runner of one Xray run and remembers it for
@@ -484,7 +497,7 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 	in := gen.Input{Profile: p, Ports: pp, ProbeUser: randHex(16), ProbePass: randHex(16),
 		DevTools: o.DevTools, DevToolsInbound: o.DevToolsInbound, AIDomains: o.AIDomains, UserBlocks: o.UserBlocks,
 		SelectedSites: o.SelectedSites, LogLevel: o.LogLevel}
-	cfg, _, err := gen.Build(in)
+	cfg, rep, err := gen.Build(in)
 	if err != nil {
 		return nil, profileError(CodeBuildFailed, "cannot build the Xray config", err, p)
 	}
@@ -534,7 +547,7 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 	work, workCancel := context.WithCancel(sctx)
 	s := &session{ctx: sctx, cancel: scancel, done: make(chan struct{}),
 		work: work, workCancel: workCancel,
-		prof: p, in: in, pg: pg, cfg: cfg, dir: dir,
+		prof: p, in: in, pg: pg, cfg: cfg, dir: dir, proxyTags: rep.ProxyOutbounds,
 		bootstrap: boot, xrayUp: true, applied: true}
 	s.adopt(r)
 	return s, nil
