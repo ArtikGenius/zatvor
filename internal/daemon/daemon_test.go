@@ -645,6 +645,20 @@ func TestPutSettingsValidates(t *testing.T) {
 	if got := cur(); got.Ports != base.Ports || !got.UpdateOnStart {
 		t.Fatalf("saved %+v, want the current ports and UpdateOnStart", got)
 	}
+
+	// The UI choices survive a PUT and a reload; a v1 PUT is refused.
+	s = cur()
+	s.StartAtLogin, s.UI.Theme = false, "dark"
+	if st, body := run.call("PUT", "/v1/settings", s); st != 200 {
+		t.Fatalf("PUT: %d %s", st, body)
+	}
+	if got := cur(); got.Version != 2 || got.StartAtLogin || got.UI.Theme != "dark" {
+		t.Fatalf("reloaded %+v", got)
+	}
+	s.Version = 1
+	if st, _ := run.call("PUT", "/v1/settings", s); st != http.StatusBadRequest {
+		t.Fatalf("v1 PUT: %d, want 400", st)
+	}
 }
 
 func TestFanoutNeverBlocks(t *testing.T) {

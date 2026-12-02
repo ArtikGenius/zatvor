@@ -256,3 +256,21 @@ func TestLoadV1Migrates(t *testing.T) {
 }
 
 func contains(b []byte, sub string) bool { return strings.Contains(string(b), sub) }
+
+func TestSaveOldVersionWritesV2(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "settings.json")
+	in := full()
+	in.Version = 1
+	in.StartAtLogin = false
+	in.UI.Theme = "dark"
+	if err := Save(p, in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != 2 || got.StartAtLogin || got.UI.Theme != "dark" {
+		t.Fatalf("got %+v", got)
+	}
+}

@@ -101,8 +101,8 @@ func parse(data []byte) (Settings, error) {
 
 // Save writes s to path atomically. The current file becomes ".bak" only if it
 // is a valid settings file, so a damaged file never replaces a good backup.
-// The zero Settings over an existing non-empty file is ErrRefuseEmpty. A zero
-// Version is written as CurrentVersion.
+// The zero Settings over an existing non-empty file is ErrRefuseEmpty. The file is
+// always written as CurrentVersion.
 func Save(path string, s Settings) error {
 	if s.Version > CurrentVersion {
 		return fmt.Errorf("%w: version %d", ErrNewerVersion, s.Version)
@@ -120,9 +120,9 @@ func Save(path string, s Settings) error {
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
-	if s.Version == 0 {
-		s.Version = CurrentVersion
-	}
+	// Always write the current format, so that a value a caller kept from an
+	// older version is not reloaded as a migrated v1 file.
+	s.Version = CurrentVersion
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("settings: encode: %w", err)
