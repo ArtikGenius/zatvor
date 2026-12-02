@@ -46,7 +46,17 @@ func TestHelperChild(t *testing.T) {
 	if err := os.WriteFile(path+".tmp", []byte(strconv.Itoa(n)), 0o600); err != nil {
 		os.Exit(9)
 	}
-	if err := os.Rename(path+".tmp", path); err != nil {
+	// On Windows the rename fails with a sharing violation while the test
+	// is reading the counter (starts polls it), so retry briefly: a failed
+	// count must not turn into an extra crash.
+	var err error
+	for i := 0; i < 100; i++ {
+		if err = os.Rename(path+".tmp", path); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
 		os.Exit(9)
 	}
 	crashes, _ := strconv.Atoi(os.Getenv(crashesEnv))
