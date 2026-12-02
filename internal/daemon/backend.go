@@ -272,6 +272,15 @@ func (b *backend) AddSubscription(ctx context.Context, rawURL, ua string) (profi
 	return b.svc.Add(ctx, rawURL, ua)
 }
 
+func (b *backend) ImportText(ctx context.Context, text string, o subsvc.ImportOptions) (subsvc.ImportResult, error) {
+	ctx, done, err := b.enter(ctx)
+	defer done()
+	if err != nil {
+		return subsvc.ImportResult{}, err
+	}
+	return b.svc.Import(ctx, text, o)
+}
+
 func (b *backend) UpdateSubscription(ctx context.Context, id string) (profile.Diff, error) {
 	ctx, done, err := b.enter(ctx)
 	defer done()
@@ -502,6 +511,9 @@ func (b *backend) updateOnStart(ctx context.Context) {
 	for _, sub := range b.svc.List() {
 		if ctx.Err() != nil {
 			return
+		}
+		if sub.Manual {
+			continue
 		}
 		if _, err := b.svc.Update(ctx, sub.ID, subsvc.Start); err != nil {
 			var se *subsvc.Error

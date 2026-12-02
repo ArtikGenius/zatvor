@@ -47,6 +47,8 @@ type fakeBackend struct {
 	err       error // returned by every mutating call when set
 	connected string
 	added     [2]string
+	imported  string
+	importOpt subsvc.ImportOptions
 	updated   string
 	removed   string
 	edited    string
@@ -155,6 +157,17 @@ func (f *fakeBackend) AddSubscription(_ context.Context, rawURL, ua string) (pro
 	}
 	s := profile.Subscription{ID: "s1", URL: rawURL, UA: ua, SendDevice: true}
 	return s, profile.Diff{Added: []string{"p1"}}, nil
+}
+
+func (f *fakeBackend) ImportText(_ context.Context, text string, o subsvc.ImportOptions) (subsvc.ImportResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.imported, f.importOpt = text, o
+	if f.err != nil {
+		return subsvc.ImportResult{}, f.err
+	}
+	return subsvc.ImportResult{Kind: "profiles", Subscription: profile.Subscription{ID: "manual", Manual: true},
+		Diff: profile.Diff{Added: []string{"p1"}}}, nil
 }
 
 func (f *fakeBackend) UpdateSubscription(_ context.Context, id string) (profile.Diff, error) {
@@ -1050,6 +1063,32 @@ func TestEditSubscriptionRoute(t *testing.T) {
 	code, body = e.req("PATCH", "/v1/subscriptions/s1", `{"routing":{"kind":"happ"}}`, nil)
 	if code != 422 || !strings.Contains(body, `"code":"no_happ_routing"`) {
 		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestImportRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("POST", "/v1/import", `{"text":"vless://x","subscription":"s1","ua":"U/1"}`, nil)
+	if code != 200 || !strings.Contains(body, `"kind":"profiles"`) || !strings.Contains(body, `"manual":true`) || !strings.Contains(body, `"added":["p1"]`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	if f.imported != "vless://x" || f.importOpt.Subscription != "s1" || f.importOpt.UA != "U/1" {
+		t.Fatalf("%q %+v", f.imported, f.importOpt)
+	}
+	code, body = e.req("POST", "/v1/import", `{"text":"  "}`, nil)
+	if code != 400 || !strings.Contains(body, `"code":"bad_request"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	for _, tc := range []struct {
+		code   string
+		status int
+	}{{"routing_needs_subscription", 400}, {"manual_subscription", 409}, {"unrecognized", 422}, {"invalid_profile", 422}} {
+		f.setErr(&subsvc.Error{Code: tc.code, Message: "m"})
+		code, body = e.req("POST", "/v1/import", `{"text":"abc"}`, nil)
+		if code != tc.status || !strings.Contains(body, `"code":"`+tc.code+`"`) {
+			t.Fatalf("%s: %d %s", tc.code, code, body)
+		}
 	}
 }
 

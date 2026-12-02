@@ -70,6 +70,9 @@ type Backend interface {
 	// SubscriptionInfo.
 	Subscriptions() []profile.Subscription
 	AddSubscription(ctx context.Context, rawURL, ua string) (profile.Subscription, profile.Diff, error)
+	// ImportText imports pasted text: a subscription URL, share links, Xray
+	// JSON or a Happ routing profile.
+	ImportText(ctx context.Context, text string, o subsvc.ImportOptions) (subsvc.ImportResult, error)
 	// UpdateSubscription is the user's update button.
 	UpdateSubscription(ctx context.Context, id string) (profile.Diff, error)
 	RemoveSubscription(id string) error

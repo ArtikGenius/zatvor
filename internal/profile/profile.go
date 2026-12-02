@@ -73,6 +73,9 @@ type Subscription struct {
 	// HappHint: the provider looks Happ-oriented and our UA is not a Happ
 	// one; set by Apply, cleared when the UA is edited.
 	HappHint bool
+	// Manual marks the one subscription of pasted links and JSON configs:
+	// it has no URL and is never fetched.
+	Manual   bool
 	LastGood time.Time
 	Profiles []Profile
 }

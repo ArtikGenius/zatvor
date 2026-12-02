@@ -42,6 +42,14 @@ const (
 	CodeNoProviderRouting = "no_provider_routing"
 	CodeNoHappRouting     = "no_happ_routing"
 	CodeInvalidRouting    = "invalid_routing"
+
+	CodeBadRequest               = "bad_request"
+	CodeInvalidProfile           = "invalid_profile"
+	CodeEncryptedNotSupported    = "encrypted_not_supported"
+	CodeClashNotSupported        = "clash_not_supported"
+	CodeUnrecognized             = "unrecognized"
+	CodeRoutingNeedsSubscription = "routing_needs_subscription"
+	CodeManualSubscription       = "manual_subscription"
 )
 
 // Error is the typed error of every Service method.
@@ -228,6 +236,9 @@ func (s *Service) update(ctx context.Context, id string, trig Trigger) (profile.
 	}
 	if old == nil {
 		return profile.Diff{}, fail(CodeNotFound, "no such subscription")
+	}
+	if old.Manual {
+		return profile.Diff{}, fail(CodeManualSubscription, "the manual subscription has no URL and cannot be updated")
 	}
 	if trig == Start {
 		// Hold the scheduler off while the start-up request is in flight, so

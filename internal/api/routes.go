@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/devtools"
@@ -48,14 +49,16 @@ type errorJSON struct {
 // Status codes by error code. Codes not listed are 422: the request was
 // understood but the operation failed.
 var codeStatus = map[string]int{
-	CodeForbidden:         http.StatusForbidden,
-	CodeBadRequest:        http.StatusBadRequest,
-	CodeNotFound:          http.StatusNotFound,
-	CodeBodyTooLarge:      http.StatusRequestEntityTooLarge,
-	CodeSettingsEmpty:     http.StatusBadRequest,
-	CodeInternal:          http.StatusInternalServerError,
-	CodeShuttingDown:      http.StatusServiceUnavailable,
-	subsvc.CodeInvalidURL: http.StatusBadRequest,
+	CodeForbidden:                       http.StatusForbidden,
+	CodeBadRequest:                      http.StatusBadRequest,
+	CodeNotFound:                        http.StatusNotFound,
+	CodeBodyTooLarge:                    http.StatusRequestEntityTooLarge,
+	CodeSettingsEmpty:                   http.StatusBadRequest,
+	CodeInternal:                        http.StatusInternalServerError,
+	CodeShuttingDown:                    http.StatusServiceUnavailable,
+	subsvc.CodeInvalidURL:               http.StatusBadRequest,
+	subsvc.CodeRoutingNeedsSubscription: http.StatusBadRequest,
+	subsvc.CodeManualSubscription:       http.StatusConflict,
 	// subsvc.CodeNotFound is "not_found" as well.
 	engine.CodeProxyConflict:    http.StatusConflict,
 	engine.CodeNoConflict:       http.StatusConflict,
@@ -196,6 +199,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/disconnect", s.disconnect)
 	mux.HandleFunc("GET /v1/subscriptions", s.subscriptions)
 	mux.HandleFunc("POST /v1/subscriptions", s.addSubscription)
+	mux.HandleFunc("POST /v1/import", s.importText)
 	mux.HandleFunc("POST /v1/subscriptions/{id}/update", s.updateSubscription)
 	mux.HandleFunc("DELETE /v1/subscriptions/{id}", s.removeSubscription)
 	mux.HandleFunc("PATCH /v1/subscriptions/{id}", s.editSubscription)
@@ -306,6 +310,33 @@ func (s *Server) addSubscription(w http.ResponseWriter, r *http.Request) {
 		Subscription SubscriptionInfo `json:"subscription"`
 		Diff         diffJSON         `json:"diff"`
 	}{subscriptionInfo(sub), diffOf(diff)})
+}
+
+// importText: POST /v1/import. The text holds secrets and is never echoed.
+func (s *Server) importText(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text         string `json:"text"`
+		UA           string `json:"ua"`
+		Subscription string `json:"subscription"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		writeError(w, badRequest("text is required"))
+		return
+	}
+	res, err := s.b.ImportText(opContext(r), req.Text, subsvc.ImportOptions{UA: req.UA, Subscription: req.Subscription})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Kind         string           `json:"kind"`
+		Subscription SubscriptionInfo `json:"subscription"`
+		Diff         diffJSON         `json:"diff"`
+	}{res.Kind, subscriptionInfo(res.Subscription), diffOf(res.Diff)})
 }
 
 func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request) {
@@ -505,6 +536,7 @@ type SubscriptionInfo struct {
 	LastGood         *time.Time  `json:"lastGood,omitempty"`
 	Profiles         int         `json:"profiles"`
 	HappHint         bool        `json:"happHint"`
+	Manual           bool        `json:"manual"`
 	Routing          RoutingInfo `json:"routing"`
 }
 
@@ -521,7 +553,7 @@ func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
 		Upload: s.Info.Upload, Download: s.Info.Download, Total: s.Info.Total,
 		UpdateInterval: int64(s.Info.UpdateInterval / time.Second), Announce: s.Info.Announce,
 		HWIDNotSupported: s.Info.HWIDNotSupported, HWIDLimitReached: s.Info.HWIDLimitReached,
-		Profiles: len(s.Profiles), HappHint: s.HappHint,
+		Profiles: len(s.Profiles), HappHint: s.HappHint, Manual: s.Manual,
 	}
 	switch {
 	case s.Routing != nil:

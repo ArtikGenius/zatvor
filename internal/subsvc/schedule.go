@@ -101,6 +101,9 @@ func (s *Service) runDue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if sub.Manual {
+			continue
+		}
 		now := s.d.Clock.Now()
 		iv := interval(sub.Info.UpdateInterval)
 		s.mu.Lock()
