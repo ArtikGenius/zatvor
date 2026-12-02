@@ -7,8 +7,11 @@ import (
 	"testing"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/gen"
+	"github.com/ArtikGenius/zatvor/internal/geo/assets"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/subfetch"
 )
 
 func TestSinceAndCountry(t *testing.T) {
@@ -69,5 +72,45 @@ func TestProxyTags(t *testing.T) {
 	waitPhase(t, g.e, engine.Connected)
 	if got := g.e.ProxyTags(); !slices.Equal(got, []string{"vless-nl"}) {
 		t.Fatalf("json tags = %v, want [vless-nl]", got)
+	}
+}
+
+// A geo switch rewrites the proxy tags while the traffic sampler reads them.
+func TestProxyTagsDuringGeoSwitch(t *testing.T) {
+	socks := newSocksRecorder(t)
+	pp := testPorts
+	pp.Probe = socks.port()
+	g := newRig(t, func(d *engine.Deps) {
+		d.InitialPorts = pp
+		d.Ports = func(prev gen.Ports) (gen.Ports, bool, error) { return pp, prev != pp, nil }
+	})
+	g.w.bootstrap = true
+	release := make(chan struct{})
+	g.w.fetch = func(ctx context.Context, pg assets.ProfileGeo, dial subfetch.Dialer) error {
+		<-release
+		return nil
+	}
+	if err := g.e.Connect(context.Background(), happProfile(t)); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = g.e.ProxyTags()
+			}
+		}
+	}()
+	close(release)
+	waitFor(t, "switch", func() bool { return len(g.w.startsCopy()) == 2 && !g.e.State().GeoBootstrap })
+	close(stop)
+	<-done
+	if got := g.e.ProxyTags(); len(got) == 0 {
+		t.Fatal("no tags after the switch")
 	}
 }

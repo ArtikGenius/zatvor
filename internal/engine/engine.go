@@ -320,6 +320,13 @@ func (e *Engine) setXrayUp(s *session, up bool) {
 	e.mu.Unlock()
 }
 
+// setProxyTags changes s.proxyTags under mu, where ProxyTags reads it.
+func (e *Engine) setProxyTags(s *session, tags []string) {
+	e.mu.Lock()
+	s.proxyTags = tags
+	e.mu.Unlock()
+}
+
 func (e *Engine) bumpGen() {
 	e.mu.Lock()
 	e.netGen++
