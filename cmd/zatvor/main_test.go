@@ -31,7 +31,13 @@ type fakeAPI struct {
 // and Host check.
 func newFakeAPI(t *testing.T, routes map[string]http.HandlerFunc) *fakeAPI {
 	t.Helper()
-	f := &fakeAPI{t: t, dataDir: newDataDir(t), token: randomToken(t)}
+	return newFakeAPIAt(t, newDataDir(t), routes)
+}
+
+// newFakeAPIAt is newFakeAPI in an existing data directory.
+func newFakeAPIAt(t *testing.T, dataDir string, routes map[string]http.HandlerFunc) *fakeAPI {
+	t.Helper()
+	f := &fakeAPI{t: t, dataDir: dataDir, token: randomToken(t)}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
 		if r.Host != f.srv.Listener.Addr().String() || r.Header.Get("Authorization") != "Bearer "+f.token {

@@ -254,6 +254,10 @@ impl Sink for AppSink {
     fn show(&self) {
         show_panel(&self.0);
     }
+
+    fn exit(&self) {
+        self.0.exit(0);
+    }
 }
 
 /// Starts the daemon if needed, applies --autostart and the tray language,

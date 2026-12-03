@@ -18,11 +18,11 @@ Directory with xray.exe (tools/xrayfetch -platform windows-amd64 output).
 Directory with the geo files (tools/geofetch output).
 
 .PARAMETER TestMsiVersions
-Extra MSI versions built from the same live payload into <Out>\test (for
+Extra MSI versions (MSI form x.y.z, lower than the release) built from the same live payload into <Out>\test (for
 the upgrade test; never released).
 
 .EXAMPLE
-installer\build.ps1 -Version 0.1.0-dev.7 -TestMsiVersions 0.0.1
+installer\build.ps1 -Version 0.1.0-dev.7 -TestMsiVersions 0.0.1,0.0.2
 #>
 param(
     [Parameter(Mandatory)][string]$Version,
@@ -40,13 +40,17 @@ function Invoke-Native([string]$What, [scriptblock]$Block) {
     if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
 }
 
-# 0.1.0 or v0.1.0 -> 0.1.0; 0.1.0-dev.12 -> MSI 0.1.0.12 (the MSI 4th field
-# is the CI run number; Windows Installer ignores it when comparing for
-# upgrades, so releases differ in the first three fields).
+# 0.1.0 or v0.1.0 -> MSI 0.1.0; 0.1.0-dev.12 -> MSI 0.0.12. Windows Installer
+# ignores the 4th field when comparing for upgrades, so the CI run number is
+# the 3rd: dev builds upgrade each other in place, and every release (>= 0.1.0)
+# is newer than any dev build (the run number stays below 65536).
 $Version = $Version.TrimStart('v')
 if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?$') { throw "bad version '$Version' (want x.y.z or x.y.z-dev.N)" }
 $msiVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
-if ($Matches[4]) { $msiVersion += ".$($Matches[4])" }
+if ($Matches[4]) {
+    if ([int]$Matches[4] -gt 65535) { throw "run number $($Matches[4]) does not fit the MSI version" }
+    $msiVersion = "0.0.$($Matches[4])"
+}
 
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue

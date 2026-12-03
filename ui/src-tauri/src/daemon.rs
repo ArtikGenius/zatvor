@@ -82,6 +82,30 @@ pub trait Sink: Send + Sync {
     fn emit(&self, event: &str, data: Value);
     /// The daemon's "show" event: someone asked for the window.
     fn show(&self);
+    /// The daemon is gone because Zatvor is being uninstalled or upgraded
+    /// (see take_uninstall_marker): the app must exit so its files can go.
+    fn exit(&self);
+}
+
+/// A file in the run directory that `zatvor uninstall-cleanup` writes
+/// before it asks the daemon to quit. The UI that sees the daemon go and
+/// finds it removes it and exits: the installer closes the UI through the
+/// product, never by looking for processes. Go: cmd/zatvor/uninstall.go.
+const UNINSTALL_MARKER: &str = "uninstalling";
+/// A marker older than this is left over from an uninstall that failed.
+const MARKER_FRESH: Duration = Duration::from_secs(600);
+
+/// Removes the marker and returns true when a fresh one is there.
+pub fn take_uninstall_marker(run: &Path) -> bool {
+    let p = run.join(UNINSTALL_MARKER);
+    let fresh = std::fs::metadata(&p)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map_or(true, |age| age < MARKER_FRESH))
+        .unwrap_or(false);
+    if p.exists() {
+        let _ = std::fs::remove_file(&p);
+    }
+    fresh
 }
 
 /// How long ensure waits for a started daemon's discovery file.
@@ -223,6 +247,10 @@ impl Daemon {
         let mut backoff = Backoff::new();
         let mut up: Option<bool> = None;
         loop {
+            if take_uninstall_marker(&self.run) {
+                sink.exit();
+                return;
+            }
             if let Some(conn) = self.current() {
                 match self.client.events(&conn) {
                     Ok(r) => {
@@ -247,6 +275,10 @@ impl Daemon {
             if up != Some(false) {
                 sink.emit("daemon:down", json!({}));
                 up = Some(false);
+            }
+            if take_uninstall_marker(&self.run) {
+                sink.exit();
+                return;
             }
             sleep(backoff.next_delay());
         }
@@ -493,6 +525,45 @@ mod tests {
         fn show(&self) {
             self.shows.fetch_add(1, Ordering::SeqCst);
         }
+        fn exit(&self) {
+            self.events.lock().unwrap().push("exit".into());
+        }
+    }
+
+    #[test]
+    fn exits_when_the_daemon_goes_for_an_uninstall() {
+        let run = tempdir("uninstall-marker");
+        let f = fake::start(Arc::new(|_, r: &Req, s: &mut TcpStream| {
+            if r.path == "/v1/events" {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                let _ = s.write_all(b"event: state\ndata: {\"phase\":\"disconnected\"}\n\n");
+                return; // the daemon drops the stream: it quit
+            }
+            fake::json(s, 200, r#"{"phase":"disconnected"}"#)
+        }));
+        write_discovery(&run, f.port, std::process::id());
+        let d = Arc::new(Daemon::new(run.clone(), no_spawn()));
+        let rec = Arc::new(Rec::default());
+        let (d2, rec2) = (d.clone(), rec.clone());
+        let h = std::thread::spawn(move || d2.watch(&*rec2, &|_| std::thread::sleep(Duration::from_millis(1))));
+        wait_for(|| rec.events.lock().unwrap().iter().any(|e| e == "daemon:down"));
+        std::fs::write(run.join(UNINSTALL_MARKER), b"").unwrap();
+        h.join().unwrap(); // watch returns instead of reconnecting forever
+        assert_eq!(rec.events.lock().unwrap().last().unwrap(), "exit");
+        assert!(!run.join(UNINSTALL_MARKER).exists(), "the marker is the acknowledgement: it is removed");
+    }
+
+    #[test]
+    fn stale_marker_is_ignored_and_removed() {
+        let run = tempdir("stale-marker");
+        let p = run.join(UNINSTALL_MARKER);
+        std::fs::write(&p, b"").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+        assert!(!take_uninstall_marker(&run));
+        assert!(!p.exists());
+        std::fs::write(&p, b"").unwrap();
+        assert!(take_uninstall_marker(&run));
     }
 
     fn wait_for(cond: impl Fn() -> bool) {

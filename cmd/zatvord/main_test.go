@@ -398,8 +398,8 @@ func TestRevertOnlyLeavesRunningDaemonAlone(t *testing.T) {
 	defer release()
 	var out, errOut bytes.Buffer
 	code := run([]string{"--revert-only", "--safe", "--data-dir", base}, func(string) string { return "" }, nil, &out, &errOut)
-	if code != 1 || !strings.Contains(errOut.String(), "running") {
-		t.Fatalf("exit %d, stderr %q; want 1 and a running-daemon message", code, errOut.String())
+	if code != 3 || !strings.Contains(errOut.String(), "running") {
+		t.Fatalf("exit %d, stderr %q; want 3 and a running-daemon message", code, errOut.String())
 	}
 	if p := pending(t, filepath.Join(dirs.Journal, "safe")); len(p) != 1 {
 		t.Fatalf("a running daemon's journal was reverted (%d pending)", len(p))

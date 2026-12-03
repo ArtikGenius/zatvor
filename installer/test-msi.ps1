@@ -9,9 +9,10 @@ developer PC.
 .PARAMETER Msi
 The release MSI (the build under test).
 
-.PARAMETER OldMsi
-An older-version MSI built from the same payload; the release MSI must
-upgrade it in place.
+.PARAMETER OldMsis
+Two older-version MSIs (oldest first, e.g. 0.0.1 and 0.0.2) built from the
+same payload: the second must upgrade the first in place (dev to dev), and
+the release MSI the second (dev to release).
 
 .PARAMETER Testserver
 tools/testserver built with -tags systemtest (see its package comment).
@@ -29,11 +30,11 @@ The portable safe-only zip (optional).
 Where msiexec and daemon logs go (default: msi-test-logs).
 
 .EXAMPLE
-installer\test-msi.ps1 -Msi dist\zatvor-0.1.0-dev.7.msi -OldMsi dist\test\zatvor-0.0.1.msi -Testserver testserver.exe -Xray xray.exe -Version 0.1.0-dev.7 -Zip dist\zatvor-portable-safe-0.1.0-dev.7.zip
+installer\test-msi.ps1 -Msi dist\zatvor-0.1.0-dev.7.msi -OldMsis dist\test\zatvor-0.0.1.msi,dist\test\zatvor-0.0.2.msi -Testserver testserver.exe -Xray xray.exe -Version 0.1.0-dev.7 -Zip dist\zatvor-portable-safe-0.1.0-dev.7.zip
 #>
 param(
     [Parameter(Mandatory)][string]$Msi,
-    [Parameter(Mandatory)][string]$OldMsi,
+    [Parameter(Mandatory)][string[]]$OldMsis,
     [Parameter(Mandatory)][string]$Testserver,
     [Parameter(Mandatory)][string]$Xray,
     [Parameter(Mandatory)][string]$Version,
@@ -51,7 +52,8 @@ $env:ZATVOR_ALLOW_LIVE = '1'
 Remove-Item Env:ZATVOR_SAFE -ErrorAction SilentlyContinue
 
 $Msi = (Resolve-Path $Msi).Path
-$OldMsi = (Resolve-Path $OldMsi).Path
+$OldMsis = @($OldMsis | ForEach-Object { (Resolve-Path $_).Path })
+if ($OldMsis.Count -ne 2) { throw "-OldMsis wants two MSIs, got $($OldMsis.Count)" }
 $Testserver = (Resolve-Path $Testserver).Path
 $Xray = (Resolve-Path $Xray).Path
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -182,6 +184,7 @@ function Connect-ThroughTestServer($ts) {
 }
 
 $ts = $null
+$ui = $null
 try {
     $before = Get-ProxySnapshot
     "system proxy before install: $(Format-Snapshot $before)"
@@ -189,14 +192,18 @@ try {
         throw 'the runner already has a Zatvor install'
     }
 
-    # ---- install the old version, upgrade it in place ----
-    Check ((Install-Msi $OldMsi 'install-old') -eq 0) 'install of the older MSI succeeds'
+    # ---- install, then upgrade in place: dev to dev, dev to release ----
+    # The MSI version of the release under test (build.ps1: dev builds are 0.0.<run>).
+    $relVer = if ($Version -match '-dev\.(\d+)$') { "0.0.$($Matches[1])" } else { $Version }
+    Check ((Install-Msi $OldMsis[0] 'install-old') -eq 0) 'install of the oldest MSI succeeds'
+    Check (@(Get-Arp).Count -eq 1) "one ARP entry after the first install ($(@(Get-Arp).Count))"
+    Check ((Install-Msi $OldMsis[1] 'upgrade-dev') -eq 0) 'dev to dev upgrade succeeds'
     $arp = @(Get-Arp)
-    Check ($arp.Count -eq 1) "one ARP entry after the first install ($($arp.Count))"
+    Check ($arp.Count -eq 1 -and $arp[0].Version -eq '0.0.2') "dev to dev: one ARP entry, version 0.0.2 ($($arp.Count): $(($arp | ForEach-Object { $_.Version }) -join ','))"
     Check ((Install-Msi $Msi 'upgrade') -eq 0) 'upgrade to the release MSI succeeds'
     $arp = @(Get-Arp)
-    Check ($arp.Count -eq 1) "one ARP entry after the upgrade ($($arp.Count))"
-    Check ((Install-Msi $OldMsi 'downgrade') -ne 0) 'installing the older MSI over the newer one is refused'
+    Check ($arp.Count -eq 1 -and $arp[0].Version -eq $relVer) "dev to release: one ARP entry, version $relVer ($($arp.Count): $(($arp | ForEach-Object { $_.Version }) -join ','))"
+    Check ((Install-Msi $OldMsis[0] 'downgrade') -ne 0) 'installing an older MSI over the newer one is refused'
     Check (@(Get-Arp).Count -eq 1) 'still one ARP entry after the refused downgrade'
 
     # ---- what the install put on the machine ----
@@ -220,12 +227,18 @@ try {
     $ts = Start-TestServer
     $daemon = Start-Daemon 'daemon-a'
     $server = Connect-ThroughTestServer $ts
+    # The UI runs during the uninstall, as it does for a real user (Run key).
+    # It is started from the installed path; --autostart opens no window.
+    $ui = Start-Process -FilePath (Join-Path $InstallDir 'zatvor-ui.exe') -ArgumentList '--autostart' -PassThru
+    Start-Sleep -Seconds 5
+    Check (-not $ui.HasExited) 'A: the UI is running before the uninstall'
     try {
         $r = Invoke-WebRequest -UseBasicParsing -Proxy "http://$server" -Uri "http://$($ts.Echo)/ip" -TimeoutSec 20
         Check ($r.StatusCode -eq 200) 'a request through the system proxy reaches the echo via the test server'
     } catch { Check $false "a request through the system proxy ($($_.Exception.Message))" }
     Check ((Uninstall-Zatvor 'uninstall-a') -eq 0) 'uninstall with a connected daemon succeeds'
     Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-a.txt') -ErrorAction SilentlyContinue
+    Check ($ui.WaitForExit(20000)) 'A: the UI exited by itself (closed through the product)'
     Assert-Gone 'A'
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "A: system proxy equals the one before install ($(Format-Snapshot $after))"
@@ -267,6 +280,7 @@ try {
     Write-Host "exception: $($_.Exception.Message)"
     Write-Host $_.ScriptStackTrace
 } finally {
+    if ($ui -and -not $ui.HasExited) { Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue }
     if ($ts) { Stop-Process -Id $ts.Process.Id -Force -ErrorAction SilentlyContinue }
     if ($failures.Count -gt 0) { Show-Logs }
 }

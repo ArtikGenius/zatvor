@@ -166,6 +166,11 @@ func openSupervisorJournal(opts daemon.Options, name string) (*daemon.RevertSet,
 	return rv, false, nil
 }
 
+// exitDaemonRunning is the exit code of --revert-only when a daemon holds
+// the instance lock (the uninstaller waits and tries again); 1 is a revert
+// that failed.
+const exitDaemonRunning = 3
+
 // runRevertOnly is the supervisor's revert (the journal of opts.Mode, its
 // reverters, then the dev-tool cleanup) run once, for the uninstaller when
 // no daemon runs. It takes the instance lock like the supervisor and
@@ -179,12 +184,12 @@ func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
 	}
 	if already {
 		fmt.Fprintln(stderr, "zatvord: a daemon is running; not reverting its journal")
-		return 1
+		return exitDaemonRunning
 	}
 	release, held, err := instance.Acquire(name)
 	if err != nil || held {
 		fmt.Fprintln(stderr, "zatvord: a daemon is running; not reverting its journal")
-		return 1
+		return exitDaemonRunning
 	}
 	defer release()
 	var restored, skipped, failed int

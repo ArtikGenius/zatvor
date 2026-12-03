@@ -98,5 +98,13 @@ The service part is an argument from the formats' design. Stage 0c did not build
 - The Inno-specific branch (`/VERYSILENT` for `.exe`) in `install.ps1` and `proto/installer/inno` were removed
   in stage 1c (Task 10). The release MSI is `installer/zatvor.wxs`, built by `installer/build.ps1` and tested by
   `installer/test-msi.ps1` on CI runners only.
+- Uninstall and upgrade (stage 1c, Task 10): the MSI runs `zatvor uninstall-cleanup` before InstallValidate. It
+  writes a marker file in the run directory (a running UI exits when its daemon is gone and removes the marker),
+  quits the daemon, then always runs `zatvord --revert-only`. The action is `Return="check"`: if the system could
+  not be restored, the uninstall or upgrade fails and Zatvor stays installed. Recovery: run
+  `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only` as the same user (it refuses while a daemon runs), then
+  uninstall again; the output of the failed action is in `%TEMP%\zatvor-uninstall-cleanup.log`. An upgrade also
+  quits the daemon, so the user is disconnected until the UI or daemon starts again. Dev MSIs are `0.0.<run>`
+  (the 4th version field is ignored by Windows Installer), with `AllowSameVersionUpgrades`.
 - macOS/Linux: `install.sh` needs OpenSSL 3 or newer. Stock macOS (LibreSSL) is refused with brew
   instructions, by design. There is no macOS/Linux package yet; `install.sh` stops after verification.

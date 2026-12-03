@@ -143,7 +143,7 @@ jobs:
           & "$env:USERPROFILE\.dotnet\tools\wix.exe" --version
       - name: build the MSI and the portable zip
         shell: pwsh
-        run: installer\build.ps1 -Version $env:ZATVOR_VERSION -TestMsiVersions 0.0.1
+        run: installer\build.ps1 -Version $env:ZATVOR_VERSION -TestMsiVersions 0.0.1,0.0.2
       - uses: actions/upload-artifact@v4
         with:
           name: zatvor-windows
@@ -160,7 +160,7 @@ jobs:
         run: >-
           installer\test-msi.ps1
           -Msi "dist\zatvor-$env:ZATVOR_VERSION.msi"
-          -OldMsi dist\test\zatvor-0.0.1.msi
+          -OldMsis dist\test\zatvor-0.0.1.msi,dist\test\zatvor-0.0.2.msi
           -Testserver .\testserver.exe
           -Xray third_party\xray\bin\windows-amd64\xray.exe
           -Version $env:ZATVOR_VERSION
