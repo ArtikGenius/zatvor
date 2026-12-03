@@ -48,7 +48,7 @@ func TestEvaluateCountry(t *testing.T) {
 
 func TestEvaluateCIDR(t *testing.T) {
 	r := settings.Rule{CIDRs: []string{"185.12.40.0/24"}}
-	if v := Evaluate(r, obs(4, "185.12.40.17")); v != "ok" {
+	if v := Evaluate(r, obs(4, "185.12.40.17", "185.12.40.18")); v != "ok" {
 		t.Errorf("inside = %s", v)
 	}
 	if v := Evaluate(r, obs(4, "185.12.41.9")); v != "bad" {
@@ -61,7 +61,7 @@ func TestEvaluateCIDR(t *testing.T) {
 	if v := Evaluate(r, obs(6, "2001:db8::1")); v != "bad" {
 		t.Errorf("v4 cidr allowed a v6 address = %s (K20)", v)
 	}
-	if v := Evaluate(r6, obs(6, "2001:db8::1")); v != "ok" {
+	if v := Evaluate(r6, obs(6, "2001:db8::1", "2001:db8::3")); v != "ok" {
 		t.Errorf("v6 inside = %s", v)
 	}
 }
@@ -69,7 +69,7 @@ func TestEvaluateCIDR(t *testing.T) {
 func TestEvaluateTunnelOnly(t *testing.T) {
 	r := settings.Rule{TunnelOnly: true}
 	exit := []netip.Addr{netip.MustParseAddr("203.0.113.5")}
-	o := obs(4, "203.0.113.5")
+	o := obs(4, "203.0.113.5", "203.0.113.5")
 	o.TunnelUp, o.TunnelExit, o.TunnelCountry = true, exit, "DE"
 	if v := Evaluate(r, o); v != "ok" {
 		t.Errorf("exit address = %s", v)
@@ -118,5 +118,52 @@ func TestSuggestNeverHome(t *testing.T) {
 	}
 	if got := Suggest(settings.Rule{}, netip.Addr{}, netip.Addr{}, ""); len(got) != 0 {
 		t.Fatalf("no tunnel values, got %v", got)
+	}
+}
+
+func TestCIDRNeedsTwoAnswers(t *testing.T) {
+	r := settings.Rule{CIDRs: []string{"185.12.40.0/24"}}
+	if v := Evaluate(r, obs(4, "185.12.40.17")); v != "unknown" {
+		t.Errorf("one allowed answer = %s", v)
+	}
+	if v := Evaluate(r, obs(4, "185.12.40.17", "185.12.40.18")); v != "ok" {
+		t.Errorf("two allowed answers = %s", v)
+	}
+	if v := Evaluate(r, obs(4, "185.12.40.17", "185.12.41.9")); v != "bad" {
+		t.Errorf("one outside = %s", v)
+	}
+}
+
+func TestTunnelOnlyNeedsTwoAnswers(t *testing.T) {
+	r := settings.Rule{TunnelOnly: true}
+	exit := []netip.Addr{netip.MustParseAddr("203.0.113.5")}
+	o := obs(4, "203.0.113.5")
+	o.TunnelUp, o.TunnelExit, o.TunnelCountry = true, exit, "DE"
+	if v := Evaluate(r, o); v != "unknown" {
+		t.Errorf("one answer = %s", v)
+	}
+	o = obs(4, "203.0.113.5", "203.0.113.5")
+	o.TunnelUp, o.TunnelExit, o.TunnelCountry = true, exit, "DE"
+	if v := Evaluate(r, o); v != "ok" {
+		t.Errorf("two answers = %s", v)
+	}
+}
+
+func TestSingleTraceDecides(t *testing.T) {
+	r := settings.Rule{CIDRs: []string{"185.12.40.0/24"}}
+	o := obs(4, "185.12.40.17")
+	o.Single = true
+	if v := Evaluate(r, o); v != "ok" {
+		t.Errorf("one allowed = %s", v)
+	}
+	o = obs(4, "185.12.41.9")
+	o.Single = true
+	if v := Evaluate(r, o); v != "bad" {
+		t.Errorf("one outside = %s", v)
+	}
+	o = obs(4)
+	o.Single = true
+	if v := Evaluate(r, o); v != "unknown" {
+		t.Errorf("none = %s", v)
 	}
 }

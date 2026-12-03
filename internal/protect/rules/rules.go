@@ -26,7 +26,10 @@ type Answer struct {
 
 // Observation is the evidence for one address family.
 type Observation struct {
-	Family        int // 4 or 6
+	Family int // 4 or 6
+	// Single marks a one-source observation (a route trace): one answer
+	// decides. Otherwise ok needs at least two agreeing answers (spec 7.3).
+	Single        bool
 	Answers       []Answer
 	TunnelUp      bool
 	TunnelExit    []netip.Addr
@@ -44,9 +47,9 @@ type Suggestion struct {
 
 // Evaluate checks the answers of one family against r. A rule with nothing set
 // is bad: it is never filled in automatically (K19). Every answer must be
-// allowed, late ones included (K15); a verdict that rests on a country needs
-// at least two answers, which agree when they share an allowed country even
-// with different addresses (K17). Answers of the other family are ignored
+// allowed, late ones included (K15); ok needs
+// at least two answers unless the observation is Single; answers agree when
+// they share an allowed country even with different addresses (K17). Answers of the other family are ignored
 // (K20).
 func Evaluate(r settings.Rule, obs Observation) Verdict {
 	if !r.TunnelOnly && len(r.Countries) == 0 && len(r.CIDRs) == 0 {
@@ -66,7 +69,7 @@ func Evaluate(r settings.Rule, obs Observation) Verdict {
 	if len(addrs) == 0 {
 		return Unknown
 	}
-	verdict, needTwo := OK, false
+	verdict := OK
 	for _, ad := range addrs {
 		if inPrefixes(prefixes, ad) || (r.TunnelOnly && contains(obs.TunnelExit, ad)) {
 			continue
@@ -80,12 +83,11 @@ func Evaluate(r settings.Rule, obs Observation) Verdict {
 			continue
 		}
 		if hasCountry(r.Countries, c) || (r.TunnelOnly && c == strings.ToUpper(obs.TunnelCountry)) {
-			needTwo = true
 			continue
 		}
 		return Bad
 	}
-	if verdict == OK && needTwo && len(addrs) < 2 {
+	if verdict == OK && !obs.Single && len(addrs) < 2 {
 		return Unknown
 	}
 	return verdict
