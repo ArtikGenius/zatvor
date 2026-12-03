@@ -29,3 +29,8 @@ type Table interface {
 // New returns the table of this OS. Its Snapshot keeps a cache of the
 // per-process details keyed by ProcID, pruned to live entries each time.
 func New() Table { return newTable() }
+
+// ParentAgrees reports whether the parent PID of the Toolhelp snapshot is
+// the one read from the process handle. They differ when the PID was reused
+// between the two reads; such an entry must be dropped.
+func ParentAgrees(snapshotPPID, handlePPID int) bool { return snapshotPPID == handlePPID }

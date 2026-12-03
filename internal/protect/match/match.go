@@ -67,7 +67,7 @@ func Match(procs []ptable.Proc, groups []settings.Group, cat []catalog.App, own 
 		byPID[p.ID.PID] = i
 	}
 	for i, p := range procs {
-		if pi, ok := byPID[p.PPID]; ok && pi != i && procs[pi].ID.Created.Before(p.ID.Created) {
+		if pi, ok := byPID[p.PPID]; ok && pi != i && linked(procs[pi], p) {
 			children[pi] = append(children[pi], i)
 		}
 	}
@@ -128,7 +128,7 @@ func hasMatchedAncestor(i int, procs []ptable.Proc, byPID map[int]int, matched, 
 	cur := i
 	for steps := 0; steps < len(procs); steps++ {
 		pi, ok := byPID[procs[cur].PPID]
-		if !ok || pi == cur || !procs[pi].ID.Created.Before(procs[cur].ID.Created) {
+		if !ok || pi == cur || !linked(procs[pi], procs[cur]) {
 			return false
 		}
 		if matched[pi] && !isOwn[pi] && !claimed[pi] {
@@ -236,7 +236,7 @@ func baseOf(p string) string {
 // The value may be quoted, unquoted, or the whole argument may be quoted.
 func userDataDir(cmd string) (string, bool) {
 	const key = "--user-data-dir="
-	i := strings.Index(strings.ToLower(cmd), key)
+	i := indexFoldASCII(cmd, key)
 	if i < 0 {
 		return "", false
 	}
@@ -263,7 +263,7 @@ func userDataDir(cmd string) (string, bool) {
 // the text right after --user-data-dir= starts with our folder.
 func hasDirAfterKey(cmd, dir string) bool {
 	const key = "--user-data-dir="
-	i := strings.Index(strings.ToLower(cmd), key)
+	i := indexFoldASCII(cmd, key)
 	if i < 0 {
 		return false
 	}
@@ -274,4 +274,38 @@ func hasDirAfterKey(cmd, dir string) bool {
 	}
 	tail := rest[len(d):]
 	return tail == "" || strings.ContainsAny(tail[:1], " \t\\\"")
+}
+
+// linked reports whether parent really is the parent of child: its creation
+// time is known and strictly earlier (a reused PID gives a later one).
+func linked(parent, child ptable.Proc) bool {
+	return !parent.ID.Created.IsZero() && parent.ID.Created.Before(child.ID.Created)
+}
+
+// indexFoldASCII finds an ASCII key in s ignoring ASCII case and returns a
+// byte offset into s itself. strings.ToLower is not used: some letters
+// change byte length when lowered, which would shift the offset.
+func indexFoldASCII(s, key string) int {
+	for i := 0; i+len(key) <= len(s); i++ {
+		if asciiEqualFold(s[i:i+len(key)], key) {
+			return i
+		}
+	}
+	return -1
+}
+
+func asciiEqualFold(a, b string) bool {
+	for i := 0; i < len(a); i++ {
+		x, y := a[i], b[i]
+		if 'A' <= x && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if 'A' <= y && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
 }

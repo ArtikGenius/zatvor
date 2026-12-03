@@ -4,9 +4,6 @@
     "name": "Claude",
     "nameEn": "Claude",
     "category": "ai",
-    "exe": [
-      "claude.exe"
-    ],
     "paths": [
       "%LOCALAPPDATA%\\AnthropicClaude"
     ],

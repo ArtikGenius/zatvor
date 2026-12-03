@@ -121,19 +121,43 @@ func TestArgsMatch(t *testing.T) {
 
 func TestCatalogExeAndPath(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", `C:\Users\a\AppData\Local`)
-	cat := []catalog.App{{ID: "claude", Exe: []string{"claude.exe"}, Paths: []string{`%LOCALAPPDATA%\Claude Dir`}}, {ID: "x", Paths: []string{`%LOCALAPPDATA%\Prog\x.exe`}}}
+	t.Setenv("USERPROFILE", `C:\Users\a`)
+	cat := catalog.Load()
 	procs := []ptable.Proc{
 		pr(10, 1, 1, `C:\elsewhere\CLAUDE.EXE`, ""),
-		pr(11, 1, 2, `C:\Users\a\AppData\Local\Prog\x.exe`, ""),
-		pr(12, 1, 3, `C:\Users\a\AppData\Local\Claude Dir\app-1\helper.exe`, ""),
-		pr(13, 1, 4, `C:\Users\a\AppData\Local\Claude Dir2\helper.exe`, ""),
+		pr(11, 1, 2, `C:\Users\a\.local\bin\claude.exe`, ""),
+		pr(12, 1, 3, `C:\Users\a\AppData\Local\AnthropicClaude\app-1\claude.exe`, ""),
+		pr(13, 1, 4, `C:\Users\a\AppData\Local\AnthropicClaude2\claude.exe`, ""),
 	}
-	got := Match(procs, []settings.Group{grp("a", settings.AppRef{Catalog: "claude"}), grp("b", settings.AppRef{Catalog: "x"})}, cat, Own{})
-	if _, all := pids(got["a"]); !eq(all, []int{10, 12}) {
+	got := Match(procs, []settings.Group{grp("a", settings.AppRef{Catalog: "claude"}), grp("b", settings.AppRef{Catalog: "claude-code"})}, cat, Own{})
+	if _, all := pids(got["a"]); !eq(all, []int{12}) {
 		t.Fatalf("a: %v", all)
 	}
 	if _, all := pids(got["b"]); !eq(all, []int{11}) {
 		t.Fatalf("b: %v", all)
+	}
+}
+
+func TestOwnKeyAfterLengthChangingLetters(t *testing.T) {
+	wv := `C:\Users\İsmail ẞ Ⱥ\rt\msedgewebview2.exe`
+	dir := `C:\Users\İsmail\AppData\Local\dev.zatvor.ui\EBWebView`
+	p := pr(10, 1, 1, wv, `"`+wv+`" --User-Data-Dir="`+dir+`"`)
+	if !(Own{WebViewDataDir: dir}).IsOwn(p) {
+		t.Fatal("own WebView2 not recognised")
+	}
+	p.Cmdline = wv + ` --user-data-dir=` + dir
+	if !(Own{WebViewDataDir: dir}).IsOwn(p) {
+		t.Fatal("unquoted: own WebView2 not recognised")
+	}
+}
+
+func TestUnknownParentCreationDoesNotLink(t *testing.T) {
+	parent := pr(10, 1, 0, `C:\a\app.exe`, ``)
+	parent.ID.Created = time.Time{}
+	procs := []ptable.Proc{parent, pr(11, 10, 5, `C:\a\child.exe`, ``)}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Exe: "app.exe"})}, nil, Own{})
+	if _, all := pids(got["g"]); !eq(all, []int{10}) {
+		t.Fatalf("got %v", all)
 	}
 }
 

@@ -54,10 +54,9 @@ func (t *table) Snapshot() ([]Proc, error) {
 		if e.ProcessID == 0 {
 			continue
 		}
-		id := sysapi.ProcID{PID: int(e.ProcessID), Created: createdOf(e.ProcessID)}
-		d, ok := t.cache[id]
+		id, d, ok := t.read(e.ProcessID, int(e.ParentProcessID))
 		if !ok {
-			d = readDetail(e.ProcessID)
+			continue // PID reused between snapshot and open
 		}
 		next[id] = d
 		out = append(out, Proc{ID: id, PPID: int(e.ParentProcessID), Image: d.image, Cmdline: d.cmdline, Elevated: d.elevated})
@@ -69,36 +68,42 @@ func (t *table) Snapshot() ([]Proc, error) {
 	return out, nil
 }
 
-// createdOf returns the creation time as freeze verifies it, or the zero
-// time when the process cannot be opened for query.
-func createdOf(pid uint32) time.Time {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return time.Time{}
-	}
-	defer windows.CloseHandle(h)
-	var created, exited, kernel, user windows.Filetime
-	if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
-		return time.Time{}
-	}
-	return time.Unix(0, created.Nanoseconds())
-}
-
-func readDetail(pid uint32) detail {
+// read opens the process once and takes creation time, parent PID, image
+// and command line from that single handle. ok is false when the parent PID
+// on the handle disagrees with the snapshot (the PID was reused).
+func (t *table) read(pid uint32, snapPPID int) (sysapi.ProcID, detail, bool) {
+	id := sysapi.ProcID{PID: int(pid)}
 	var d detail
-	if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid); err == nil {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err == nil {
+		defer windows.CloseHandle(h)
+		var created, exited, kernel, user windows.Filetime
+		if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) == nil {
+			id.Created = time.Unix(0, created.Nanoseconds())
+		}
+		var pbi windows.PROCESS_BASIC_INFORMATION
+		var ret uint32
+		if st := windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), &ret); st == nil {
+			if !ParentAgrees(snapPPID, int(pbi.InheritedFromUniqueProcessId)) {
+				return id, d, false
+			}
+		} else {
+			id.Created = time.Time{} // parent not verifiable: no tree link
+		}
+		if c, ok := t.cache[id]; ok {
+			d = c
+			return id, d, true
+		}
 		d.image = imageName(h)
 		d.cmdline = commandLine(h)
-		windows.CloseHandle(h)
 	}
 	// Probe only: the handle is closed at once and nothing is suspended.
-	h, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, pid)
-	if err == nil {
-		windows.CloseHandle(h)
-	} else if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+	if ph, perr := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, pid); perr == nil {
+		windows.CloseHandle(ph)
+	} else if errors.Is(perr, windows.ERROR_ACCESS_DENIED) {
 		d.elevated = true
 	}
-	return d
+	return id, d, true
 }
 
 func imageName(h windows.Handle) string {
