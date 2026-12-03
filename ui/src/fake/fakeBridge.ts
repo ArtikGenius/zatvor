@@ -20,6 +20,8 @@ export const SCENARIOS = [
   "empty",
   "latency-busy",
   "dev-tools-on",
+  // The portable build: no autostart entry, so no start-at-login switch.
+  "portable",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -202,6 +204,8 @@ function script(s: Scenario): Script {
       return { state: connected(), devTools: false, traffic: true, latencyBusy: true };
     case "dev-tools-on":
       return { state: connected(), devTools: true, traffic: true, subs: [sub1({ hasHappRouting: true })] };
+    case "portable":
+      return { state: connected(), devTools: false, traffic: true };
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -404,6 +408,9 @@ export function fakeBridge(name: string): Bridge {
       state = base("disconnected");
       emit("daemon:up", {});
       return state;
+    },
+    async autostartSupported() {
+      return sc !== "portable";
     },
     async openPanel() {
       calls.push({ method: "CMD", path: "open_panel" });

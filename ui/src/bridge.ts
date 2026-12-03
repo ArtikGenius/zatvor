@@ -12,6 +12,8 @@ export interface Bridge {
   /** Listens to a daemon:* event; resolves to the function that stops it. */
   on(event: string, cb: (data: unknown) => void): Promise<Unlisten>;
   startDaemon(): Promise<EngineState>;
+  /** Whether this install has a Windows startup entry for the start-at-login switch to act on (the portable zip has none). */
+  autostartSupported(): Promise<boolean>;
   openPanel(): Promise<void>;
   hidePopup(): Promise<void>;
   quit(): Promise<void>;
@@ -45,6 +47,7 @@ export const tauriBridge: Bridge = {
   send: (method, path, body) => call("api_send", { method, path, body: body ?? null }),
   on: (event, cb) => listen(event, (e) => cb(e.payload)),
   startDaemon: () => call("start_daemon"),
+  autostartSupported: () => call("autostart_supported"),
   openPanel: () => call("open_panel"),
   hidePopup: () => call("hide_popup"),
   quit: () => call("quit"),

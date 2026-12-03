@@ -71,6 +71,16 @@ test("settings-persist: each switch is one PUT with the full settings from GET",
   expect((puts[3].body as { startAtLogin: boolean }).startAtLogin).toBe(false);
 });
 
+test("start-at-login: a build with no autostart entry hides the switch and says why", async ({ page }) => {
+  await open(page, "portable", "settings");
+  await expect(page.locator("#start-at-login")).toHaveCount(0);
+  await expect(page.locator("#start-at-login-off")).toHaveText(ru["set.startAtLogin.portable"]);
+  await expect(page.locator("#update-on-start")).toBeVisible();
+  await open(page, "connected", "settings");
+  await expect(page.locator("#start-at-login")).toBeVisible();
+  await expect(page.locator("#start-at-login-off")).toHaveCount(0);
+});
+
 test("theme-lang: the choice applies at once and survives a reload", async ({ page }) => {
   await open(page, "connected", "settings");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Настройки");

@@ -7,12 +7,16 @@ import type { Settings as SettingsData } from "../types";
 
 const LEVELS = ["warning", "error", "info", "debug", "none"] as const;
 
-function Row({ title, text, children }: { title: string; text?: string; children: ComponentChildren }) {
+function Row({ title, text, textId, children }: { title: string; text?: string; textId?: string; children?: ComponentChildren }) {
   return (
     <div class="setting">
       <div class="setting-text">
         <div class="row-title">{title}</div>
-        {text && <p class="muted">{text}</p>}
+        {text && (
+          <p class="muted" id={textId}>
+            {text}
+          </p>
+        )}
       </div>
       {children}
     </div>
@@ -84,9 +88,13 @@ export function Settings({ snap }: { snap: Snapshot }) {
               onPick={(theme) => void store.setPref({ theme })}
             />
           </Row>
-          <Row title={t("set.startAtLogin")} text={t("set.startAtLogin.text")}>
-            <Toggle id="start-at-login" on={s.startAtLogin} label={t("set.startAtLogin")} onClick={() => flip("startAtLogin")} />
-          </Row>
+          {snap.autostart === false ? (
+            <Row title={t("set.startAtLogin")} text={t("set.startAtLogin.portable")} textId="start-at-login-off" />
+          ) : (
+            <Row title={t("set.startAtLogin")} text={t("set.startAtLogin.text")}>
+              <Toggle id="start-at-login" on={s.startAtLogin} label={t("set.startAtLogin")} onClick={() => flip("startAtLogin")} />
+            </Row>
+          )}
           <Row title={t("set.updateOnStart")} text={t("set.updateOnStart.text")}>
             <Toggle id="update-on-start" on={s.updateOnStart} label={t("set.updateOnStart")} onClick={() => flip("updateOnStart")} />
           </Row>

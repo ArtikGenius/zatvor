@@ -347,6 +347,7 @@
   "set.safe.text": "This build does not change system settings: the Windows proxy and other programs' files stay as they were, and changes are only recorded. A regular install is needed for full work.",
   "set.startAtLogin": "Start when I sign in to Windows",
   "set.startAtLogin.text": "Zatvor starts when you sign in. The tunnel does not turn on by itself.",
+  "set.startAtLogin.portable": "Not available in the portable version, which adds no Windows startup entry. Install the MSI version to start Zatvor when you sign in.",
   "set.theme": "Theme",
   "set.title": "Settings",
   "set.updateOnStart": "Update subscriptions at start",

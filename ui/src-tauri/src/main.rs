@@ -103,7 +103,13 @@ const SETTINGS_EVENT: &str = "ui:settings";
 /// After a call that changed the settings succeeded (PUT settings, or
 /// POST devtools, which changes devTools), sends the new settings to every
 /// window. A failed call, or any other call, announces nothing.
-fn announce_settings(sink: &dyn Sink, method: &str, path: &str, res: &Result<Value, Value>, reread: impl FnOnce() -> Result<Value, Value>) {
+fn announce_settings(
+    sink: &dyn Sink,
+    method: &str,
+    path: &str,
+    res: &Result<Value, Value>,
+    reread: impl FnOnce() -> Result<Value, Value>,
+) {
     let new = match (method, path, res) {
         ("PUT", "settings", Ok(saved)) => saved.clone(),
         ("POST", "devtools", Ok(_)) => match reread() {
@@ -125,6 +131,39 @@ async fn start_daemon(core: State<'_, Core>) -> Result<Value, Value> {
         d.call("GET", "status", None)
     })
     .await
+}
+
+/// Whether the start-at-login switch has anything to act on: the MSI writes
+/// the HKLM Run value that Windows starts at sign-in, the portable zip does
+/// not. Other systems have no such entry.
+#[tauri::command]
+fn autostart_supported() -> bool {
+    run_value_present()
+}
+
+#[cfg(target_os = "windows")]
+fn run_value_present() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Run"), wide("Zatvor"));
+    // SAFETY: both strings are NUL-terminated and outlive the call; no data is asked for, only the status.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    status == 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_value_present() -> bool {
+    false
 }
 
 #[tauri::command]
@@ -174,31 +213,56 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
 }
 
 /// Whether url may be handed to the system browser: https only, one line,
-/// no spaces (a provider's support link is data from outside).
+/// no spaces and no quote (a provider's support link is data from outside).
 fn is_https_url(url: &str) -> bool {
     url.len() > "https://".len()
         && url.len() <= 2048
         && url.starts_with("https://")
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"')
 }
 
-/// Opens an https link in the system browser (no shell, the URL is one argument).
+/// Opens an https link in the system browser. On Windows through ShellExecuteW
+/// with the "open" verb: the URL is a parameter, never a command line that a
+/// program (explorer.exe has its own comma and slash switches) could parse.
+#[cfg(target_os = "windows")]
+fn open_in_browser(url: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, target) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call; no window, parameters or directory.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    r as isize > 32 // the documented success threshold
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_in_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener).arg(url).spawn().is_ok()
+}
+
 #[tauri::command]
 fn open_url(url: String) -> Result<(), Value> {
     if !is_https_url(&url) {
         return Err(error(BAD_REQUEST, "only https links can be opened"));
     }
-    #[cfg(target_os = "windows")]
-    let opener = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let opener = "open";
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let opener = "xdg-open";
-    std::process::Command::new(opener)
-        .arg(&url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| error(INTERNAL, "could not open the system browser"))
+    if open_in_browser(&url) {
+        Ok(())
+    } else {
+        Err(error(INTERNAL, "could not open the system browser"))
+    }
 }
 
 fn read_text(path: &std::path::Path) -> Result<String, Value> {
@@ -324,6 +388,7 @@ fn main() {
         api_get,
         api_send,
         start_daemon,
+        autostart_supported,
         open_panel,
         hide_popup,
         save_diag,
@@ -336,6 +401,7 @@ fn main() {
         api_get,
         api_send,
         start_daemon,
+        autostart_supported,
         open_panel,
         hide_popup,
         save_diag,
@@ -391,7 +457,9 @@ mod tests {
     fn a_saved_settings_put_is_announced_with_the_saved_settings() {
         let rec = Rec::default();
         let saved = settings("light");
-        announce_settings(&rec, "PUT", "settings", &Ok(saved.clone()), || panic!("the PUT already answered with the settings"));
+        announce_settings(&rec, "PUT", "settings", &Ok(saved.clone()), || {
+            panic!("the PUT already answered with the settings")
+        });
         assert_eq!(*rec.0.lock().unwrap(), vec![("ui:settings".to_string(), saved)]);
     }
 
@@ -433,6 +501,8 @@ mod tests {
     #[test]
     fn only_https_links_open() {
         assert!(is_https_url("https://support.example.test/chat?a=1&b=2"));
+        // a comma is a legal URL character; ShellExecuteW takes the URL as one parameter
+        assert!(is_https_url("https://example.test/a,b"));
         for bad in [
             "",
             "https://",
@@ -445,6 +515,8 @@ mod tests {
             "https://example.test/\nx",
             "ms-msdt:https://example.test",
             "-https://example.test",
+            "https://example.test/\" /select,C:\\Windows\\System32\\calc.exe",
+            "https://example.test/\"",
         ] {
             assert!(!is_https_url(bad), "{bad:?}");
         }

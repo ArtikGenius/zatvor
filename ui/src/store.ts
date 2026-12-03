@@ -37,6 +37,8 @@ export interface Snapshot {
   hintsClosed: string[];
   /** The dev-tool targets as the daemon last reported them (unknown until devtools is called). */
   devTargets?: DevTarget[];
+  /** False when this install has no startup entry (the portable zip): the start-at-login switch is hidden. */
+  autostart?: boolean;
   /** Subscriptions whose routing changed since the last connect: it applies at the next connection. */
   routingPending: string[];
 }
@@ -111,6 +113,11 @@ export class Store {
       // A settings change made in either window: the core announces it to both.
       bridge.on("ui:settings", (d) => this.onSettings(d as Settings)),
     ]);
+    try {
+      this.set({ autostart: await bridge.autostartSupported() });
+    } catch {
+      // unknown: the switch stays (the safe default is to show what the settings hold)
+    }
     await this.refresh();
   }
 

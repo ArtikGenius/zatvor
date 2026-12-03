@@ -13,6 +13,13 @@ export function AddDialog({ open, snap, onClose }: { open: boolean; snap: Snapsh
   const [over, setOver] = useState(false);
   const sending = !!snap.busy.import;
 
+  /** Closing without sending drops what was pasted (it may be a subscription link). */
+  const close = () => {
+    setText("");
+    setError(undefined);
+    onClose();
+  };
+
   const submit = async () => {
     if (sending || !text.trim()) return;
     setError(undefined);
@@ -53,7 +60,7 @@ export function AddDialog({ open, snap, onClose }: { open: boolean; snap: Snapsh
       id="add-dialog"
       open={open}
       labelledBy="add-title"
-      onClose={onClose}
+      onClose={close}
       className={over ? "modal-over" : ""}
       onDrop={(e) => void drop(e)}
       onDragOver={(e) => {
@@ -91,7 +98,7 @@ export function AddDialog({ open, snap, onClose }: { open: boolean; snap: Snapsh
           {t("add.file")}
         </button>
         <span class="spacer" />
-        <button class="button" onClick={onClose}>
+        <button class="button" onClick={close}>
           {t("add.close")}
         </button>
         <button id="import-submit" class="button button-strong" disabled={sending || !text.trim()} onClick={() => void submit()}>

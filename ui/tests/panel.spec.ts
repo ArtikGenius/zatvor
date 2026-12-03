@@ -132,6 +132,28 @@ test("add-subscription: one import per click, button disabled in flight, field c
   await expect(page.locator("body")).not.toContainText("k2f9abcdef");
 });
 
+test("add-subscription: closing the dialog without sending drops the pasted text", async ({ page }) => {
+  await open(page, "connected", "profiles");
+  await page.locator("#add-subscription").click();
+  await expect(page.locator("#add-dialog")).toHaveJSProperty("open", true); // Escape needs the dialog really open
+  await page.locator("#import-text").fill("https://sub.example.net/sub/zz9notsent");
+  await page.getByRole("button", { name: ru["add.close"] }).click();
+  await expect(page.locator("#add-dialog")).toBeHidden();
+  await page.locator("#add-subscription").click();
+  await expect(page.locator("#add-dialog")).toHaveJSProperty("open", true); // Escape needs the dialog really open
+  await expect(page.locator("#import-text")).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#add-dialog")).toBeHidden();
+  await page.locator("#add-subscription").click();
+  await expect(page.locator("#add-dialog")).toHaveJSProperty("open", true); // Escape needs the dialog really open
+  await page.locator("#import-text").fill("https://sub.example.net/sub/zz9again");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#add-dialog")).toBeHidden();
+  await page.locator("#add-subscription").click();
+  await expect(page.locator("#add-dialog")).toHaveJSProperty("open", true); // Escape needs the dialog really open
+  await expect(page.locator("#import-text")).toHaveValue("");
+});
+
 test("add-subscription: a failure stays in the dialog with its hint and keeps the text", async ({ page }) => {
   await open(page, "connected", "profiles");
   await page.locator("#add-subscription").click();
