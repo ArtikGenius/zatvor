@@ -88,6 +88,9 @@ type Backend interface {
 	// Show asks the UI to show its window (a second launch, K43, or
 	// POST /v1/show); the daemon sends the "show" event to the subscribers.
 	Show()
+	// Info is the daemon's version, OS, Xray version and the User-Agent
+	// presets, as subsvc would send them. It never fails.
+	Info() Info
 	// Latency measures the profiles with these IDs (none: every profile)
 	// through Xray, one result per profile in order. An unknown ID is an
 	// *Error with CodeNotFound; a test already running is CodeBusy.

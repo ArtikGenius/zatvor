@@ -50,6 +50,15 @@ export interface UaPresets {
   happ: string;
 }
 
+/** GET info: what the page cannot know itself. */
+export interface Info {
+  version: string;
+  os: string;
+  /** "" when the daemon could not tell. */
+  xrayVersion: string;
+  uaPresets: UaPresets;
+}
+
 export interface RoutingInfo {
   kind: "provider" | "preset" | "happ";
   preset?: string;
@@ -77,8 +86,6 @@ export interface SubscriptionInfo {
   manual: boolean;
   routing: RoutingInfo;
   supportUrl?: string;
-  /** Needs the daemon to send them (version and OS are the daemon's); without them the page cannot pick a Happ preset. */
-  uaPresets?: UaPresets;
 }
 
 export interface Diff {

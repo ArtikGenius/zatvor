@@ -191,6 +191,7 @@
   "nav.settings": "Settings",
   "ov.check": "Check now",
   "ov.connect": "Turn the tunnel on",
+  "ov.core": "Core",
   "ov.disconnect": "Turn the tunnel off",
   "ov.empty": "No subscriptions yet. Add the link from your VPN.",
   "ov.empty.add": "Add a subscription",

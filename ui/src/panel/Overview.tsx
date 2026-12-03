@@ -98,6 +98,12 @@ function Facts({ snap, sub }: { snap: Snapshot; sub?: SubscriptionInfo }) {
         <dd>{routingText(sub)}</dd>
         <dt>{t("ov.speed")}</dt>
         <dd class="tabular">{speed}</dd>
+        {snap.info?.xrayVersion && (
+          <>
+            <dt>{t("ov.core")}</dt>
+            <dd>Xray {snap.info.xrayVersion}</dd>
+          </>
+        )}
       </dl>
     </section>
   );

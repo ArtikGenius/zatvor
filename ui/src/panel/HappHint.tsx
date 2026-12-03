@@ -10,7 +10,7 @@ export function HappHint({ sub, snap }: { sub: SubscriptionInfo; snap: Snapshot 
       <strong id={`happ-hint-title-${sub.id}`}>{t("happ.title")}</strong>
       <p>{t("happ.text")}</p>
       <div class="card-actions">
-        <button class="button button-primary" disabled={busy || !sub.uaPresets} onClick={() => void store.fetchAsHapp(sub.id)}>
+        <button class="button button-primary" disabled={busy || !snap.info} onClick={() => void store.fetchAsHapp(sub.id)}>
           {t("happ.fetch")}
         </button>
         <button class="button" onClick={() => store.closeHint(sub.id)}>

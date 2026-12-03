@@ -226,6 +226,11 @@ func (f *fakeBackend) SetDevTools(on bool) ([]devtools.Target, error) {
 	return []devtools.Target{{Name: "claude", Path: "/x/settings.json", State: st}}, nil
 }
 
+func (f *fakeBackend) Info() api.Info {
+	return api.Info{Version: "0.1.0", OS: "windows", XrayVersion: "26.11.9", UAPresets: api.UAPresets{
+		Zatvor: "Zatvor/0.1.0 (windows)", HappCompatible: "Zatvor/0.1.0 (windows; happ-compatible)", Happ: "Happ/4.7.2/Windows/zatvor"}}
+}
+
 func (f *fakeBackend) Show() { f.mu.Lock(); f.shows++; f.mu.Unlock() }
 
 func (f *fakeBackend) Latency(_ context.Context, ids []string) ([]api.LatencyResult, error) {
@@ -1205,5 +1210,22 @@ func TestShowEventWire(t *testing.T) {
 	f.emit(api.ShowEvent())
 	if name, data := sr.next(t); name != "show" || data != "{}" {
 		t.Fatalf("event %q data %q, want show with {}", name, data)
+	}
+}
+
+func TestInfo(t *testing.T) {
+	e := startServer(t, newFake())
+	code, body := e.req("GET", "/v1/info", "", nil)
+	want := `{"version":"0.1.0","os":"windows","xrayVersion":"26.11.9","uaPresets":{"zatvor":"Zatvor/0.1.0 (windows)","happCompatible":"Zatvor/0.1.0 (windows; happ-compatible)","happ":"Happ/4.7.2/Windows/zatvor"}}`
+	if code != 200 || strings.TrimSpace(body) != want {
+		t.Fatalf("info: %d %s", code, body)
+	}
+	for _, s := range []string{subTok, subPath, nodeID, nodePass, "token="} {
+		if strings.Contains(body, s) {
+			t.Errorf("info leaks %q", s)
+		}
+	}
+	if code, _ := e.req("GET", "/v1/info", "", func(r *http.Request) { r.Header.Set("Authorization", "Bearer bad") }); code == 200 {
+		t.Error("info answered without a valid token")
 	}
 }

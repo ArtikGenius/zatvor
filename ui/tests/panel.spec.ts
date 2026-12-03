@@ -60,6 +60,7 @@ test("overview: state, tunnel facts, subscription usage, last check", async ({ p
   await expect(facts).toContainText("Системный прокси, порт 10808");
   await expect(facts).toContainText("Как прислал провайдер");
   await expect(facts).toContainText("↓ 3,2 МБ/с, ↑ 410 КБ/с");
+  await expect(facts).toContainText("Xray 26.11.9");
   const usage = page.locator("#sub-usage");
   await expect(usage).toContainText("Подписка «Мой VPN»");
   await expect(usage).toContainText("Использовано 38,4 ГБ из 200 ГБ");

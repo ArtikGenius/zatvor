@@ -87,6 +87,9 @@ func HappCompatibleUA(version, os string) string {
 	return "Zatvor/" + version + " (" + os + "; happ-compatible)"
 }
 
+// HappPinnedVersion is the Happ version the "Happ" preset names (spec §5.3).
+const HappPinnedVersion = "4.7.2"
+
 // HappUA impersonates Happ with the pinned version.
 func HappUA(pinned, os string) string {
 	name := os

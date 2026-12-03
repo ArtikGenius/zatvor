@@ -3,7 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, pickLang, setLang, t } from "./i18n";
-import type { Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
+import type { Diff, EngineState, Info, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
 
 export interface Notice {
   id: number;
@@ -18,6 +18,8 @@ export interface Snapshot {
   profiles: ProfileInfo[];
   subscriptions: SubscriptionInfo[];
   settings?: Settings;
+  /** Version, Xray version and the UA presets; undefined until GET info answers. */
+  info?: Info;
   traffic?: Traffic;
   /** The profile the user picked while disconnected. */
   picked: string;
@@ -131,13 +133,14 @@ export class Store {
 
   async refresh(): Promise<void> {
     try {
-      const [state, p, s, settings] = await Promise.all([
+      const [state, p, s, settings, info] = await Promise.all([
         this.bridge.get<EngineState>("status"),
         this.bridge.get<{ profiles: ProfileInfo[] }>("profiles"),
         this.bridge.get<{ subscriptions: SubscriptionInfo[] }>("subscriptions"),
         this.bridge.get<Settings>("settings"),
+        this.bridge.get<Info>("info"),
       ]);
-      this.set({ daemon: "up", state, profiles: p.profiles, subscriptions: s.subscriptions, settings });
+      this.set({ daemon: "up", state, profiles: p.profiles, subscriptions: s.subscriptions, settings, info });
       this.applyPrefs(settings);
     } catch (e) {
       this.fail(e);
@@ -329,7 +332,7 @@ export class Store {
 
   /** The Happ hint's button: UA to happ-compatible, then one update. Never runs by itself. */
   async fetchAsHapp(id: string): Promise<void> {
-    const ua = this.snap.subscriptions.find((s) => s.id === id)?.uaPresets?.happCompatible;
+    const ua = this.snap.info?.uaPresets.happCompatible;
     if (!ua) return;
     if (await this.editSubscription(id, { ua })) await this.updateSubscription(id);
   }

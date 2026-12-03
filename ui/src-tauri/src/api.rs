@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn paths_are_checked() {
-        for ok in ["status", "subscriptions/ab-1_x.Y~/update", "diag"] {
+        for ok in ["status", "info", "subscriptions/ab-1_x.Y~/update", "diag"] {
             assert_eq!(check_path(ok), Ok(()), "{ok}");
         }
         for bad in

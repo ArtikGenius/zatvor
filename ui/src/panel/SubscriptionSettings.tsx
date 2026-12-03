@@ -1,14 +1,14 @@
 import { useState } from "preact/hooks";
 import { t } from "../i18n";
 import { store, type Snapshot } from "../store";
-import type { SubscriptionInfo } from "../types";
+import type { SubscriptionInfo, UaPresets } from "../types";
 import { Toggle } from "../popup/Toggle";
 
 type Mode = "zatvor" | "happCompatible" | "happ" | "custom";
 
 /** Which preset the subscription's stored UA is ("" is the default). */
-export function uaMode(sub: SubscriptionInfo): Mode {
-  const p = sub.uaPresets;
+export function uaMode(sub: SubscriptionInfo, presets?: UaPresets): Mode {
+  const p = presets;
   if (sub.ua === "" || (p && sub.ua === p.zatvor)) return "zatvor";
   if (p ? sub.ua === p.happCompatible : sub.ua.includes("; happ-compatible)")) return "happCompatible";
   if (p ? sub.ua === p.happ : sub.ua.startsWith("Happ/")) return "happ";
@@ -24,13 +24,13 @@ const LABELS: Record<Mode, string> = {
 
 /** One subscription's request settings: the User-Agent preset or a custom one, and whether device data is sent. */
 export function SubscriptionSettings({ sub, snap }: { sub: SubscriptionInfo; snap: Snapshot }) {
-  const stored = uaMode(sub);
+  const presets = snap.info?.uaPresets;
+  const stored = uaMode(sub, presets);
   // "Своя" is picked before it is applied, so the choice lives here until the PATCH.
   const [picked, setPicked] = useState<Mode | undefined>();
   const [custom, setCustom] = useState(stored === "custom" ? sub.ua : "");
   const mode = picked ?? stored;
   const busy = !!snap.busy[`edit:${sub.id}`];
-  const presets = sub.uaPresets;
 
   const choose = (m: Mode) => {
     setPicked(m);

@@ -99,7 +99,6 @@ function sub1(extra: Partial<SubscriptionInfo> = {}): SubscriptionInfo {
     manual: false,
     routing: { kind: "provider" },
     supportUrl: "https://support.example.test/chat?from=zatvor",
-    uaPresets: PRESETS,
     ...extra,
   };
 }
@@ -226,6 +225,8 @@ export function fakeBridge(name: string): Bridge {
           return { subscriptions: subs } as T;
         case "settings":
           return settings(devTools, ui) as T;
+        case "info":
+          return { version: "0.1.0", os: "windows", xrayVersion: "26.11.9", uaPresets: PRESETS } as T;
       }
       throw { code: "bad_request", message: "unknown path" } satisfies ApiError;
     },

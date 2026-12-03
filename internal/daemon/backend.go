@@ -9,8 +9,11 @@ import (
 	"io"
 	mrand "math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +29,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/store"
+	"github.com/ArtikGenius/zatvor/internal/subfetch"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 	"github.com/ArtikGenius/zatvor/internal/xrayrun"
 )
@@ -58,6 +62,8 @@ type backend struct {
 	geoDir       string // the asset directory of the latency tests
 	latency      func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
 	latBusy      atomic.Bool // a latency test is running
+	xrayVerOnce  sync.Once
+	xrayVer      string // read on the first Info call; empty when unknown
 	clock        xrayrun.Clock
 	putState     func(path, v string) error // writeState; tests inject failures
 	version      string                     // zatvord's version, for the diagnostics
@@ -449,6 +455,43 @@ func (b *backend) devToolsExit() {
 		b.logf("devtools: disable on exit: %s", devCode(err))
 	}
 	b.devOn.Store(false)
+}
+
+// Info gives the version, OS and Xray version, and the User-Agent presets built
+// with the same version and OS the subscription fetches use.
+func (b *backend) Info() api.Info {
+	b.xrayVerOnce.Do(func() { b.xrayVer = readXrayVersion(b.xrayPath) })
+	happOS := runtime.GOOS
+	if happOS == "darwin" {
+		happOS = "macos"
+	}
+	return api.Info{
+		Version: b.version, OS: runtime.GOOS, XrayVersion: b.xrayVer,
+		UAPresets: api.UAPresets{
+			Zatvor:         subfetch.DefaultUA(b.version, runtime.GOOS),
+			HappCompatible: subfetch.HappCompatibleUA(b.version, runtime.GOOS),
+			Happ:           subfetch.HappUA(subfetch.HappPinnedVersion, happOS),
+		},
+	}
+}
+
+// readXrayVersion runs "xray version" and returns the number from its first
+// line ("Xray 26.11.9 (...)"); empty on any failure.
+func readXrayVersion(path string) string {
+	if path == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "version").Output()
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(out), "\n")
+	if f := strings.Fields(line); len(f) >= 2 && strings.EqualFold(f[0], "xray") {
+		return strings.TrimPrefix(f[1], "v")
+	}
+	return ""
 }
 
 func (b *backend) Show() {

@@ -196,6 +196,7 @@ func allowed(r *http.Request, host string, want []byte) bool {
 // routes registers every /v1 endpoint.
 func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/status", s.status)
+	mux.HandleFunc("GET /v1/info", s.info)
 	mux.HandleFunc("GET /v1/events", s.events)
 	mux.HandleFunc("GET /v1/profiles", s.profiles)
 	mux.HandleFunc("POST /v1/connect", s.connect)
@@ -220,6 +221,26 @@ func (s *Server) routes(mux *http.ServeMux) {
 var okJSON = struct {
 	OK bool `json:"ok"`
 }{true}
+
+// Info is GET /v1/info: facts the UI shows and the User-Agent preset strings
+// (the UI cannot build them: version and OS are the daemon's).
+type Info struct {
+	Version     string    `json:"version"`
+	OS          string    `json:"os"`
+	XrayVersion string    `json:"xrayVersion"`
+	UAPresets   UAPresets `json:"uaPresets"`
+}
+
+// UAPresets are the three User-Agent presets of a subscription.
+type UAPresets struct {
+	Zatvor         string `json:"zatvor"`
+	HappCompatible string `json:"happCompatible"`
+	Happ           string `json:"happ"`
+}
+
+func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Info())
+}
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.b.Status())
