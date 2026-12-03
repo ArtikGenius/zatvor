@@ -61,9 +61,14 @@ func (e *Engine) loop(s *session) {
 			arm(e.onNetKick(s))
 		case <-failT:
 			failT = nil
-			if p, ok := e.askFailover(s); ok {
-				// Connect tears this session down, so the loop ends.
-				_ = e.Connect(context.Background(), p)
+			if p, intent, ok := e.askFailover(s); ok {
+				// Connect tears this session down, so the loop ends. It is
+				// skipped when the user acted since the decision, and a
+				// later Disconnect cancels it.
+				if e.afterFailover != nil {
+					e.afterFailover()
+				}
+				_ = e.connect(context.Background(), p, false, &intent)
 			}
 		case ev := <-s.events: // nil (blocks) while no runner is adopted
 			arm(e.onRunnerEvent(s, ev))
@@ -111,15 +116,19 @@ func (e *Engine) phaseOf(s *session) Phase {
 
 // askFailover asks Deps.Failover for the profile to switch to; ok only
 // while s is still Degraded.
-func (e *Engine) askFailover(s *session) (profile.Profile, bool) {
+// It also returns the user-intent value the decision stands on.
+func (e *Engine) askFailover(s *session) (profile.Profile, uint64, bool) {
 	if e.d.Failover == nil || s.ctx.Err() != nil || e.phaseOf(s) != Degraded {
-		return profile.Profile{}, false
+		return profile.Profile{}, 0, false
 	}
+	e.mu.Lock()
+	intent := e.intent
+	e.mu.Unlock()
 	p, ok := e.d.Failover()
 	if !ok || s.ctx.Err() != nil || e.phaseOf(s) != Degraded {
-		return profile.Profile{}, false
+		return profile.Profile{}, 0, false
 	}
-	return p, true
+	return p, intent, true
 }
 
 // onHealth is the 60 s tunnel check. It reports whether a re-check should

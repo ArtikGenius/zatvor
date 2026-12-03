@@ -228,11 +228,15 @@ type Engine struct {
 	ports    gen.Ports        // ports of the last connect
 	conflict *profile.Profile // the profile a proxy conflict stopped
 
-	mu         sync.Mutex // guards the fields below; held briefly
-	st         State
-	sess       *session // written under opMu and mu
-	netGen     uint64
-	connSeq    uint64
+	mu      sync.Mutex // guards the fields below; held briefly
+	st      State
+	sess    *session // written under opMu and mu
+	netGen  uint64
+	connSeq uint64
+	// intent counts the user's commands (Connect, Disconnect). A failover
+	// connect carries the value seen when it was decided and is skipped if
+	// it changed since.
+	intent     uint64
 	connCancel context.CancelCauseFunc
 	// pendingConnects counts connects registered but not yet holding
 	// opMu; while it is non-zero an interrupted work ctx stays cancelled.
@@ -242,6 +246,9 @@ type Engine struct {
 	// beforeOpLock is a test hook run by connect between registering
 	// (number seq) and taking opMu.
 	beforeOpLock func(seq uint64)
+	// afterFailover is a test hook run between a failover decision and its
+	// connect.
+	afterFailover func()
 }
 
 // session is one connected profile. Its fields are guarded by opMu;
@@ -455,10 +462,10 @@ func (e *Engine) checkFresh(ctx context.Context, in gen.Input) CheckResult {
 }
 
 // checkRetry is checkFresh with the K18 retry: an unknown answer is asked
-// once more after 2 s (probe.WithRetry).
+// once more after 2 s (probe.WithRetryAfter on the engine clock).
 func (e *Engine) checkRetry(ctx context.Context, in gen.Input) CheckResult {
 	var res CheckResult
-	probe.WithRetry(ctx, func() probe.Result {
+	probe.WithRetryAfter(ctx, e.d.Clock.After, func() probe.Result {
 		res = e.checkFresh(ctx, in)
 		if res.Status == Unknown {
 			return probe.Result{Status: probe.StatusUnknown}
@@ -514,7 +521,7 @@ func bootstrapInput(in gen.Input) gen.Input {
 // The error is an *Error, also kept in State.Err with phase Failed. On a
 // proxy conflict Xray is stopped and ResolveConflict decides.
 func (e *Engine) Connect(ctx context.Context, p profile.Profile) error {
-	return e.connect(ctx, p, false)
+	return e.connect(ctx, p, false, nil)
 }
 
 // Causes of a cancelled connect.
@@ -531,7 +538,10 @@ func abortError(ctx context.Context) *Error {
 	return newError(CodeCanceled, "connect canceled", context.Cause(ctx), nil)
 }
 
-func (e *Engine) connect(ctx context.Context, p profile.Profile, force bool) error {
+// connect runs a connect. failover is nil for a user command; for a failover
+// it is the intent value the decision was made under: the connect does
+// nothing when the user has acted since.
+func (e *Engine) connect(ctx context.Context, p profile.Profile, force bool, failover *uint64) error {
 	if ctx.Err() != nil {
 		// Dead on arrival: never registers, so it supersedes nothing and
 		// leaves the connect in flight reachable by Disconnect.
@@ -541,6 +551,13 @@ func (e *Engine) connect(ctx context.Context, p profile.Profile, force bool) err
 	defer cancel(nil)
 	e.warmCountry()
 	e.mu.Lock()
+	if failover != nil && *failover != e.intent {
+		e.mu.Unlock()
+		return &Error{Code: CodeSuperseded, Message: "the user acted since the failover was decided"}
+	}
+	if failover == nil {
+		e.intent++
+	}
 	if e.connCancel != nil {
 		e.connCancel(errSuperseded) // an older connect still in flight
 	}
@@ -762,6 +779,7 @@ func (e *Engine) teardownLocked() ([]*Error, *Error) {
 // proxy_revert_failed and is returned.
 func (e *Engine) Disconnect(ctx context.Context) error {
 	e.mu.Lock()
+	e.intent++
 	if e.connCancel != nil {
 		e.connCancel(errDisconnected)
 	}
@@ -810,7 +828,7 @@ func (e *Engine) ResolveConflict(ctx context.Context, force bool) error {
 	e.conflict = nil
 	e.opMu.Unlock()
 	if force {
-		return e.connect(ctx, *p, true)
+		return e.connect(ctx, *p, true, nil)
 	}
 	return e.Disconnect(ctx)
 }

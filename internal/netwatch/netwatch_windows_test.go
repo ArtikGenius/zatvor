@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // Read-only: reads the route and neighbour tables of the runner.
@@ -39,5 +43,46 @@ func TestStartStopWindows(t *testing.T) {
 				t.Fatal("channel not closed after cancel")
 			}
 		}
+	}
+}
+
+// The OS may run the callback on the registering thread before the
+// registration call returns (initial notification): Start must still
+// return promptly, and the event must not be lost.
+func TestStartSurvivesSynchronousCallback(t *testing.T) {
+	oldIf, oldRoute := notifyIfChange, notifyRouteChange
+	defer func() { notifyIfChange, notifyRouteChange = oldIf, oldRoute }()
+	notifyIfChange = func(family uint16, cb uintptr, ctx unsafe.Pointer, initial bool, h *windows.Handle) error {
+		syscall.SyscallN(cb, 0, 0, 0) // synchronously, like InitialNotification
+		syscall.SyscallN(cb, 0, 0, 0)
+		return oldIf(family, cb, ctx, initial, h)
+	}
+	notifyRouteChange = func(family uint16, cb uintptr, ctx unsafe.Pointer, initial bool, h *windows.Handle) error {
+		syscall.SyscallN(cb, 0, 0, 0)
+		return oldRoute(family, cb, ctx, initial, h)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type res struct {
+		ch  <-chan Event
+		err error
+	}
+	done := make(chan res, 1)
+	go func() { ch, err := Start(ctx); done <- res{ch, err} }()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		select {
+		case ev := <-r.ch:
+			if ev.Kind != KindNet {
+				t.Fatalf("event %v", ev.Kind)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the synchronous notification was lost")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start blocked")
 	}
 }

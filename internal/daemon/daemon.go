@@ -282,14 +282,15 @@ func (d *daemon) run(ctx context.Context) error {
 		// Local echo services only: the volume probe has no local peer.
 		ed.Volume = func(context.Context, subfetch.Dialer) error { return nil }
 	}
+	// netwatch starts in its own goroutine and feeds a bridge channel, so
+	// a slow or failing Start never delays the engine or the API; without
+	// events the engine and protection simply see none.
 	nwCtx, stopNW := context.WithCancel(context.Background())
 	d.stopNetwatch = stopNW
-	if evs, nerr := netwatch.Start(nwCtx); nerr != nil {
-		d.logf("netwatch: unavailable (%v)", nerr)
-	} else {
-		outs := netwatch.Fanout(evs, 2)
-		ed.NetEvents, d.protNetEvents = outs[0], outs[1]
-	}
+	bridge := make(chan netwatch.Event, 8)
+	outs := netwatch.Fanout(bridge, 2)
+	ed.NetEvents, d.protNetEvents = outs[0], outs[1]
+	go d.pumpNetwatch(nwCtx, bridge)
 	if o.hooks.engine != nil {
 		o.hooks.engine(&ed)
 	}
@@ -360,6 +361,33 @@ func (d *daemon) run(ctx context.Context) error {
 			return nil
 		case <-o.Clock.After(discoveryCheck):
 			d.checkDiscovery(srv)
+		}
+	}
+}
+
+// pumpNetwatch starts netwatch and copies its events to out, which it closes
+// when ctx ends. A failed Start is logged and leaves out silent.
+func (d *daemon) pumpNetwatch(ctx context.Context, out chan<- netwatch.Event) {
+	defer close(out)
+	evs, err := netwatch.Start(ctx)
+	if err != nil {
+		d.logf("netwatch: unavailable (%v)", err)
+		<-ctx.Done()
+		return
+	}
+	for {
+		select {
+		case ev, ok := <-evs:
+			if !ok {
+				return
+			}
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				return
+			}
+		case <-ctx.Done():
+			return
 		}
 	}
 }

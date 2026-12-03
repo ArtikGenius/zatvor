@@ -135,6 +135,12 @@ var retryAfter = time.After
 // WithRetry runs f and, when the result is unknown, once more after 2 s
 // (K18: a network that has just come up needs a moment).
 func WithRetry(ctx context.Context, f func() Result) Result {
+	return WithRetryAfter(ctx, retryAfter, f)
+}
+
+// WithRetryAfter is WithRetry with the caller's timer (a fake clock in
+// tests).
+func WithRetryAfter(ctx context.Context, after func(time.Duration) <-chan time.Time, f func() Result) Result {
 	res := f()
 	if res.Status != StatusUnknown {
 		return res
@@ -142,7 +148,7 @@ func WithRetry(ctx context.Context, f func() Result) Result {
 	select {
 	case <-ctx.Done():
 		return res
-	case <-retryAfter(2 * time.Second):
+	case <-after(2 * time.Second):
 	}
 	return f()
 }

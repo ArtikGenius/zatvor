@@ -124,19 +124,38 @@ type deviceNotifySubscribeParameters struct {
 	Context  uintptr
 }
 
+// Registration entry points, replaced in tests.
+var (
+	notifyIfChange    = windows.NotifyIpInterfaceChange
+	notifyRouteChange = windows.NotifyRouteChange2
+)
+
 // Start registers for network change and sleep/wake notifications and
 // returns the event channel, closed after ctx is cancelled and everything is
 // unregistered. See hub for the delivery guarantee.
 func Start(ctx context.Context) (<-chan Event, error) {
 	initCallbacks()
 	s := &subscriber{h: newHub(), raw: make(chan struct{}, 1)}
+	// The subscriber is live before anything is registered: a callback the
+	// OS runs synchronously during registration only sets the pending
+	// flag (non-blocking), and Start holds no lock while registering.
+	subMu.Lock()
+	subscribers[s] = struct{}{}
+	subMu.Unlock()
+	unsub := func() {
+		subMu.Lock()
+		delete(subscribers, s)
+		subMu.Unlock()
+	}
 
 	var hIf, hRoute windows.Handle
-	if err := windows.NotifyIpInterfaceChange(afUnspec, cbIfChange, nil, false, &hIf); err != nil {
+	if err := notifyIfChange(afUnspec, cbIfChange, nil, false, &hIf); err != nil {
+		unsub()
 		return nil, fmt.Errorf("netwatch: NotifyIpInterfaceChange: %w", err)
 	}
-	if err := windows.NotifyRouteChange2(afUnspec, cbRouteChange, nil, false, &hRoute); err != nil {
+	if err := notifyRouteChange(afUnspec, cbRouteChange, nil, false, &hRoute); err != nil {
 		_ = windows.CancelMibChangeNotify2(hIf)
+		unsub()
 		return nil, fmt.Errorf("netwatch: NotifyRouteChange2: %w", err)
 	}
 	params := &deviceNotifySubscribeParameters{Callback: cbPowerEvent}
@@ -145,20 +164,15 @@ func Start(ctx context.Context) (<-chan Event, error) {
 	if r != errorSuccess {
 		_ = windows.CancelMibChangeNotify2(hIf)
 		_ = windows.CancelMibChangeNotify2(hRoute)
+		unsub()
 		return nil, fmt.Errorf("netwatch: PowerRegisterSuspendResumeNotification: %w", windows.Errno(r))
 	}
-
-	subMu.Lock()
-	subscribers[s] = struct{}{}
-	subMu.Unlock()
 
 	go func() {
 		coalesce(ctx.Done(), s.raw, NetCoalesceWindow, func() {
 			s.h.deliver(Event{Kind: KindNet, At: time.Now()})
 		})
-		subMu.Lock()
-		delete(subscribers, s)
-		subMu.Unlock()
+		unsub()
 		_ = windows.CancelMibChangeNotify2(hIf)
 		_ = windows.CancelMibChangeNotify2(hRoute)
 		procPowerUnregister.Call(hPower)

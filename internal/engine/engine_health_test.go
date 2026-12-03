@@ -90,7 +90,10 @@ func TestPeriodicCheckUnknownRetriesOnce(t *testing.T) {
 	g.w.checks = []engine.CheckResult{{Status: engine.Unknown}} // then OK
 	g.w.mu.Unlock()
 	g.clk.Advance(60 * time.Second)
-	// probe.WithRetry waits 2 s on its own clock before the second ask.
+	// The retry waits 2 s on the engine clock before the second ask.
+	waitFor(t, "first answer", func() bool { return g.w.count("check") == base+1 })
+	waitFor(t, "retry timer", func() bool { return g.clk.waitsFor(2 * time.Second) })
+	g.clk.Advance(2 * time.Second)
 	waitFor(t, "retry", func() bool { return g.w.count("check") == base+2 })
 	waitFor(t, "state", func() bool { return g.e.State().Check.Status == engine.OK })
 	if st := g.e.State(); st.Phase != engine.Connected {
@@ -321,4 +324,32 @@ func (w *world) volumeCount() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.volumes
+}
+
+// A user Disconnect that lands between the Failover answer and its Connect
+// wins: the failover connect is skipped.
+func TestFailoverSkippedAfterUserDisconnect(t *testing.T) {
+	b := linkProfile(t)
+	b.ID = "prof-B"
+	g := newRig(t, func(d *engine.Deps) {
+		d.Failover = func() (profile.Profile, bool) { return b, true }
+	})
+	crash(t, g)
+	engine.SetAfterFailover(g.e, func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // do not wait for the loop that is running this hook
+		_ = g.e.Disconnect(ctx)
+	})
+	waitFor(t, "failover timer", func() bool { return g.clk.waitsFor(30 * time.Second) })
+	g.clk.Advance(30 * time.Second)
+	waitPhase(t, g.e, engine.Disconnected)
+	// The loop ends after the hook; give a wrongly started connect no
+	// chance to hide: it would register before Disconnected is final.
+	waitFor(t, "loop end", func() bool { return g.e.State().Phase == engine.Disconnected })
+	if n := len(g.w.startsCopy()); n != 1 {
+		t.Fatalf("%d Xray starts, the failover connect must be skipped", n)
+	}
+	if st := g.e.State(); st.Phase != engine.Disconnected || st.Profile != "" {
+		t.Fatalf("state = %+v", st)
+	}
 }
