@@ -94,7 +94,7 @@
          installing user, whose %LOCALAPPDATA%\Zatvor it reads. Return=check:
          if the system could not be restored the uninstall (or upgrade)
          fails and Zatvor stays installed, so nothing is left pointing at a
-         dead proxy; recover by running "zatvord --revert-only --safe" from the
+         dead proxy; recover by running zatvord.exe with its revert-only and safe flags from the
          install directory and uninstalling again. Its output goes to
          %TEMP%\zatvor-uninstall-cleanup.log. Other users' journals: stage 3. -->
     <CustomAction Id="ZatvorUninstallCleanup" Directory="INSTALLFOLDER"
