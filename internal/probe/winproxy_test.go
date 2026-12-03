@@ -27,7 +27,7 @@ func TestSystemProxyResolution(t *testing.T) {
 		{"direct", fakeWinHTTP{}, ""},
 		{"static bare", fakeWinHTTP{cfg: ieConfig{Proxy: "p.test:8080"}}, "p.test:8080"},
 		{"static per scheme", fakeWinHTTP{cfg: ieConfig{Proxy: "http=h.test:1;https=s.test:2;socks=k.test:3"}}, "s.test:2"},
-		{"socks only is direct", fakeWinHTTP{cfg: ieConfig{Proxy: "socks=k.test:3"}}, ""},
+		{"socks only is socks5", fakeWinHTTP{cfg: ieConfig{Proxy: "socks=k.test:3"}}, "k.test:3"},
 		{"bypass local", fakeWinHTTP{cfg: ieConfig{Proxy: "p.test:8080", Bypass: "<local>;*.ipify.org"}}, ""},
 		{"pac wins", fakeWinHTTP{cfg: ieConfig{AutoDetect: true, Proxy: "p.test:8080"}, pac: "pac.test:9"}, "pac.test:9"},
 		{"pac says direct", fakeWinHTTP{cfg: ieConfig{AutoDetect: true, Proxy: "p.test:8080"}}, ""},
@@ -48,4 +48,13 @@ func TestSystemProxyResolution(t *testing.T) {
 			}
 		})
 	}
+}
+
+// slowWinHTTP never answers a PAC lookup until released.
+type slowWinHTTP struct{ block chan struct{} }
+
+func (s *slowWinHTTP) IEConfig() (ieConfig, error) { return ieConfig{AutoDetect: true}, nil }
+func (s *slowWinHTTP) ProxyForURL(string, ieConfig) (string, error) {
+	<-s.block
+	return "", nil
 }

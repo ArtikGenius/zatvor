@@ -20,12 +20,12 @@ const maxIPBody = 256
 // Result is one exit-address probe of one family. Gen is the caller's
 // network generation, carried unchanged.
 //
-// Status is the reachability view over Answers of the probed family:
-// ok when at least two answers name the same address, bad when at least two
-// answers exist and none two agree, unknown otherwise, none when the family
-// is not available on the path. It is not an allow decision: that is made
-// by rules.Evaluate over Answers, where answers in the same allowed country
-// agree even with different addresses.
+// Status is reachability only: ok when at least two answers of the family
+// arrived (their values are not compared), unknown otherwise, none for
+// family 6 when no answer came, every failure says "no route"/"no AAAA" and
+// IPv4 is reachable on the same path. It is never bad. Whether the
+// addresses are allowed, and whether they agree, is decided only by
+// rules.Evaluate over Answers (a late dissenting answer makes it bad there).
 type Result struct {
 	Gen     uint64
 	At      time.Time
@@ -55,56 +55,49 @@ type reply struct {
 func ask(ctx context.Context, p Path, family int, services []string, gen uint64, early bool) Result {
 	ctx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
-	ch := make(chan struct {
+	type item struct {
 		svc string
 		reply
-	}, len(services))
+	}
+	ch := make(chan item, len(services)) // buffered: a stopped collector leaks nothing
 	for _, svc := range services {
 		go func() {
 			a, err := askOne(ctx, p, family, svc)
-			ch <- struct {
-				svc string
-				reply
-			}{svc, reply{a, err}}
+			ch <- item{svc, reply{a, err}}
 		}()
 	}
 	var answers []rules.Answer
 	votes := map[netip.Addr]int{}
 	failed, unreach := 0, 0
+collect:
 	for range services {
-		r := <-ch
-		if r.err != nil || !r.addr.IsValid() {
-			failed++
-			if unreachable(r.err) {
-				unreach++
+		select {
+		case <-ctx.Done():
+			break collect // what arrived by the end of the window counts
+		case r := <-ch:
+			if r.err != nil || !r.addr.IsValid() {
+				failed++
+				if unreachable(r.err, family) {
+					unreach++
+				}
+				continue
 			}
-			continue
-		}
-		answers = append(answers, rules.Answer{Service: r.svc, Addr: r.addr})
-		votes[r.addr]++
-		if early && votes[r.addr] >= 2 {
-			break
+			answers = append(answers, rules.Answer{Service: r.svc, Addr: r.addr})
+			votes[r.addr]++
+			if early && votes[r.addr] >= 2 {
+				break collect
+			}
 		}
 	}
-	res := Result{Gen: gen, At: time.Now(), Answers: answers}
-	res.Status = statusOf(answers, votes)
-	if len(answers) == 0 && len(services) > 0 &&
-		((failed > 0 && unreach == failed) || !p.hasRoute(family)) {
+	res := Result{Gen: gen, At: time.Now(), Answers: answers, Status: StatusUnknown}
+	if len(answers) >= 2 {
+		res.Status = StatusOK
+	}
+	if family == 6 && len(answers) == 0 && len(services) > 0 &&
+		((failed > 0 && unreach == failed) || !p.hasRoute(6)) && p.hasRoute(4) {
 		res.Status = StatusNone
 	}
 	return res
-}
-
-func statusOf(answers []rules.Answer, votes map[netip.Addr]int) Status {
-	for _, n := range votes {
-		if n >= 2 {
-			return StatusOK
-		}
-	}
-	if len(answers) >= 2 {
-		return StatusBad
-	}
-	return StatusUnknown
 }
 
 // askOne returns the address service saw; an answer of the other family is

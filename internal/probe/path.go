@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -21,10 +22,12 @@ import (
 // decision: whether an exit address is allowed for an app group is decided
 // only by rules.Evaluate over the Answers.
 //
-//	ok       enough evidence came back (see each probe for the exact meaning)
-//	bad      the answers contradict each other
+//	ok       enough answers arrived (IP: at least two, values not compared)
 //	unknown  too little came back to say anything; never counts as ok
-//	none     the family is not available on this path (shown as "IPv6 нет")
+//	none     IPv6 only: no IPv6 on this path while IPv4 works ("IPv6 нет")
+//
+// StatusBad exists for callers that fold their own agreement check into the
+// same type (the engine's connect check); probe itself never returns it.
 type Status string
 
 const (
@@ -37,15 +40,18 @@ const (
 // Dialer opens a connection; it is the shape of an http.Transport DialContext.
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// Path is how a probe reaches the network. The zero value is Direct().
+// Path is how a probe reaches the network. The zero value is Direct(): no
+// proxy, the address family forced at dial time and a route check by the OS.
 // Every request of a probe builds its own transport from the Path, so no
 // connection is shared between services or probes.
 type Path struct {
 	dial   Dialer
 	proxy  func(*http.Request) (*url.URL, error)
-	routes func(family int) bool // nil: assume a route exists
-	direct bool                  // force the address family at dial time
+	routes func(family int) bool // nil: Direct asks the OS, others assume a route
 }
+
+// isDirect reports a path with neither dialer nor proxy.
+func (p Path) isDirect() bool { return p.dial == nil && p.proxy == nil }
 
 // Via reaches the network through a SOCKS5 server (our probe inbound or the
 // mixed inbound). Host names are resolved by the server, not locally.
@@ -86,7 +92,7 @@ func EnvProxy(proxyURL string) Path {
 
 // Direct reaches the network with the system's own routing, no proxy.
 func Direct() Path {
-	return Path{direct: true, routes: directRoute}
+	return Path{}
 }
 
 // ProxyFor returns the proxy the path would use for rawURL, nil for none.
@@ -103,7 +109,10 @@ func (p Path) ProxyFor(rawURL string) (*url.URL, error) {
 
 // hasRoute reports whether the path says it can reach family (4 or 6).
 func (p Path) hasRoute(family int) bool {
-	return p.routes == nil || p.routes(family)
+	if p.routes != nil {
+		return p.routes(family)
+	}
+	return !p.isDirect() || directRoute(family)
 }
 
 // directRoute asks the OS routing table by connecting a UDP socket, which
@@ -131,7 +140,7 @@ func (p Path) transport(family int) *http.Transport {
 	switch {
 	case p.dial != nil:
 		tr.DialContext = p.dial
-	case p.direct && (family == 4 || family == 6):
+	case p.isDirect() && (family == 4 || family == 6):
 		network := "tcp" + string(rune('0'+family))
 		var d net.Dialer
 		tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -173,11 +182,33 @@ func (p Path) get(ctx context.Context, family int, rawURL string, max int) (int,
 	return resp.StatusCode, b, nil
 }
 
-// unreachable reports whether err says the family has no route at all.
-func unreachable(err error) bool {
+// unreachable reports whether err says, by type and code and never by
+// text (messages are localized), that the path has no route of the family:
+// a network or host unreachable socket error, a SOCKS5 "network unreachable"
+// or "host unreachable" reply (the library gives those as fixed strings), or,
+// for IPv6, a name that has no AAAA record (the IPv6 services are v6 only).
+func unreachable(err error, family int) bool {
 	if err == nil {
 		return false
 	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "unreachable") || strings.Contains(s, "no route to host")
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ENETUNREACH, syscall.EHOSTUNREACH,
+			10051, 10065: // WSAENETUNREACH, WSAEHOSTUNREACH
+			return true
+		}
+	}
+	var dns *net.DNSError
+	if family == 6 && errors.As(err, &dns) && dns.IsNotFound {
+		return true
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && strings.HasPrefix(op.Op, "socks") && op.Err != nil {
+		switch op.Err.Error() {
+		case "network unreachable", "host unreachable":
+			return true
+		}
+	}
+	return false
 }

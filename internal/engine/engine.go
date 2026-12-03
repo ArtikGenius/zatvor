@@ -168,7 +168,7 @@ func (d *Deps) defaults() {
 	if d.CheckServices == nil {
 		d.CheckServices = DefaultCheckServices
 		if d.CheckServices6 == nil {
-			d.CheckServices6 = probe.IPv6Services
+			d.CheckServices6 = slices.Clone(probe.IPv6Services)
 		}
 	}
 	if d.Checker == nil {

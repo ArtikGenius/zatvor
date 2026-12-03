@@ -114,7 +114,7 @@ func TestIPStatuses(t *testing.T) {
 		s    []string
 		want Status
 	}{
-		{"disagree", svcs("a.test", "b.test"), StatusBad},
+		{"disagreeing answers are still only reachability", svcs("a.test", "b.test"), StatusOK},
 		{"one answer", svcs("a.test", "junk.test"), StatusUnknown},
 		{"other family ignored", svcs("a.test", "v6.test"), StatusUnknown},
 		{"404", svcs("nope.test", "nope2.test"), StatusUnknown},
@@ -262,5 +262,91 @@ func TestResolverStatuses(t *testing.T) {
 	lookupWhoami = func(context.Context) ([]string, error) { return nil, fmt.Errorf("nxdomain") }
 	if r := Resolver(context.Background(), 9); r.Status != StatusUnknown || r.Resolver.IsValid() {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// Status is reachability only: A, A and a late dissenting B stay ok here and
+// rules.Evaluate alone turns the dissent into bad.
+func TestIPNeverBad(t *testing.T) {
+	r := newRig(t)
+	r.answer("a.test", "203.0.113.9", 0)
+	r.answer("a2.test", "203.0.113.9", 0)
+	r.answer("b.test", "198.51.100.4", 300*time.Millisecond)
+	res := IP(context.Background(), r.path(), 4, svcs("a.test", "a2.test", "b.test"), 1)
+	if res.Status != StatusOK || len(res.Answers) != 3 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestNoneOnlyForIPv6(t *testing.T) {
+	down := FromDialer(func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Err: syscall.ENETUNREACH}
+	})
+	if got := IP(context.Background(), down, 4, IPv4Services, 1).Status; got != StatusUnknown {
+		t.Fatalf("family 4 outage = %s, want unknown", got)
+	}
+	// IPv6 with IPv4 also down is an outage, not "no IPv6".
+	p := down
+	p.routes = func(int) bool { return false }
+	if got := IP(context.Background(), p, 6, IPv6Services, 1).Status; got != StatusUnknown {
+		t.Fatalf("both down = %s, want unknown", got)
+	}
+}
+
+func TestUnreachableByType(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		family int
+		want   bool
+	}{
+		{"enetunreach", &net.OpError{Op: "dial", Err: syscall.ENETUNREACH}, 6, true},
+		{"wsa net unreachable", &net.OpError{Op: "dial", Err: syscall.Errno(10051)}, 6, true},
+		{"localized text only", fmt.Errorf("недоступной сети"), 6, false},
+		{"no AAAA v6", &net.DNSError{Err: "no such host", IsNotFound: true}, 6, true},
+		{"no A v4", &net.DNSError{Err: "no such host", IsNotFound: true}, 4, false},
+		{"socks net unreachable", &net.OpError{Op: "socks connect", Err: fmt.Errorf("network unreachable")}, 6, true},
+		{"socks general", &net.OpError{Op: "socks connect", Err: fmt.Errorf("general SOCKS server failure")}, 6, false},
+		{"refused", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, 6, false},
+	}
+	for _, tc := range cases {
+		if got := unreachable(tc.err, tc.family); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A proxy lookup that never returns must not hold the probe past its window.
+func TestIPSlowProxyLookupBounded(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	w := &slowWinHTTP{block: block}
+	p := systemProxyPath(w)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := IP(ctx, p, 4, IPv4Services, 1)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %v", d)
+	}
+	if res.Status != StatusUnknown || len(res.Answers) != 0 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestSocksEntryIsAProxy(t *testing.T) {
+	u, err := pickProxy("socks=k.test:3", "https")
+	if err != nil || u == nil || u.Scheme != "socks5" || u.Host != "k.test:3" {
+		t.Fatalf("%v %v", u, err)
+	}
+	if u, _ := pickProxy("https=s.test:2;socks=k.test:3", "https"); u == nil || u.Host != "s.test:2" {
+		t.Fatalf("scheme entry first: %v", u)
+	}
+}
+
+func TestZeroPathIsDirect(t *testing.T) {
+	var p Path
+	if !p.isDirect() {
+		t.Fatal("zero Path is not direct")
 	}
 }

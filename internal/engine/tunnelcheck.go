@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 // DefaultCheckServices are the public IP-check services of the tunnel
 // check: HTTPS, none in .ru, three independent operators (spec R3.10).
-var DefaultCheckServices = probe.IPv4Services
+var DefaultCheckServices = slices.Clone(probe.IPv4Services)
 
 // Status is a tri-state check outcome. Only OK is good: the zero value and
 // Unknown never count as OK (pitfall K13).
@@ -74,22 +75,32 @@ func tunnelCheckBoth(ctx context.Context, dial subfetch.Dialer, svcs4, svcs6 []s
 	return res
 }
 
+// toCheck turns a probe result into the engine's connect-check view. The
+// engine's own agreement check lives here, not in probe: OK when two answers
+// name the same address (that address is reported), Bad when two or more
+// answers exist and none two agree, Unknown otherwise; None only for family 6.
 func toCheck(r probe.Result, family int) CheckResult {
-	res := CheckResult{At: r.At, Status: Status(r.Status)}
-	if r.Status == probe.StatusOK {
-		votes := map[netip.Addr]int{}
-		for _, a := range r.Answers {
-			votes[a.Addr]++
-			if votes[a.Addr] < 2 {
-				continue // the agreed address is the one named twice
-			}
-			if family == 4 {
-				res.IPv4 = a.Addr.String()
-			} else {
-				res.IPv6 = a.Addr.String()
-			}
-			break
+	res := CheckResult{At: r.At, Status: Unknown}
+	if r.Status == probe.StatusNone && family == 6 {
+		res.Status = None
+		return res
+	}
+	votes := map[netip.Addr]int{}
+	for _, a := range r.Answers {
+		votes[a.Addr]++
+		if votes[a.Addr] < 2 {
+			continue
 		}
+		res.Status = OK
+		if family == 4 {
+			res.IPv4 = a.Addr.String()
+		} else {
+			res.IPv6 = a.Addr.String()
+		}
+		return res
+	}
+	if len(r.Answers) >= 2 {
+		res.Status = Bad
 	}
 	return res
 }

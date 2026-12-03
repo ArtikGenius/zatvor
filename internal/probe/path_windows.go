@@ -23,6 +23,7 @@ var (
 	winhttpDLL                        = windows.NewLazySystemDLL("winhttp.dll")
 	procGetIEProxyConfigForCurrentUsr = winhttpDLL.NewProc("WinHttpGetIEProxyConfigForCurrentUser")
 	procWinHttpOpen                   = winhttpDLL.NewProc("WinHttpOpen")
+	procWinHttpSetTimeouts            = winhttpDLL.NewProc("WinHttpSetTimeouts")
 	procWinHttpCloseHandle            = winhttpDLL.NewProc("WinHttpCloseHandle")
 	procWinHttpGetProxyForURL         = winhttpDLL.NewProc("WinHttpGetProxyForUrl")
 )
@@ -95,6 +96,9 @@ func (realWinHTTP) ProxyForURL(rawURL string, cfg ieConfig) (string, error) {
 		return "", err
 	}
 	defer procWinHttpCloseHandle.Call(h)
+	// Bound PAC download and WPAD discovery (resolve, connect, send, receive,
+	// milliseconds); the caller also stops waiting at the probe window.
+	procWinHttpSetTimeouts.Call(h, 4000, 4000, 4000, 4000)
 	u16, err := syscall.UTF16PtrFromString(rawURL)
 	if err != nil {
 		return "", err

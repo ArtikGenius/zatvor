@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -28,27 +29,70 @@ type winHTTP interface {
 	ProxyForURL(rawURL string, cfg ieConfig) (string, error)
 }
 
-// systemProxyPath builds a Path that follows the system proxy setting as of
-// now: the IE config is read once here (a probe calls SystemProxy afresh
-// each time) and every URL is resolved by WinHTTP, so a PAC file or
-// auto-detection is honoured per URL.
+// systemProxyPath builds a Path that follows the system proxy setting. The
+// IE config is read inside the proxy function, for every request, so the
+// setting is re-read by every probe whoever holds the Path. Every URL is
+// resolved by WinHTTP (PAC and auto-detect honoured) under the request's
+// context: a lookup that outlives the probe window is an error, never
+// direct.
 func systemProxyPath(w winHTTP) Path {
-	cfg, cfgErr := w.IEConfig()
-	return Path{proxy: func(req *http.Request) (*url.URL, error) {
-		if cfgErr != nil {
-			return nil, cfgErr
-		}
-		return resolveProxy(w, cfg, req.URL)
-	}}
+	return Path{
+		proxy: func(req *http.Request) (*url.URL, error) {
+			cfg, err := w.IEConfig()
+			if err != nil {
+				return nil, err
+			}
+			return resolveProxy(req.Context(), w, cfg, req.URL)
+		},
+		// With a proxy the family's route is the proxy's business; when the
+		// system setting resolves to direct, ask the OS routing table.
+		routes: func(family int) bool {
+			u := IPv4Services[0]
+			if family == 6 {
+				u = IPv6Services[0]
+			}
+			pu, err := url.Parse(u)
+			if err != nil {
+				return true
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), window)
+			defer cancel()
+			cfg, err := w.IEConfig()
+			if err != nil {
+				return true
+			}
+			if px, err := resolveProxy(ctx, w, cfg, pu); err != nil || px != nil {
+				return true
+			}
+			return directRoute(family)
+		},
+	}
 }
 
-func resolveProxy(w winHTTP, cfg ieConfig, u *url.URL) (*url.URL, error) {
+type proxyAnswer struct {
+	list string
+	err  error
+}
+
+func resolveProxy(ctx context.Context, w winHTTP, cfg ieConfig, u *url.URL) (*url.URL, error) {
 	list, have := cfg.Proxy, false
 	if cfg.AutoDetect || cfg.AutoConfigURL != "" {
-		if l, err := w.ProxyForURL(u.String(), cfg); err == nil {
-			list, have = l, true
+		ch := make(chan proxyAnswer, 1)
+		go func() {
+			l, err := w.ProxyForURL(u.String(), cfg)
+			ch <- proxyAnswer{l, err}
+		}()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err() // a lookup that timed out is never direct
+		case a := <-ch:
+			if a.err == nil {
+				list, have = a.list, true
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// On another failure fall back to the static setting, as browsers do.
 		}
-		// On failure fall back to the static setting, as browsers do.
 	}
 	if !have && bypassed(cfg.Bypass, u.Hostname()) {
 		return nil, nil
@@ -56,30 +100,45 @@ func resolveProxy(w winHTTP, cfg ieConfig, u *url.URL) (*url.URL, error) {
 	return pickProxy(list, u.Scheme)
 }
 
-// pickProxy chooses the proxy for scheme from a WinHTTP proxy list; nil for
-// direct.
+// pickProxy chooses the proxy for scheme from a WinHTTP proxy list: an entry
+// of the scheme or a bare one first, else a socks= entry, used as a SOCKS5
+// proxy as browsers do; nil for direct.
 func pickProxy(list, scheme string) (*url.URL, error) {
+	var socks string
 	for _, entry := range strings.FieldsFunc(list, func(r rune) bool { return r == ';' || r == ' ' }) {
 		key, val := "", entry
 		if k, v, ok := strings.Cut(entry, "="); ok {
 			key, val = strings.ToLower(k), v
 		}
-		if key != "" && key != scheme {
-			continue // another scheme's entry, or socks=
-		}
 		if val == "" {
 			continue
 		}
-		if !strings.Contains(val, "://") {
-			val = "http://" + val
+		if key == "socks" {
+			if socks == "" {
+				socks = val
+			}
+			continue
 		}
-		pu, err := url.Parse(val)
-		if err != nil || pu.Host == "" {
-			return nil, errors.New("probe: bad system proxy entry")
+		if key != "" && key != scheme {
+			continue
 		}
-		return pu, nil
+		return parseProxy(val, "http")
+	}
+	if socks != "" {
+		return parseProxy(socks, "socks5")
 	}
 	return nil, nil
+}
+
+func parseProxy(val, defScheme string) (*url.URL, error) {
+	if !strings.Contains(val, "://") {
+		val = defScheme + "://" + val
+	}
+	pu, err := url.Parse(val)
+	if err != nil || pu.Host == "" {
+		return nil, errors.New("probe: bad system proxy entry")
+	}
+	return pu, nil
 }
 
 // bypassed reports whether host matches the bypass list.
