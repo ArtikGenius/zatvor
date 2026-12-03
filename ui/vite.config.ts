@@ -7,7 +7,8 @@ export default defineConfig({
   clearScreen: false,
   oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
   test: { include: ["src/**/*.test.ts"] },
-  server: { port: 5173, strictPort: true, host: "localhost" },
+  // ../NOTICE is shown on the About screen, so the dev server may read one level up.
+  server: { port: 5173, strictPort: true, host: "localhost", fs: { allow: [".."] } },
   build: {
     outDir: "dist",
     emptyOutDir: true,

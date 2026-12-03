@@ -22,7 +22,7 @@ A request to a provider carries:
 - `x-hwid`: 32 hex characters, computed as HMAC-SHA256 of the machine id and the subscription host ([ADR 0008](docs/decisions/0008-hwid-algorithm.md)). The machine id cannot be recovered from it, and each provider sees a different value. It is always sent, because providers count devices by it. So the first request registers a device with the provider.
 - `x-device-os`, `x-ver-os`, `x-device-model`: OS name, OS version and device model. Sent by default. Turn them off with the "send device info" switch (`SendDevice`) in the subscription settings; `x-hwid` stays.
 
-New subscriptions are created with the device headers on (`SendDevice=true`, [ADR 0008](docs/decisions/0008-hwid-algorithm.md)); the switch to turn them off arrives with the panel in stage 1c.
+New subscriptions are created with the device headers on (`SendDevice=true`, [ADR 0008](docs/decisions/0008-hwid-algorithm.md)); the switch to turn them off is in the subscription settings in the panel.
 
 Not sent: user name, computer name, installed programs, cookies. The request ignores the OS proxy settings. Adding a subscription, pressing refresh and the optional refresh at daemon start (setting `UpdateOnStart`, off by default) go through the tunnel when it is up and directly otherwise. Scheduled updates (every 24 hours by default, or the provider's interval, never more often than hourly) go only through the tunnel: with no tunnel they send nothing and are tried again a minute later.
 

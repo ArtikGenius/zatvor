@@ -59,3 +59,6 @@ AbCdEf01-2345-6789-abcd-ef0123456789
 
 # Made-up VLESS user id in the diagnostics redaction test (internal/diag); never used anywhere.
 00000000-0000-4000-8000-0000000c0de1
+
+# ui/tests/firstrun.spec.ts: made-up subscription address (.test host, placeholder token); never used anywhere.
+https://sub.example.test/sub/FAKE-TOKEN-0000

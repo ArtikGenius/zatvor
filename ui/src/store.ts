@@ -3,7 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, pickLang, setLang, t } from "./i18n";
-import type { Diff, EngineState, Info, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
+import type { DevTarget, Diff, EngineState, Info, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
 
 export interface Notice {
   id: number;
@@ -35,6 +35,10 @@ export interface Snapshot {
   latency: Record<string, LatencyResult>;
   /** Subscriptions whose Happ hint the user closed. */
   hintsClosed: string[];
+  /** The dev-tool targets as the daemon last reported them (unknown until devtools is called). */
+  devTargets?: DevTarget[];
+  /** Subscriptions whose routing changed since the last connect: it applies at the next connection. */
+  routingPending: string[];
 }
 
 const HINTS_KEY = "zatvor.happHintClosed";
@@ -76,6 +80,7 @@ export class Store {
     busy: {},
     latency: {},
     hintsClosed: [],
+    routingPending: [],
   };
   private subs = new Set<() => void>();
   private bridge!: Bridge;
@@ -203,7 +208,10 @@ export class Store {
 
   async connect(profile: string): Promise<void> {
     if (!profile) return;
-    await this.run(async () => this.onState(await this.bridge.send<EngineState>("POST", "connect", { profile })));
+    await this.run(async () => {
+      this.onState(await this.bridge.send<EngineState>("POST", "connect", { profile }));
+      this.set({ routingPending: [] });
+    });
   }
 
   /** The picker: connects at once when the tunnel is up, else remembers the choice. */
@@ -227,8 +235,17 @@ export class Store {
 
   async setDevTools(on: boolean): Promise<void> {
     await this.run(async () => {
-      await this.bridge.send("POST", "devtools", { on });
-      this.set({ settings: await this.bridge.get<Settings>("settings") });
+      const r = await this.bridge.send<{ targets: DevTarget[] }>("POST", "devtools", { on });
+      this.set({ devTargets: r.targets, settings: await this.bridge.get<Settings>("settings") });
+    });
+  }
+
+  /** The target list after a reload while dev tools are on: asks the daemon to apply the (already saved) choice again. */
+  async loadDevTargets(): Promise<void> {
+    if (!this.snap.settings?.devTools || this.snap.devTargets) return;
+    await this.run(async () => {
+      const r = await this.bridge.send<{ targets: DevTarget[] }>("POST", "devtools", { on: true });
+      this.set({ devTargets: r.targets });
     });
   }
 
@@ -246,14 +263,19 @@ export class Store {
     }
   }
 
-  /** Saves a UI preference (theme or language) as one settings write. */
-  async setPref(patch: Partial<Settings["ui"]>): Promise<void> {
+  /** One settings change: the current settings are read, the change applied, and the whole object written back in one PUT. */
+  async saveSettings(change: (cur: Settings) => Settings): Promise<void> {
     await this.run(async () => {
       const cur = await this.bridge.get<Settings>("settings");
-      const saved = await this.bridge.send<Settings>("PUT", "settings", { ...cur, ui: { ...cur.ui, ...patch } });
+      const saved = await this.bridge.send<Settings>("PUT", "settings", change(cur));
       this.set({ settings: saved });
       this.applyPrefs(saved);
     });
+  }
+
+  /** Saves a UI preference (theme or language) as one settings write. */
+  async setPref(patch: Partial<Settings["ui"]>): Promise<void> {
+    await this.saveSettings((cur) => ({ ...cur, ui: { ...cur.ui, ...patch } }));
   }
 
   private setBusy(key: string, on: boolean): void {
@@ -289,13 +311,67 @@ export class Store {
   }
 
   /** Adds what the user pasted or dropped: one import request. "skipped" when one is already in flight. */
-  async importText(text: string): Promise<"done" | "skipped" | Failure> {
+  async importText(text: string): Promise<ImportResult | "skipped" | Failure> {
     const r = await this.once("import", () => this.bridge.send<ImportResult>("POST", "import", { text }));
     if (!r) return "skipped";
     if ("fail" in r) return r.fail;
     this.set({ diffs: { ...this.snap.diffs, [r.ok.subscription.id]: r.ok.diff } });
     await this.refreshLists();
+    return r.ok;
+  }
+
+  /** A Happ routing link or file for one subscription: one import request that names it. */
+  async importHappRouting(id: string, text: string): Promise<"done" | "skipped" | Failure> {
+    const r = await this.once(`happ:${id}`, () => this.bridge.send<ImportResult>("POST", "import", { text, subscription: id }));
+    if (!r) return "skipped";
+    if ("fail" in r) return r.fail;
+    await this.refreshLists();
     return "done";
+  }
+
+  /** The routing source of a subscription; it applies at the next connection. */
+  async setRouting(id: string, routing: { kind: "provider" | "preset" | "happ"; preset?: string }): Promise<boolean> {
+    const r = await this.actionOrNotice(`routing:${id}`, () =>
+      this.bridge.send("PATCH", `subscriptions/${encodeURIComponent(id)}`, { routing }),
+    );
+    if (!r) return false;
+    this.set({ routingPending: [...new Set([...this.snap.routingPending, id])] });
+    await this.refreshLists();
+    return true;
+  }
+
+  /** Disconnects and connects the same profile again, so new routing takes effect. */
+  async reconnect(): Promise<void> {
+    const profile = this.snap.state?.profile;
+    if (!profile || this.snap.busy.reconnect) return;
+    this.setBusy("reconnect", true);
+    try {
+      await this.run(async () => {
+        await this.bridge.send<EngineState>("POST", "disconnect");
+        this.onState(await this.bridge.send<EngineState>("POST", "connect", { profile }));
+        this.set({ routingPending: [] });
+      });
+    } finally {
+      this.setBusy("reconnect", false);
+    }
+  }
+
+  /** Connects for the first run: the error comes back as text instead of a toast. */
+  async connectFirst(profile: string): Promise<Failure | undefined> {
+    const r = await this.once("connect", async () => this.onState(await this.bridge.send<EngineState>("POST", "connect", { profile })));
+    if (r && "fail" in r) return r.fail;
+    return undefined;
+  }
+
+  /** "Собрать диагностику": the save dialog and the zip; the saved path, or undefined when cancelled. */
+  async saveDiag(): Promise<string | undefined> {
+    const r = await this.once("diag", () => this.bridge.saveDiag());
+    if (!r) return undefined;
+    if ("fail" in r) {
+      this.set({ notice: { id: ++this.noticeSeq, text: r.fail.text, hint: r.fail.hint } });
+      return undefined;
+    }
+    return r.ok ?? undefined;
   }
 
   /** "Обновить": one update request; its diff is shown on the subscription. */

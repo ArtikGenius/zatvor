@@ -18,7 +18,7 @@ export function AddDialog({ open, snap, onClose }: { open: boolean; snap: Snapsh
     setError(undefined);
     const result = await store.importText(text);
     if (result === "skipped") return;
-    if (result !== "done") {
+    if ("hint" in result) {
       setError(result);
       return;
     }

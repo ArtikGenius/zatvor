@@ -2,7 +2,7 @@
 // ?fake=<scenario>. It answers like the local API (same field names) and keeps
 // every request in window.__fakeCalls so a test can see what the page sent.
 import type { Bridge, Unlisten } from "../bridge";
-import type { ApiError, Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "../types";
+import type { ApiError, DevTarget, Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "../types";
 
 export const SCENARIOS = [
   "connected",
@@ -19,6 +19,7 @@ export const SCENARIOS = [
   "manual",
   "empty",
   "latency-busy",
+  "dev-tools-on",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -33,6 +34,8 @@ declare global {
     __fakeCalls?: FakeCall[];
     /** What the fake file dialog "picks" (null cancels). */
     __fakePick?: string | null;
+    /** What the fake save dialog "saves" (null cancels). */
+    __fakeDiag?: string | null;
   }
 }
 
@@ -44,7 +47,7 @@ const PROFILES: ProfileInfo[] = [
   { id: "p2", name: "VLESS Reality, Франкфурт", subscription: "s1", kind: "link", protocol: "vless", routing: "provider", disabled: false },
 ];
 
-function settings(devTools: boolean, ui: Settings["ui"]): Settings {
+function initialSettings(devTools: boolean): Settings {
   return {
     version: 2,
     ports: PORTS,
@@ -54,9 +57,19 @@ function settings(devTools: boolean, ui: Settings["ui"]): Settings {
     updateOnStart: false,
     localApiPort: 0,
     startAtLogin: false,
-    ui,
+    ui: { lang: "", theme: "system" },
   };
 }
+
+const TARGETS: DevTarget[] = [
+  { name: "pwsh5", path: "C:\\Users\\u\\Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1", state: "missing", note: "execution policy prevents profiles (Restricted)" },
+  { name: "pwsh7", path: "C:\\Users\\u\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1", state: "on" },
+  { name: "bash", path: "C:\\Users\\u\\.bashrc", state: "on" },
+  { name: "claude", path: "C:\\Users\\u\\.claude\\settings.json", state: "on" },
+  { name: "vscode", path: "C:\\Users\\u\\AppData\\Roaming\\Code\\User\\settings.json", state: "missing" },
+  { name: "codex", path: "C:\\Zatvor\\bin", state: "on", note: "config.toml sets respect_system_proxy = true: Codex then follows the system proxy" },
+  { name: "gemini", path: "C:\\Zatvor\\bin", state: "on" },
+];
 
 function base(phase: EngineState["phase"], extra: Partial<EngineState> = {}): EngineState {
   return { phase, ports: PORTS, check: { status: "unknown", at: new Date().toISOString() }, safe: false, ...extra };
@@ -98,6 +111,8 @@ function sub1(extra: Partial<SubscriptionInfo> = {}): SubscriptionInfo {
     happHint: false,
     manual: false,
     routing: { kind: "provider" },
+    hasProviderRouting: true,
+    hasHappRouting: false,
     supportUrl: "https://support.example.test/chat?from=zatvor",
     ...extra,
   };
@@ -119,6 +134,8 @@ const MANUAL_SUB: SubscriptionInfo = {
   happHint: false,
   manual: true,
   routing: { kind: "preset", preset: "all-proxy" },
+  hasProviderRouting: false,
+  hasHappRouting: false,
 };
 
 const MANUAL_PROFILE: ProfileInfo = {
@@ -183,6 +200,8 @@ function script(s: Scenario): Script {
       return { state: base("disconnected"), devTools: false, subs: [], profiles: [] };
     case "latency-busy":
       return { state: connected(), devTools: false, traffic: true, latencyBusy: true };
+    case "dev-tools-on":
+      return { state: connected(), devTools: true, traffic: true, subs: [sub1({ hasHappRouting: true })] };
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -194,13 +213,20 @@ export function fakeBridge(name: string): Bridge {
   const sc = (SCENARIOS as readonly string[]).includes(name) ? (name as Scenario) : "connected";
   const sp = script(sc);
   let state = sp.state;
-  let devTools = sp.devTools;
+  // Settings survive a reload of the fake page (a test of "survives restart"), per browser context.
+  const KEY = "zatvor.fake.settings";
+  let cfg = initialSettings(sp.devTools);
+  try {
+    const saved = sessionStorage.getItem(KEY);
+    if (saved) cfg = { ...cfg, ...(JSON.parse(saved) as Partial<Settings>), devTools: sp.devTools };
+  } catch {
+    // no storage: the fake starts from its defaults
+  }
   let down = !!sp.down;
   let subs = (sp.subs ?? [sub1()]).map((x) => ({ ...x }));
   let profiles = (sp.profiles ?? PROFILES).map((x) => ({ ...x }));
   let nextSub = 2;
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  let ui: Settings["ui"] = { lang: "", theme: "system" };
   const listeners = new Map<string, Set<(d: unknown) => void>>();
   const calls: FakeCall[] = (window.__fakeCalls = []);
 
@@ -224,7 +250,7 @@ export function fakeBridge(name: string): Bridge {
         case "subscriptions":
           return { subscriptions: subs } as T;
         case "settings":
-          return settings(devTools, ui) as T;
+          return { ...cfg } as T;
         case "info":
           return { version: "0.1.0", os: "windows", xrayVersion: "26.11.9", uaPresets: PRESETS } as T;
       }
@@ -236,6 +262,11 @@ export function fakeBridge(name: string): Bridge {
       switch (path) {
         case "connect": {
           const id = (body as { profile: string }).profile;
+          await wait(100);
+          if (id.startsWith("bad")) {
+            setState(base("failed", { profile: id, error: { code: "xray_start_failed", message: "xray did not start" } }));
+            throw { code: "xray_start_failed", message: "xray did not start" } satisfies ApiError;
+          }
           return setState(connected({ profile: id })) as T;
         }
         case "disconnect":
@@ -246,9 +277,11 @@ export function fakeBridge(name: string): Bridge {
             connected(force ? {} : { warnings: [{ code: "proxy_kept_foreign", message: "kept the foreign proxy" }] }),
           ) as T;
         }
-        case "devtools":
-          devTools = (body as { on: boolean }).on;
-          return { targets: [] } as T;
+        case "devtools": {
+          const on = (body as { on: boolean }).on;
+          cfg = { ...cfg, devTools: on };
+          return { targets: on ? TARGETS : [] } as T;
+        }
         case "check": {
           const check = { status: "ok" as const, ipv4: "185.12.40.17", at: new Date().toISOString() };
           setState({ ...state, check });
@@ -258,9 +291,28 @@ export function fakeBridge(name: string): Bridge {
           await wait(150);
           const text = (body as { text: string }).text;
           if (text.includes("garbage")) throw { code: "unrecognized", message: "not a subscription" } satisfies ApiError;
-          const sub = sub1({ id: `s${nextSub++}`, host: "new.example.test", title: "Новая подписка", profiles: 1, happHint: false });
+          if (text.includes("devicelimit")) throw { code: "device_limit", message: "limit" } satisfies ApiError;
+          if (text.includes("encrypted")) throw { code: "encrypted_not_supported", message: "encrypted" } satisfies ApiError;
+          const target = (body as { subscription?: string }).subscription;
+          if (text.startsWith("happ://") && target) {
+            const cur = subs.find((x) => x.id === target);
+            if (!cur) throw { code: "not_found", message: "no such subscription" } satisfies ApiError;
+            const next = { ...cur, hasHappRouting: true };
+            subs = subs.map((x) => (x.id === target ? next : x));
+            return { kind: "happ-routing", subscription: next, diff: { added: [], removed: [], changed: [], warnings: [] } } satisfies ImportResult as T;
+          }
+          const sub = sub1({ id: `s${nextSub++}`, host: "new.example.test", title: "Новая подписка", profiles: 1, happHint: false, hasProviderRouting: false });
           subs = [...subs, sub];
-          profiles = [...profiles, { ...PROFILES[0], id: `n${sub.id}`, name: "Новый сервер", subscription: sub.id }];
+          const count = text.includes("several") ? 2 : 1;
+          profiles = [
+            ...profiles,
+            ...Array.from({ length: count }, (_, i) => ({
+              ...PROFILES[0],
+              id: `${text.includes("connectfail") ? "bad" : "n"}${sub.id}-${i}`,
+              name: i === 0 ? "Новый сервер" : "Второй сервер",
+              subscription: sub.id,
+            })),
+          ];
           const diff: Diff = { added: ["Новый сервер"], removed: [], changed: [], warnings: [] };
           return { kind: "subscription", subscription: sub, diff } satisfies ImportResult as T;
         }
@@ -273,8 +325,13 @@ export function fakeBridge(name: string): Bridge {
           return { results } as T;
         }
         case "settings":
-          ui = (body as Settings).ui;
-          return settings(devTools, ui) as T;
+          cfg = { ...(body as Settings) };
+          try {
+            sessionStorage.setItem(KEY, JSON.stringify(cfg));
+          } catch {
+            // see above
+          }
+          return { ...cfg } as T;
       }
       const m = /^subscriptions\/([^/]+)(\/update)?$/.exec(path);
       if (m) {
@@ -287,8 +344,13 @@ export function fakeBridge(name: string): Bridge {
           return { ok: true } as T;
         }
         if (method === "PATCH") {
-          const patch = body as { ua?: string; sendDevice?: boolean };
+          const patch = body as { ua?: string; sendDevice?: boolean; routing?: { kind: "provider" | "preset" | "happ"; preset?: string } };
           const next = { ...cur };
+          if (patch.routing) {
+            if (patch.routing.kind === "provider" && !cur.hasProviderRouting) throw { code: "no_provider_routing", message: "none" } satisfies ApiError;
+            if (patch.routing.kind === "happ" && !cur.hasHappRouting) throw { code: "no_happ_routing", message: "none" } satisfies ApiError;
+            next.routing = patch.routing;
+          }
           if (patch.ua !== undefined) next.ua = patch.ua;
           if (patch.sendDevice !== undefined) next.sendDevice = patch.sendDevice;
           subs = subs.map((x) => (x.id === id ? next : x));
@@ -337,7 +399,8 @@ export function fakeBridge(name: string): Bridge {
       return window.__fakePick ?? null;
     },
     async saveDiag() {
-      return null;
+      calls.push({ method: "CMD", path: "save_diag" });
+      return window.__fakeDiag === undefined ? "C:\\Users\\u\\zatvor-diagnostics.zip" : window.__fakeDiag;
     },
   };
   return bridge;

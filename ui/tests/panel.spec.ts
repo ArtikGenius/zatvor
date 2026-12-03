@@ -23,7 +23,7 @@ const test = base.extend<{ guard: void }>({
 
 test.use({ viewport: { width: 1040, height: 720 }, timezoneId: "Europe/Moscow" });
 
-const SCENARIOS = ["connected", "disconnected", "error", "happ-hint", "notices", "manual", "empty", "latency-busy"];
+const SCENARIOS = ["connected", "disconnected", "error", "happ-hint", "notices", "manual", "latency-busy"];
 
 async function open(page: Page, scenario: string, section = "overview") {
   await page.goto(`/panel.html?fake=${scenario}#${section}`);
@@ -100,11 +100,10 @@ test("overview: update button runs one update and shows what changed", async ({ 
   expect(await sent(page, "subscriptions/s1/update")).toHaveLength(1);
 });
 
-test("overview without a subscription says how to add one", async ({ page }) => {
-  await open(page, "empty");
-  await expect(page.locator("#sub-usage")).toHaveCount(0);
-  await expect(page.locator("main")).toContainText("Подписок пока нет");
-  await expect(page.getByRole("button", { name: "Включить туннель" })).toBeDisabled();
+test("a panel with no subscription and no servers opens the first run instead of an empty overview", async ({ page }) => {
+  await page.goto("/panel.html?fake=empty");
+  await expect(page.locator("#first-link")).toBeVisible();
+  await expect(page.getByRole("navigation")).toHaveCount(0);
 });
 
 test("add-subscription: one import per click, button disabled in flight, field cleared after success", async ({ page }) => {

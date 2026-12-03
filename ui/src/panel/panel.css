@@ -551,3 +551,126 @@ meter::-moz-meter-bar {
 .shell .down {
   height: 100%;
 }
+
+/* Routing */
+.happ-details summary {
+  cursor: pointer;
+  color: var(--accent);
+  width: fit-content;
+}
+.happ-import {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+  max-width: 560px;
+}
+.happ-import .inline {
+  width: 100%;
+}
+.routing-next {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 14px;
+  align-self: flex-start;
+}
+.targets {
+  display: flex;
+  flex-direction: column;
+  max-width: 420px;
+}
+.targets li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0;
+  border-top: 1px solid var(--panel-line);
+}
+.target-on {
+  color: var(--ok);
+}
+.target-conflict {
+  color: var(--bad);
+}
+.target-off,
+.target-missing {
+  color: var(--muted);
+}
+.shell .note {
+  margin: 0;
+  max-width: 640px;
+}
+
+/* Settings */
+.settings-list {
+  display: flex;
+  flex-direction: column;
+  max-width: 720px;
+}
+.setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 16px 0;
+  border-top: 1px solid var(--panel-line);
+}
+.setting-text {
+  max-width: 460px;
+}
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.safe-note {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  max-width: 720px;
+}
+.safe-note .badge {
+  margin: 0;
+}
+.shell select {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--field-line);
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+}
+
+/* About */
+.net-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 720px;
+}
+.shell .net-list {
+  padding-left: 20px;
+  list-style: disc;
+}
+.notice {
+  margin: 8px 0 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text2);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.group details summary {
+  cursor: pointer;
+  color: var(--accent);
+  width: fit-content;
+}

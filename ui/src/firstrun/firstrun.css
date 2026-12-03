@@ -1,0 +1,144 @@
+/* First run: layout from ui/design/FirstRunLink.dc.html (a rail with the steps, the step beside it). Colours are tokens only. */
+.first {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  background: var(--panel-bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.first h1,
+.first p,
+.first ol {
+  margin: 0;
+}
+.first-rail {
+  flex: none;
+  width: 240px;
+  box-sizing: border-box;
+  padding: 32px 28px;
+  background: var(--field);
+  border-right: 1px solid var(--panel-line);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.first-mark {
+  color: var(--accent);
+}
+.first-mark path,
+.first-mark circle {
+  stroke: currentColor;
+}
+.first-mark path {
+  stroke-width: 1.6;
+}
+.first-mark circle {
+  stroke-width: 2;
+}
+.first-rail ol {
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.first-rail li {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  color: var(--muted);
+}
+.first-rail li.step-now {
+  color: var(--text);
+  font-weight: 600;
+}
+.first-rail li.step-now span:first-child {
+  color: var(--accent);
+}
+.first-rail li.step-done {
+  color: var(--text2);
+}
+.first-footer {
+  color: var(--muted);
+  font-size: 12px;
+}
+.first-main {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 40px 40px 32px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  overflow-y: auto;
+}
+.first-main > * {
+  max-width: 520px;
+}
+.first-main h1 {
+  font-size: 26px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.first-lead {
+  max-width: 440px;
+}
+.first-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.first-field label {
+  color: var(--text2);
+}
+.first .first-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 46px;
+  max-height: 140px;
+  padding: 11px 14px;
+  border: 1px solid var(--field-line);
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  resize: none;
+  field-sizing: content;
+}
+.first .first-field textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.first-spacer {
+  flex: 1;
+}
+.first-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.first-actions-end {
+  justify-content: flex-end;
+}
+.first .first-main .button-lg {
+  height: 46px;
+  padding: 0 22px;
+}
+.first-servers {
+  max-width: 440px;
+}
+.first-dev {
+  align-items: center;
+}
+.first progress {
+  width: 240px;
+  accent-color: var(--accent);
+}
+.first .info {
+  border: 1px solid var(--line);
+}

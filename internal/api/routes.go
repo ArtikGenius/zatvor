@@ -605,6 +605,9 @@ type SubscriptionInfo struct {
 	HappHint         bool        `json:"happHint"`
 	Manual           bool        `json:"manual"`
 	Routing          RoutingInfo `json:"routing"`
+	// HasProviderRouting: the provider sent routing rules; HasHappRouting: the user imported a Happ routing profile.
+	HasProviderRouting bool `json:"hasProviderRouting"`
+	HasHappRouting     bool `json:"hasHappRouting"`
 	// SupportURL is the provider's support-url header (a link, not a secret).
 	SupportURL string `json:"supportUrl,omitempty"`
 }
@@ -623,6 +626,7 @@ func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
 		UpdateInterval: int64(s.Info.UpdateInterval / time.Second), Announce: s.Info.Announce,
 		HWIDNotSupported: s.Info.HWIDNotSupported, HWIDLimitReached: s.Info.HWIDLimitReached,
 		Profiles: len(s.Profiles), HappHint: s.HappHint, Manual: s.Manual, SupportURL: s.Info.SupportURL,
+		HasProviderRouting: s.ProviderRouting != nil, HasHappRouting: s.HappRouting != nil,
 	}
 	switch {
 	case s.Routing != nil:

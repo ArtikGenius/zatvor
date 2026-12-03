@@ -3,8 +3,12 @@ import { t } from "../i18n";
 import { DaemonDown } from "../popup/DaemonDown";
 import { Toast } from "../popup/Toast";
 import { useSnapshot } from "../store";
+import { FirstRun } from "../firstrun/FirstRun";
+import { About } from "./About";
 import { Overview } from "./Overview";
 import { Profiles } from "./Profiles";
+import { Routing } from "./Routing";
+import { Settings } from "./Settings";
 
 const SECTIONS = ["overview", "profiles", "routing", "settings", "about"] as const;
 type Section = (typeof SECTIONS)[number];
@@ -23,6 +27,21 @@ export function Shell() {
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   }, []);
+
+  // First run starts when there is nothing to connect to, and stays until the user finishes it (the lists fill in the middle of it).
+  const empty = !!snap.state && snap.subscriptions.length === 0 && snap.profiles.length === 0;
+  const [firstRun, setFirstRun] = useState(false);
+  useEffect(() => {
+    if (empty) setFirstRun(true);
+  }, [empty]);
+  if (firstRun && snap.daemon === "up") {
+    return (
+      <div class="shell">
+        <FirstRun onFinish={() => setFirstRun(false)} />
+        <Toast notice={snap.notice} />
+      </div>
+    );
+  }
 
   const unavailable = snap.daemon === "down" || snap.daemon === "starting";
   return (
@@ -49,11 +68,12 @@ export function Shell() {
             <Overview snap={snap} />
           ) : section === "profiles" ? (
             <Profiles snap={snap} />
+          ) : section === "routing" ? (
+            <Routing snap={snap} />
+          ) : section === "settings" ? (
+            <Settings snap={snap} />
           ) : (
-            <>
-              <h1>{t(`nav.${section}`)}</h1>
-              <p class="muted">{t("section.soon")}</p>
-            </>
+            <About snap={snap} />
           )
         ) : (
           <div aria-busy="true" />

@@ -85,6 +85,10 @@ export interface SubscriptionInfo {
   happHint: boolean;
   manual: boolean;
   routing: RoutingInfo;
+  /** The provider sent routing rules ("Как прислал провайдер" exists). */
+  hasProviderRouting: boolean;
+  /** The user imported a Happ routing profile for it. */
+  hasHappRouting: boolean;
   supportUrl?: string;
 }
 
@@ -125,4 +129,13 @@ export interface Traffic {
   down: number;
   upTotal: number;
   downTotal: number;
+}
+
+/** One dev-tool target as POST devtools reports it. */
+export interface DevTarget {
+  name: string;
+  path: string;
+  state: "on" | "off" | "conflict" | "missing";
+  /** English developer text; the page does not show it, only looks for respect_system_proxy. */
+  note?: string;
 }
