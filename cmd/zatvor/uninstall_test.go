@@ -118,3 +118,16 @@ func TestUninstallCleanupDaemonDoesNotStop(t *testing.T) {
 		t.Fatal("printed the token")
 	}
 }
+
+func TestUninstallCleanupLog(t *testing.T) {
+	f := newFakeAPI(t, map[string]http.HandlerFunc{"POST /v1/quit": serve(202, `{"ok":true}`)})
+	old := quitWait
+	quitWait = 200 * time.Millisecond
+	t.Cleanup(func() { quitWait = old })
+	logFile := filepath.Join(t.TempDir(), "cleanup.log")
+	code, _, _ := zatvor(t, f.token, "uninstall-cleanup", "--data-dir", f.dataDir, "--log", logFile)
+	b, err := os.ReadFile(logFile)
+	if code != 1 || err != nil || !strings.Contains(string(b), "did not stop") {
+		t.Fatalf("exit %d, log %q (%v); want 1 and the message in the log", code, b, err)
+	}
+}

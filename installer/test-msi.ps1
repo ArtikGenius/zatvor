@@ -225,6 +225,7 @@ try {
         Check ($r.StatusCode -eq 200) 'a request through the system proxy reaches the echo via the test server'
     } catch { Check $false "a request through the system proxy ($($_.Exception.Message))" }
     Check ((Uninstall-Zatvor 'uninstall-a') -eq 0) 'uninstall with a connected daemon succeeds'
+    Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-a.txt') -ErrorAction SilentlyContinue
     Assert-Gone 'A'
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "A: system proxy equals the one before install ($(Format-Snapshot $after))"
@@ -241,6 +242,7 @@ try {
     $stuck = Get-ProxySnapshot
     Check ($stuck.ProxyEnable -eq 1 -and $stuck.ProxyServer -like '127.0.0.1:*') "B: the killed daemon left the proxy set ($(Format-Snapshot $stuck))"
     Check ((Uninstall-Zatvor 'uninstall-b') -eq 0) 'B: uninstall with no daemon succeeds'
+    Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-b.txt') -ErrorAction SilentlyContinue
     Assert-Gone 'B'
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "B: system proxy equals the one before install ($(Format-Snapshot $after))"

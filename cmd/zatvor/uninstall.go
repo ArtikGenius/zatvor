@@ -41,9 +41,18 @@ var zatvordPath = func() (string, error) {
 // daemon, "zatvord --revert-only" reverts what a crashed one left in the
 // journal. Other users' journals are not reached (stage 3).
 func cmdUninstallCleanup(args []string, env func(string) string, stdout, stderr io.Writer) int {
-	dirs, err := commonFlags("uninstall-cleanup", args, env, stderr, func(*flag.FlagSet) {})
+	var logPath *string
+	dirs, err := commonFlags("uninstall-cleanup", args, env, stderr, func(fs *flag.FlagSet) {
+		logPath = fs.String("log", "", "also write the output to this file (the installer has no console)")
+	})
 	if err != nil {
 		return failCode(err, stderr, exitError)
+	}
+	if *logPath != "" {
+		if f, err := os.Create(*logPath); err == nil {
+			defer f.Close()
+			stdout, stderr = io.MultiWriter(stdout, f), io.MultiWriter(stderr, f)
+		}
 	}
 	c, err := connect(dirs, shortTimeout)
 	switch {

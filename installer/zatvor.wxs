@@ -89,7 +89,7 @@
          installing user, whose %LOCALAPPDATA%\Zatvor it reads. A failure
          never blocks the uninstall. Other users' journals: stage 3. -->
     <CustomAction Id="ZatvorUninstallCleanup" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]zatvor.exe&quot; uninstall-cleanup"
+                  ExeCommand="&quot;[INSTALLFOLDER]zatvor.exe&quot; uninstall-cleanup --log &quot;[TempFolder]zatvor-uninstall-cleanup.log&quot;"
                   Execute="immediate" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="ZatvorUninstallCleanup" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
