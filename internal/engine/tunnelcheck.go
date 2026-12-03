@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -76,7 +77,12 @@ func tunnelCheckBoth(ctx context.Context, dial subfetch.Dialer, svcs4, svcs6 []s
 func toCheck(r probe.Result, family int) CheckResult {
 	res := CheckResult{At: r.At, Status: Status(r.Status)}
 	if r.Status == probe.StatusOK {
+		votes := map[netip.Addr]int{}
 		for _, a := range r.Answers {
+			votes[a.Addr]++
+			if votes[a.Addr] < 2 {
+				continue // the agreed address is the one named twice
+			}
 			if family == 4 {
 				res.IPv4 = a.Addr.String()
 			} else {
