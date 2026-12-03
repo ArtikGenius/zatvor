@@ -356,6 +356,7 @@
   "state.connected.text": "Traffic goes through the Zatvor tunnel",
   "state.connecting": "Connecting…",
   "state.connecting.text": "Checking the tunnel",
+  "state.degraded": "Connection lost",
   "state.degraded.text": "The tunnel dropped, the internet works directly",
   "state.disconnected": "Disconnected",
   "state.disconnected.text": "The internet works directly",

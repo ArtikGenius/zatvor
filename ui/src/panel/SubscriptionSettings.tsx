@@ -6,12 +6,15 @@ import { Toggle } from "../popup/Toggle";
 
 type Mode = "zatvor" | "happCompatible" | "happ" | "custom";
 
-/** Which preset the subscription's stored UA is ("" is the default). */
+/** The default UA of any Zatvor version ("Zatvor/<version> (<os>)"); Edit stored the literal one for "". */
+const OLD_DEFAULT = /^Zatvor\/\S+ \([a-z0-9]+\)$/;
+
+/** Which preset the subscription's stored UA is ("" is the default). A preset of an older version is still that preset. */
 export function uaMode(sub: SubscriptionInfo, presets?: UaPresets): Mode {
-  const p = presets;
-  if (sub.ua === "" || (p && sub.ua === p.zatvor)) return "zatvor";
-  if (p ? sub.ua === p.happCompatible : sub.ua.includes("; happ-compatible)")) return "happCompatible";
-  if (p ? sub.ua === p.happ : sub.ua.startsWith("Happ/")) return "happ";
+  const ua = sub.ua;
+  if (ua === "" || ua === presets?.zatvor || OLD_DEFAULT.test(ua)) return "zatvor";
+  if (ua === presets?.happCompatible || ua.includes("; happ-compatible)")) return "happCompatible";
+  if (ua === presets?.happ || ua.startsWith("Happ/")) return "happ";
   return "custom";
 }
 

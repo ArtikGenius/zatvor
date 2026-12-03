@@ -13,6 +13,7 @@ export const SCENARIOS = [
   "daemon-down",
   "dev-tools-down",
   "safe",
+  "degraded",
   // Panel scenarios (connected unless said otherwise).
   "happ-hint",
   "notices",
@@ -173,6 +174,8 @@ function script(s: Scenario): Script {
       return { state: connected(), devTools: false, traffic: true };
     case "safe":
       return { state: connected({ safe: true }), devTools: false, traffic: true };
+    case "degraded":
+      return { state: base("degraded", { profile: "p1" }), devTools: false };
     case "connecting":
       return { state: base("connecting", { profile: "p1" }), devTools: false };
     case "disconnected":

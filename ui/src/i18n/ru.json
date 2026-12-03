@@ -356,6 +356,7 @@
   "state.connected.text": "Трафик идёт через туннель Zatvor",
   "state.connecting": "Подключаюсь…",
   "state.connecting.text": "Проверяю туннель",
+  "state.degraded": "Нет связи",
   "state.degraded.text": "Туннель оборвался, интернет работает напрямую",
   "state.disconnected": "Отключено",
   "state.disconnected.text": "Интернет работает напрямую",

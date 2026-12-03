@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -122,6 +122,9 @@ pub struct Daemon {
     /// prove to be our daemon; they never get it again.
     rejected: Mutex<HashSet<(u16, u32)>>,
     starting: Mutex<()>,
+    /// Set by wake(): the event-stream loop is waiting out a back-off.
+    woken: Mutex<bool>,
+    wake_signal: Condvar,
 }
 
 impl Daemon {
@@ -134,7 +137,23 @@ impl Daemon {
             conn: Mutex::new(None),
             rejected: Mutex::new(HashSet::new()),
             starting: Mutex::new(()),
+            woken: Mutex::new(false),
+            wake_signal: Condvar::new(),
         }
+    }
+
+    /// Ends the event loop's back-off wait (or the next one) at once: the
+    /// daemon was just started, so waiting up to 10 s to look for it is wrong.
+    pub fn wake(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.wake_signal.notify_all();
+    }
+
+    /// Waits up to d, or until wake() was called (once per call).
+    pub fn nap(&self, d: Duration) {
+        let g = self.woken.lock().unwrap();
+        let (mut g, _) = self.wake_signal.wait_timeout_while(g, d, |woken| !*woken).unwrap();
+        *g = false;
     }
 
     /// The daemon of the discovery file, if it checks out (see the module
@@ -528,6 +547,30 @@ mod tests {
         fn exit(&self) {
             self.events.lock().unwrap().push("exit".into());
         }
+    }
+
+    #[test]
+    fn a_wake_ends_the_watch_nap_early_and_only_once() {
+        let d = Arc::new(Daemon::new(tempdir("wake"), no_spawn()));
+        let t = Instant::now();
+        d.nap(Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(50), "no wake: the whole nap");
+        let d2 = d.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            d2.wake();
+        });
+        let t = Instant::now();
+        d.nap(Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(10), "the wake cut the 30 s nap short");
+        h.join().unwrap();
+        let t = Instant::now();
+        d.nap(Duration::from_millis(60));
+        assert!(t.elapsed() >= Duration::from_millis(50), "a wake is used up by the nap it ended");
+        d.wake(); // before the nap: the next one returns at once
+        let t = Instant::now();
+        d.nap(Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

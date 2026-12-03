@@ -128,6 +128,7 @@ async fn start_daemon(core: State<'_, Core>) -> Result<Value, Value> {
     let d = core.inner().clone();
     blocking(move || {
         d.ensure()?;
+        d.wake(); // the event stream looks for the new daemon now, not after its back-off
         d.call("GET", "status", None)
     })
     .await
@@ -366,7 +367,8 @@ fn run_core(app: AppHandle, d: Core, args: Args) {
     if !args.autostart {
         show_panel(&app);
     }
-    d.watch(&AppSink(app), &std::thread::sleep);
+    let napper = d.clone();
+    d.watch(&AppSink(app), &move |t| napper.nap(t));
 }
 
 fn main() {

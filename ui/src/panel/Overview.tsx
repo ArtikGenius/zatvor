@@ -11,7 +11,7 @@ const STATE_LABEL = {
   connected: "state.connected",
   connecting: "state.connecting",
   disconnected: "state.disconnected",
-  degraded: "state.error",
+  degraded: "state.degraded",
   failed: "state.error",
 } as const;
 

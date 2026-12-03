@@ -43,6 +43,12 @@ test("connected shows the exit address, country, time and speed", async ({ page 
   await expect(page.locator("#tunnel-toggle")).toHaveAttribute("aria-checked", "true");
 });
 
+test("a dropped tunnel is named like the tray names it, not as an error", async ({ page }) => {
+  await open(page, "degraded");
+  await expect(page.locator("#state-line")).toHaveText("Нет связи");
+  await expect(page.locator("body")).toContainText(ru["state.degraded.text"]);
+});
+
 test("English system language", async ({ browser }) => {
   const ctx = await browser.newContext({ locale: "en-US", viewport: { width: 360, height: 560 } });
   const page = await ctx.newPage();
