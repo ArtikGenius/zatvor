@@ -175,8 +175,11 @@ function Assert-Gone([string]$When) {
     Check (Test-Path -LiteralPath $UserData) "${When}: user data (%LOCALAPPDATA%\Zatvor) kept"
     # Processes running from the install directory (by image path, never by
     # name: the test server's own xray.exe runs from elsewhere).
-    $left = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and "$($_.Path)" -like "$InstallDir\*" })
-    Check ($left.Count -eq 0) "${When}: no process of the install directory left ($(($left | ForEach-Object { "$($_.Id) $($_.Path)" }) -join '; '))"
+    $inDir = { @(Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and "$($_.Path)" -like "$InstallDir\*" }) }
+    # a daemon that was asked to quit may still be on its way out when msiexec returns
+    [void](Wait-For { (& $inDir).Count -eq 0 } 20 "the processes of the install directory to exit")
+    $left = & $inDir
+    Check ($left.Count -eq 0) "${When}: no process of the install directory left ($(($left | ForEach-Object { "$($_.Id) $($_.Path) started $($_.StartTime.ToString('HH:mm:ss'))" }) -join '; '))"
 }
 
 # Connects the installed daemon to the test server and returns its mixed address (the registry proxy).
