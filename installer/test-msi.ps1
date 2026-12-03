@@ -148,12 +148,12 @@ function Show-Logs {
 }
 
 function Assert-Gone([string]$When) {
-    Check (-not (Test-Path -LiteralPath $InstallDir)) "$When: install directory is gone"
-    Check ($null -eq (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue)) "$When: Run value is gone"
-    Check (-not (@(Get-MachinePathEntries) -contains $InstallDir.TrimEnd('\'))) "$When: machine PATH has no Zatvor entry"
-    Check (@(Get-Arp).Count -eq 0) "$When: no ARP entry"
-    Check (Test-Path -LiteralPath $UserData) "$When: user data (%LOCALAPPDATA%\Zatvor) kept"
-    Check (-not (Get-Process zatvord, zatvor-ui, xray -ErrorAction SilentlyContinue)) "$When: no Zatvor process left"
+    Check (-not (Test-Path -LiteralPath $InstallDir)) "${When}: install directory is gone"
+    Check ($null -eq (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue)) "${When}: Run value is gone"
+    Check (-not (@(Get-MachinePathEntries) -contains $InstallDir.TrimEnd('\'))) "${When}: machine PATH has no Zatvor entry"
+    Check (@(Get-Arp).Count -eq 0) "${When}: no ARP entry"
+    Check (Test-Path -LiteralPath $UserData) "${When}: user data (%LOCALAPPDATA%\Zatvor) kept"
+    Check (-not (Get-Process zatvord, zatvor-ui, xray -ErrorAction SilentlyContinue)) "${When}: no Zatvor process left"
 }
 
 # Connects the installed daemon to the test server and returns its mixed address (the registry proxy).
