@@ -227,6 +227,14 @@ func (f *fakeBackend) SetDevTools(on bool) ([]devtools.Target, error) {
 	return []devtools.Target{{Name: "claude", Path: "/x/settings.json", State: st}}, nil
 }
 
+func (f *fakeBackend) DevTools() (bool, []devtools.Target) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.devtoolsOn(), []devtools.Target{{Name: "claude", Path: "/x/settings.json", State: devtools.Off}}
+}
+
+func (f *fakeBackend) devtoolsOn() bool { return f.devtools != nil && *f.devtools }
+
 func (f *fakeBackend) Info() api.Info {
 	return api.Info{Version: "0.1.0", OS: "windows", XrayVersion: "26.11.9", UAPresets: api.UAPresets{
 		Zatvor: "Zatvor/0.1.0 (windows)", HappCompatible: "Zatvor/0.1.0 (windows; happ-compatible)", Happ: "Happ/4.7.2/Windows/zatvor"}}
@@ -805,6 +813,10 @@ func TestRoutesReachBackend(t *testing.T) {
 	check("POST", "/v1/proxy/resolve-conflict", `{"force":false}`, `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
 	check("POST", "/v1/subscriptions/s7/update", "", `{"diff":{"added":[],"removed":[],"changed":["p1"],"warnings":[]}}`)
 	check("DELETE", "/v1/subscriptions/s8", "", `{"ok":true}`)
+	check("GET", "/v1/devtools", "", `{"on":false,"targets":[{"name":"claude","path":"/x/settings.json","state":"off"}]}`)
+	if f.devtools != nil {
+		t.Errorf("GET /v1/devtools must not change dev tools, got %v", *f.devtools)
+	}
 	check("POST", "/v1/devtools", `{"on":true}`, `{"targets":[{"name":"claude","path":"/x/settings.json","state":"on"}]}`)
 	check("PUT", "/v1/settings", `{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"logLevel":"info"}`,
 		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":""}}`)

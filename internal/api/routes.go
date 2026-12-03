@@ -209,6 +209,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /v1/subscriptions/{id}", s.editSubscription)
 	mux.HandleFunc("GET /v1/settings", s.getSettings)
 	mux.HandleFunc("PUT /v1/settings", s.putSettings)
+	mux.HandleFunc("GET /v1/devtools", s.getDevtools)
 	mux.HandleFunc("POST /v1/devtools", s.devtools)
 	mux.HandleFunc("POST /v1/proxy/resolve-conflict", s.resolveConflict)
 	mux.HandleFunc("POST /v1/show", s.show)
@@ -458,6 +459,19 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, saved)
+}
+
+// getDevtools: GET /v1/devtools. Read-only: the on/off choice and the targets'
+// current state, with no file written.
+func (s *Server) getDevtools(w http.ResponseWriter, _ *http.Request) {
+	on, targets := s.b.DevTools()
+	if targets == nil {
+		targets = []devtools.Target{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		On      bool              `json:"on"`
+		Targets []devtools.Target `json:"targets"`
+	}{on, targets})
 }
 
 func (s *Server) devtools(w http.ResponseWriter, r *http.Request) {

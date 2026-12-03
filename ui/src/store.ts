@@ -240,11 +240,11 @@ export class Store {
     });
   }
 
-  /** The target list after a reload while dev tools are on: asks the daemon to apply the (already saved) choice again. */
+  /** The target list while dev tools are on (a read; nothing is applied or written). */
   async loadDevTargets(): Promise<void> {
     if (!this.snap.settings?.devTools || this.snap.devTargets) return;
     await this.run(async () => {
-      const r = await this.bridge.send<{ targets: DevTarget[] }>("POST", "devtools", { on: true });
+      const r = await this.bridge.get<{ on: boolean; targets: DevTarget[] }>("devtools");
       this.set({ devTargets: r.targets });
     });
   }

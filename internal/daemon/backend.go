@@ -390,6 +390,12 @@ func (b *backend) PutSettings(s settings.Settings) (settings.Settings, error) {
 	return s, nil
 }
 
+// DevTools reads the state only: Status inspects the files and the journal
+// and writes nothing.
+func (b *backend) DevTools() (bool, []devtools.Target) {
+	return b.devOn.Load(), b.dev.Status()
+}
+
 func (b *backend) SetDevTools(on bool) ([]devtools.Target, error) {
 	_, done, err := b.enter(context.Background())
 	defer done()

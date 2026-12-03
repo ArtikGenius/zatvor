@@ -196,10 +196,13 @@ test("dev tools: the switch is one request, the targets come from the API, the n
   expect(await sent(page, "devtools")).toHaveLength(2);
 });
 
-test("dev tools already on: the list is loaded when the section opens, no fail-closed note while connected", async ({ page }) => {
+test("dev tools already on: the list is read (GET, no POST) when the section opens, no fail-closed note while connected", async ({ page }) => {
   await open(page, "dev-tools-on", "routing");
   await expect(page.locator("#devtools-targets li")).toHaveCount(7);
   await expect(page.locator("#devtools-note")).toHaveCount(0);
+  // Opening the panel only reads: nothing is applied.
+  expect((await calls(page)).filter((c) => c.path === "devtools" && c.method === "GET")).toHaveLength(1);
+  expect(await sent(page, "devtools")).toHaveLength(0);
 });
 
 test("about: versions, the network section and the licence list, in the UI language", async ({ page }) => {

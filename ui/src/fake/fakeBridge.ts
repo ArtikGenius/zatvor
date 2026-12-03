@@ -251,6 +251,8 @@ export function fakeBridge(name: string): Bridge {
           return { subscriptions: subs } as T;
         case "settings":
           return { ...cfg } as T;
+        case "devtools":
+          return { on: cfg.devTools, targets: cfg.devTools ? TARGETS : [] } as T;
         case "info":
           return { version: "0.1.0", os: "windows", xrayVersion: "26.11.9", uaPresets: PRESETS } as T;
       }

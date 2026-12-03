@@ -83,6 +83,9 @@ type Backend interface {
 	Settings() settings.Settings
 	// PutSettings saves s and returns what was saved.
 	PutSettings(s settings.Settings) (settings.Settings, error)
+	// DevTools reports whether dev-tool routing is on and each target's
+	// current state. It only reads: no file is written.
+	DevTools() (bool, []devtools.Target)
 	// SetDevTools turns developer-tool routing on or off.
 	SetDevTools(on bool) ([]devtools.Target, error)
 	// Show asks the UI to show its window (a second launch, K43, or
