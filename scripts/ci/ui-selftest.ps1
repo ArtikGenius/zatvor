@@ -336,11 +336,10 @@ try {
     Test-NoConsole $uiPid 'connected (xray running)'
 
     # ---- zatvord's own memory after a connect (the country table is loaded by now) ----
-    # The daemon's processes are the zatvord.exe images of the UI tree, picked by
-    # image path and parentage, never by name from the system.
+    # The daemon's processes are the zatvord.exe images inside the UI's own process
+    # tree (found by parentage from the UI's PID), never looked up in the system by name.
     Start-Sleep -Seconds 10
-    $dpath = (Join-Path $InstallDir 'zatvord.exe')
-    $dids = @(Get-Tree $uiPid | Where-Object { "$($_.ExecutablePath)" -eq $dpath } | ForEach-Object { [int]$_.ProcessId })
+    $dids = @(Get-Tree $uiPid | Where-Object { "$($_.Name)" -eq 'zatvord.exe' } | ForEach-Object { [int]$_.ProcessId })
     $dprocs = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $dids -contains [int]$_.IDProcess })
     $dws = [math]::Round((($dprocs | Measure-Object -Property WorkingSet -Sum).Sum) / 1MB, 1)
     $dpriv = [math]::Round((($dprocs | Measure-Object -Property WorkingSetPrivate -Sum).Sum) / 1MB, 1)
