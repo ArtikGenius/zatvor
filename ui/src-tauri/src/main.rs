@@ -87,12 +87,32 @@ async fn api_send(
         return Err(error(BAD_REQUEST, "bad method"));
     }
     let d = core.inner().clone();
-    let settings = method == "PUT" && path == "settings";
-    let res = blocking(move || d.call(&method, &path, body.as_ref())).await;
-    if let (true, Ok(saved)) = (settings, &res) {
-        tray::set_lang(&app, saved["ui"]["lang"].as_str().unwrap_or(""));
-    }
-    res
+    let sink = AppSink(app);
+    blocking(move || {
+        let res = d.call(&method, &path, body.as_ref());
+        announce_settings(&sink, &method, &path, &res, || d.call("GET", "settings", None));
+        res
+    })
+    .await
+}
+
+/// The event every window listens to for a settings change made through any
+/// window, so no window keeps (or writes back) a stale copy.
+const SETTINGS_EVENT: &str = "ui:settings";
+
+/// After a call that changed the settings succeeded (PUT settings, or
+/// POST devtools, which changes devTools), sends the new settings to every
+/// window. A failed call, or any other call, announces nothing.
+fn announce_settings(sink: &dyn Sink, method: &str, path: &str, res: &Result<Value, Value>, reread: impl FnOnce() -> Result<Value, Value>) {
+    let new = match (method, path, res) {
+        ("PUT", "settings", Ok(saved)) => saved.clone(),
+        ("POST", "devtools", Ok(_)) => match reread() {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+        _ => return,
+    };
+    sink.emit(SETTINGS_EVENT, new);
 }
 
 /// Starts zatvord if it is not running (the page's "Start" button) and
@@ -250,6 +270,7 @@ impl Sink for AppSink {
                 tray::show_state(&self.0, Some((phase, data["country"].as_str().unwrap_or(""))));
             }
             "daemon:down" => tray::show_state(&self.0, None),
+            SETTINGS_EVENT => tray::set_lang(&self.0, data["ui"]["lang"].as_str().unwrap_or("")),
             _ => {}
         }
         let _ = self.0.emit(event, data);
@@ -348,6 +369,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<(String, Value)>>);
+
+    impl Sink for Rec {
+        fn emit(&self, event: &str, data: Value) {
+            self.0.lock().unwrap().push((event.to_string(), data));
+        }
+        fn show(&self) {}
+        fn exit(&self) {}
+    }
+
+    fn settings(theme: &str) -> Value {
+        serde_json::json!({"devTools": false, "ui": {"lang": "", "theme": theme}})
+    }
+
+    #[test]
+    fn a_saved_settings_put_is_announced_with_the_saved_settings() {
+        let rec = Rec::default();
+        let saved = settings("light");
+        announce_settings(&rec, "PUT", "settings", &Ok(saved.clone()), || panic!("the PUT already answered with the settings"));
+        assert_eq!(*rec.0.lock().unwrap(), vec![("ui:settings".to_string(), saved)]);
+    }
+
+    #[test]
+    fn a_devtools_switch_is_announced_with_the_settings_read_after_it() {
+        let rec = Rec::default();
+        let reread = settings("dark");
+        let r = reread.clone();
+        announce_settings(&rec, "POST", "devtools", &Ok(serde_json::json!({"targets": []})), move || Ok(r));
+        assert_eq!(*rec.0.lock().unwrap(), vec![("ui:settings".to_string(), reread)]);
+    }
+
+    #[test]
+    fn nothing_is_announced_for_a_failure_or_another_call() {
+        let rec = Rec::default();
+        let bad: Result<Value, Value> = Err(error(BAD_REQUEST, "no"));
+        announce_settings(&rec, "PUT", "settings", &bad, || panic!("no read after a failure"));
+        announce_settings(&rec, "POST", "devtools", &bad, || panic!("no read after a failure"));
+        announce_settings(&rec, "POST", "connect", &Ok(settings("dark")), || panic!("not a settings call"));
+        announce_settings(&rec, "PATCH", "subscriptions/s1", &Ok(settings("dark")), || panic!("not a settings call"));
+        announce_settings(&rec, "POST", "devtools", &Ok(serde_json::json!({})), || Err(error(BAD_REQUEST, "gone")));
+        assert!(rec.0.lock().unwrap().is_empty());
+    }
 
     fn args(s: &[&str]) -> Args {
         parse_args(s.iter().map(|s| s.to_string()))

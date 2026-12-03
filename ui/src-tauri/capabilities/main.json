@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The popup and the panel only listen to the core's daemon:* events (no emit, so a page cannot forge them). Every other call goes through the app's own commands.",
+  "description": "The popup and the panel only listen to the core's daemon:* and ui:settings events (no emit, so a page cannot forge them). Every other call goes through the app's own commands.",
   "windows": ["popup", "panel"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

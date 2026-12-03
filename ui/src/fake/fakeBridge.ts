@@ -231,6 +231,23 @@ export function fakeBridge(name: string): Bridge {
   const calls: FakeCall[] = (window.__fakeCalls = []);
 
   const emit = (event: string, data: unknown) => listeners.get(event)?.forEach((cb) => cb(data));
+  // The settings live in the (fake) daemon, so pages of one browser context
+  // share them; like the real core, a saved change is announced to every
+  // window, the one that made it included.
+  let channel: BroadcastChannel | undefined;
+  try {
+    channel = new BroadcastChannel("zatvor.fake.core");
+    channel.onmessage = (m: MessageEvent<Settings>) => {
+      cfg = m.data;
+      emit("ui:settings", cfg);
+    };
+  } catch {
+    // no BroadcastChannel: a single page still works
+  }
+  const announceSettings = () => {
+    channel?.postMessage(cfg);
+    emit("ui:settings", { ...cfg });
+  };
   const setState = (s: EngineState) => {
     state = s;
     emit("daemon:state", s);
@@ -282,6 +299,7 @@ export function fakeBridge(name: string): Bridge {
         case "devtools": {
           const on = (body as { on: boolean }).on;
           cfg = { ...cfg, devTools: on };
+          announceSettings();
           return { targets: on ? TARGETS : [] } as T;
         }
         case "check": {
@@ -333,6 +351,7 @@ export function fakeBridge(name: string): Bridge {
           } catch {
             // see above
           }
+          announceSettings();
           return { ...cfg } as T;
       }
       const m = /^subscriptions\/([^/]+)(\/update)?$/.exec(path);

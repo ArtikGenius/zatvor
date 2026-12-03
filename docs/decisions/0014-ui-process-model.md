@@ -13,13 +13,18 @@ the page anything secret. Stage 1c also has to decide how the UI starts at login
 - **The Rust core is the only API client.** It reads `Run/api.json` and `Run/token` from the daemon's data
   directory, checks that the daemon answers as ours before the token is sent to a port, and calls
   `http://127.0.0.1:<port>` with `Host: 127.0.0.1:<port>`. Its HTTP client never uses a proxy (no environment,
-  no system proxy). The page calls Tauri commands and receives API bodies and `daemon:*` events; it never sees
-  the token or a port.
+  no system proxy). The page calls Tauri commands and receives API bodies, `daemon:*` events and `ui:settings` (below); it
+  never sees the token. The settings it reads carry port numbers (`localApiPort`, `ports`), which are not secret.
+- **Settings are shared by event.** The popup and the panel each have a store. After a settings write succeeds
+  (`PUT /v1/settings`, or `POST /v1/devtools`, which changes `devTools`) the core emits `ui:settings` with the
+  new settings to every window, which replace their copy and re-apply theme and language; the tray follows the
+  same event. The page has no `emit` permission (listen and unlisten only). A window that writes settings reads
+  them first, so it never sends a stale copy back.
 - **HTTP only.** No named pipe and no browser origin is added to the API, which keeps one transport and one
   set of request checks ([0009](0009-local-api.md): `Origin` stays absent, empty or `null`). The question left
   open in 0009 is settled: the UI uses the HTTP API from Rust.
 - **The page holds no secrets.** A subscription URL goes from the add dialog to the core in one request and is
-  not kept; listings carry no secrets ([0009](0009-local-api.md)). The core forwards bodies unchanged and
+  not kept (the add dialog clears it when it closes); listings carry no secrets ([0009](0009-local-api.md)). The core forwards bodies unchanged and
   strips nothing itself.
 - **Launch.** The UI starts `zatvord` (found next to its own executable) when no daemon answers, passes `--safe`
   and `--data-dir` on when it was given them, and follows the daemon's event stream. A second UI process shows
@@ -31,7 +36,7 @@ the page anything secret. Stage 1c also has to decide how the UI starts at login
   subscriptions), and opens no window when it is true. There are no per-user registry writes. A running daemon
   answers `GET /v1/settings`; without one the settings file is read, never written.
 - **Quit** (tray menu, panel) asks the daemon to quit (`POST /v1/quit`): it disconnects, restores the system
-  proxy and removes its discovery file; then the UI exits. Closing a window only hides it.
+  proxy and removes its discovery file; then the UI exits. Closing the popup hides it; closing the panel destroys its window and the next "Open panel" creates it again. The UI keeps running in the tray either way.
 - **Routing changes apply at the next connect.** The UI offers "Переподключить".
 - **Uninstall and upgrade close the UI through the product** ([0006](0006-installer-and-install-script.md)):
   `zatvor uninstall-cleanup` writes `Run/uninstalling` before it quits the daemon; a UI that sees the daemon go

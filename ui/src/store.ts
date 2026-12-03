@@ -108,8 +108,17 @@ export class Store {
       bridge.on("daemon:traffic", (d) => this.set({ traffic: d as Traffic })),
       bridge.on("daemon:subscription", () => void this.refreshLists()),
       bridge.on("daemon:warning", () => void this.refreshStatus()),
+      // A settings change made in either window: the core announces it to both.
+      bridge.on("ui:settings", (d) => this.onSettings(d as Settings)),
     ]);
     await this.refresh();
+  }
+
+  private onSettings(s: Settings): void {
+    this.set({ settings: s });
+    this.applyPrefs(s);
+    // The dev-tool list belongs to the old setting: read it again when it is shown.
+    if (!s.devTools) this.set({ devTargets: undefined });
   }
 
   private onState(s: EngineState): void {
@@ -223,8 +232,8 @@ export class Store {
       return;
     }
     this.set({ picked: id });
-    const cur = this.snap.settings;
-    if (cur) await this.run(async () => this.set({ settings: await this.bridge.send<Settings>("PUT", "settings", { ...cur, activeProfile: id }) }));
+    // Read before write: this window's copy may predate a change made in the other one.
+    await this.saveSettings((cur) => ({ ...cur, activeProfile: id }));
   }
 
   async resolveConflict(force: boolean): Promise<void> {
