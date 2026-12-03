@@ -1,0 +1,31 @@
+// Package ptable reads the process table. It is read-only: it never
+// suspends, resumes or terminates anything.
+package ptable
+
+import (
+	"errors"
+
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+// ErrUnsupported is returned by Snapshot on platforms without an
+// implementation.
+var ErrUnsupported = errors.New("ptable: not supported on this OS")
+
+// Proc is one process as seen in a snapshot.
+type Proc struct {
+	ID       sysapi.ProcID
+	PPID     int
+	Image    string // full path, "" if not readable
+	Cmdline  string // "" if not readable
+	Elevated bool   // we cannot suspend it (access denied)
+}
+
+// Table reads the process list.
+type Table interface {
+	Snapshot() ([]Proc, error)
+}
+
+// New returns the table of this OS. Its Snapshot keeps a cache of the
+// per-process details keyed by ProcID, pruned to live entries each time.
+func New() Table { return newTable() }

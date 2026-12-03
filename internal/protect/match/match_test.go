@@ -1,0 +1,210 @@
+package match
+
+import (
+	"testing"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/protect/catalog"
+	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+const (
+	install = `C:\Program Files\Zatvor`
+	wvDir   = `C:\Users\Тест Пользователь\AppData\Local\dev.zatvor.ui\EBWebView`
+)
+
+var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func pr(pid, ppid int, sec int, image, cmd string) ptable.Proc {
+	return ptable.Proc{ID: sysapi.ProcID{PID: pid, Created: t0.Add(time.Duration(sec) * time.Second)}, PPID: ppid, Image: image, Cmdline: cmd}
+}
+
+func grp(id string, apps ...settings.AppRef) settings.Group {
+	return settings.Group{ID: id, Apps: apps}
+}
+
+func pids(ts []Tree) (roots, all []int) {
+	for _, t := range ts {
+		roots = append(roots, t.Root.ID.PID)
+		for _, p := range t.All {
+			all = append(all, p.ID.PID)
+		}
+	}
+	return
+}
+
+func eq(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := map[int]int{}
+	for _, x := range a {
+		m[x]++
+	}
+	for _, x := range b {
+		m[x]--
+	}
+	for _, v := range m {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestOwnWebViewNeverMatched(t *testing.T) {
+	wv := `C:\Windows\msedgewebview2.exe`
+	procs := []ptable.Proc{
+		pr(10, 1, 1, install+`\zatvor-ui.exe`, `"`+install+`\zatvor-ui.exe"`),
+		pr(11, 10, 2, wv, `"`+wv+`" --type=gpu --user-data-dir="`+wvDir+`"`),
+		pr(12, 10, 3, wv, `"`+wv+`" --user-data-dir="`+wvDir+`\" --x`),
+		pr(13, 1, 4, wv, `"`+wv+`" --user-data-dir="C:\Users\Other\AppData\Local\Foreign\EBWebView"`),
+	}
+	own := Own{InstallDir: install, WebViewDataDir: wvDir}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Exe: "msedgewebview2.exe"})}, nil, own)
+	_, all := pids(got["g"])
+	if !eq(all, []int{13}) {
+		t.Fatalf("got %v, want only 13", all)
+	}
+	// unquoted and slash-variant forms, different case
+	procs[1].Cmdline = wv + ` --user-data-dir=c:/users/тест пользователь/appdata/local/DEV.ZATVOR.UI/ebwebview/`
+	procs[2].Cmdline = `"--user-data-dir=` + wvDir + `" --foo`
+	got = Match(procs, []settings.Group{grp("g", settings.AppRef{Exe: "msedgewebview2.exe"})}, nil, own)
+	if _, all = pids(got["g"]); !eq(all, []int{13}) {
+		t.Fatalf("variants: got %v", all)
+	}
+}
+
+func TestOwnByInstallDirNotName(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(10, 1, 1, install+`\zatvor-ui.exe`, ""),
+		pr(11, 1, 2, `D:\Tools\zatvor-ui.exe`, ""),
+		pr(12, 1, 3, `C:\Program Files\Happ\xray.exe`, ""),
+		pr(13, 1, 4, install+`\xray.exe`, ""),
+		pr(14, 1, 5, `C:\Program Files\Zatvor Evil\zatvor-ui.exe`, ""),
+	}
+	g := []settings.Group{grp("g", settings.AppRef{Exe: "zatvor-ui.exe"}, settings.AppRef{Exe: "xray.exe"})}
+	got := Match(procs, g, nil, Own{InstallDir: `c:\program files\zatvor\`})
+	if _, all := pids(got["g"]); !eq(all, []int{11, 12, 14}) {
+		t.Fatalf("got %v", all)
+	}
+}
+
+func TestOwnByPID(t *testing.T) {
+	procs := []ptable.Proc{pr(20, 1, 1, `C:\x\xray.exe`, ""), pr(21, 1, 2, `C:\x\xray.exe`, "")}
+	g := []settings.Group{grp("g", settings.AppRef{Exe: "xray.exe"})}
+	// same PID but a different creation time is not ours
+	own := Own{PIDs: []sysapi.ProcID{procs[0].ID, {PID: 21, Created: t0}}}
+	got := Match(procs, g, nil, own)
+	if _, all := pids(got["g"]); !eq(all, []int{21}) {
+		t.Fatalf("got %v", all)
+	}
+}
+
+func TestArgsMatch(t *testing.T) {
+	cat := []catalog.App{{ID: "claude-code", Args: []string{"@anthropic-ai/claude-code"}}}
+	procs := []ptable.Proc{
+		pr(10, 1, 1, `C:\node\node.exe`, `node.exe C:\Users\a\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js`),
+		pr(11, 1, 2, `C:\node\node.exe`, `node.exe server.js`),
+	}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Catalog: "claude-code"})}, cat, Own{})
+	if _, all := pids(got["g"]); !eq(all, []int{10}) {
+		t.Fatalf("catalog args: %v", all)
+	}
+	got = Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "@anthropic-ai/claude-code"})}, nil, Own{})
+	if _, all := pids(got["g"]); !eq(all, []int{10}) {
+		t.Fatalf("user args: %v", all)
+	}
+}
+
+func TestCatalogExeAndPath(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", `C:\Users\a\AppData\Local`)
+	cat := []catalog.App{{ID: "claude", Exe: []string{"claude.exe"}, Paths: []string{`%LOCALAPPDATA%\Claude Dir`}}, {ID: "x", Paths: []string{`%LOCALAPPDATA%\Prog\x.exe`}}}
+	procs := []ptable.Proc{
+		pr(10, 1, 1, `C:\elsewhere\CLAUDE.EXE`, ""),
+		pr(11, 1, 2, `C:\Users\a\AppData\Local\Prog\x.exe`, ""),
+		pr(12, 1, 3, `C:\Users\a\AppData\Local\Claude Dir\app-1\helper.exe`, ""),
+		pr(13, 1, 4, `C:\Users\a\AppData\Local\Claude Dir2\helper.exe`, ""),
+	}
+	got := Match(procs, []settings.Group{grp("a", settings.AppRef{Catalog: "claude"}), grp("b", settings.AppRef{Catalog: "x"})}, cat, Own{})
+	if _, all := pids(got["a"]); !eq(all, []int{10, 12}) {
+		t.Fatalf("a: %v", all)
+	}
+	if _, all := pids(got["b"]); !eq(all, []int{11}) {
+		t.Fatalf("b: %v", all)
+	}
+}
+
+func TestTreeIncludesDescendants(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(1, 0, 0, `C:\Windows\explorer.exe`, ""),
+		pr(10, 1, 1, `C:\node\node.exe`, `node @anthropic-ai/claude-code`),
+		pr(11, 10, 2, `C:\node\node.exe`, `node mcp.js`),
+		pr(12, 11, 3, `C:\Git\git.exe`, ``),
+		pr(13, 10, 4, `C:\Windows\curl.exe`, ``),
+		pr(14, 1, 5, `C:\Windows\notepad.exe`, ``),
+	}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "@anthropic-ai/claude-code"})}, nil, Own{})
+	roots, all := pids(got["g"])
+	if !eq(roots, []int{10}) || !eq(all, []int{10, 11, 12, 13}) {
+		t.Fatalf("roots %v all %v", roots, all)
+	}
+}
+
+func TestPidReuseBreaksParentLink(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(10, 1, 5, `C:\node\node.exe`, `node @anthropic-ai/claude-code`),
+		pr(11, 10, 6, `C:\a\child.exe`, ``),
+		pr(12, 10, 2, `C:\a\older-than-parent.exe`, ``), // PPID names a process created after it
+		pr(13, 10, 5, `C:\a\same-time.exe`, ``),
+	}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "@anthropic-ai/claude-code"})}, nil, Own{})
+	if _, all := pids(got["g"]); !eq(all, []int{10, 11}) {
+		t.Fatalf("got %v", all)
+	}
+}
+
+func TestPidCycleTerminates(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(10, 11, 1, `C:\a\a.exe`, `marker`),
+		pr(11, 10, 1, `C:\a\b.exe`, ``),
+	}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "marker"})}, nil, Own{})
+	if _, all := pids(got["g"]); !eq(all, []int{10}) {
+		t.Fatalf("got %v", all)
+	}
+}
+
+func TestZatvorRunExcluded(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(10, 1, 1, `C:\Windows\System32\cmd.exe`, `cmd`),
+		pr(11, 10, 2, install+`\zatvor.exe`, `zatvor.exe run -- curl x`),
+		pr(12, 11, 3, `C:\Windows\curl.exe`, `curl x`),
+	}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Exe: "cmd.exe"})}, nil, Own{InstallDir: install})
+	roots, all := pids(got["g"])
+	if !eq(roots, []int{10}) || !eq(all, []int{10, 12}) {
+		t.Fatalf("roots %v all %v", roots, all)
+	}
+}
+
+func TestOwnRootNeverRootAndFirstGroupWins(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(10, 1, 1, `C:\a\app.exe`, ``),
+		pr(11, 10, 2, `C:\a\sub.exe`, ``),
+		pr(12, 1, 3, `C:\a\other.exe`, ``),
+	}
+	gs := []settings.Group{
+		grp("g1", settings.AppRef{Exe: "app.exe"}),
+		grp("g2", settings.AppRef{Exe: "sub.exe"}, settings.AppRef{Exe: "other.exe"}),
+	}
+	got := Match(procs, gs, nil, Own{})
+	if _, all := pids(got["g1"]); !eq(all, []int{10, 11}) {
+		t.Fatalf("g1 %v", all)
+	}
+	if _, all := pids(got["g2"]); !eq(all, []int{12}) {
+		t.Fatalf("g2 %v", all)
+	}
+}

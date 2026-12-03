@@ -1,0 +1,248 @@
+[
+  {
+    "id": "claude",
+    "name": "Claude",
+    "nameEn": "Claude",
+    "category": "ai",
+    "exe": [
+      "claude.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\AnthropicClaude"
+    ],
+    "services": [
+      "claude.ai",
+      "api.anthropic.com"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "claude-code",
+    "name": "Claude Code",
+    "nameEn": "Claude Code",
+    "category": "ai",
+    "args": [
+      "@anthropic-ai/claude-code"
+    ],
+    "paths": [
+      "%USERPROFILE%\\.local\\bin\\claude.exe"
+    ],
+    "services": [
+      "api.anthropic.com"
+    ],
+    "proxy": "env"
+  },
+  {
+    "id": "chatgpt",
+    "name": "ChatGPT",
+    "nameEn": "ChatGPT",
+    "category": "ai",
+    "exe": [
+      "ChatGPT.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\Programs\\ChatGPT",
+      "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\ChatGPT.exe"
+    ],
+    "services": [
+      "chatgpt.com"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "codex",
+    "name": "Codex",
+    "nameEn": "Codex",
+    "category": "ai",
+    "exe": [
+      "codex.exe"
+    ],
+    "args": [
+      "@openai/codex"
+    ],
+    "paths": [
+      "%APPDATA%\\npm\\codex.cmd"
+    ],
+    "services": [
+      "api.openai.com",
+      "chatgpt.com"
+    ],
+    "proxy": "env"
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor",
+    "nameEn": "Cursor",
+    "category": "ai",
+    "exe": [
+      "Cursor.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\Programs\\cursor"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "gemini-cli",
+    "name": "Gemini CLI",
+    "nameEn": "Gemini CLI",
+    "category": "ai",
+    "args": [
+      "@google/gemini-cli"
+    ],
+    "paths": [
+      "%APPDATA%\\npm\\gemini.cmd"
+    ],
+    "proxy": "env"
+  },
+  {
+    "id": "chrome",
+    "name": "Google Chrome",
+    "nameEn": "Google Chrome",
+    "category": "browsers",
+    "exe": [
+      "chrome.exe"
+    ],
+    "paths": [
+      "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe",
+      "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe",
+      "%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "edge",
+    "name": "Microsoft Edge",
+    "nameEn": "Microsoft Edge",
+    "category": "browsers",
+    "exe": [
+      "msedge.exe"
+    ],
+    "paths": [
+      "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe",
+      "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "firefox",
+    "name": "Mozilla Firefox",
+    "nameEn": "Mozilla Firefox",
+    "category": "browsers",
+    "exe": [
+      "firefox.exe"
+    ],
+    "paths": [
+      "%ProgramFiles%\\Mozilla Firefox\\firefox.exe",
+      "%ProgramFiles(x86)%\\Mozilla Firefox\\firefox.exe"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "brave",
+    "name": "Brave",
+    "nameEn": "Brave",
+    "category": "browsers",
+    "exe": [
+      "brave.exe"
+    ],
+    "paths": [
+      "%ProgramFiles%\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+      "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "opera",
+    "name": "Opera",
+    "nameEn": "Opera",
+    "category": "browsers",
+    "exe": [
+      "opera.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\Programs\\Opera",
+      "%ProgramFiles%\\Opera"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "telegram",
+    "name": "Telegram",
+    "nameEn": "Telegram",
+    "category": "messengers",
+    "exe": [
+      "Telegram.exe"
+    ],
+    "paths": [
+      "%APPDATA%\\Telegram Desktop\\Telegram.exe"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "discord",
+    "name": "Discord",
+    "nameEn": "Discord",
+    "category": "messengers",
+    "exe": [
+      "Discord.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\Discord"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "whatsapp",
+    "name": "WhatsApp",
+    "nameEn": "WhatsApp",
+    "category": "messengers",
+    "exe": [
+      "WhatsApp.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\WhatsApp"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "slack",
+    "name": "Slack",
+    "nameEn": "Slack",
+    "category": "work",
+    "exe": [
+      "slack.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\slack"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "zoom",
+    "name": "Zoom",
+    "nameEn": "Zoom",
+    "category": "work",
+    "exe": [
+      "Zoom.exe"
+    ],
+    "paths": [
+      "%APPDATA%\\Zoom\\bin\\Zoom.exe",
+      "%ProgramFiles%\\Zoom\\bin\\Zoom.exe"
+    ],
+    "proxy": "system"
+  },
+  {
+    "id": "notion",
+    "name": "Notion",
+    "nameEn": "Notion",
+    "category": "work",
+    "exe": [
+      "Notion.exe"
+    ],
+    "paths": [
+      "%LOCALAPPDATA%\\Programs\\Notion"
+    ],
+    "proxy": "system"
+  }
+]
