@@ -54,6 +54,7 @@ if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') {
 # Budgets (spec section 12).
 $MaxWorkingSetMB = 120
 $MaxPopupMedianMs = 150
+$MaxZatvordMB = 60 # spec section 12: zatvord RSS (here: working set, which is never lower), after a connect
 $HiddenSeconds = 50
 $Opens = 20
 
@@ -333,6 +334,21 @@ try {
         Check ($r.StatusCode -eq 200) 'a request through the system proxy reaches the echo via the test server'
     } catch { Check $false "a request through the system proxy ($($_.Exception.Message))" }
     Test-NoConsole $uiPid 'connected (xray running)'
+
+    # ---- zatvord's own memory after a connect (the country table is loaded by now) ----
+    # The daemon's processes are the zatvord.exe images of the UI tree, picked by
+    # image path and parentage, never by name from the system.
+    Start-Sleep -Seconds 10
+    $dpath = (Join-Path $InstallDir 'zatvord.exe')
+    $dids = @(Get-Tree $uiPid | Where-Object { "$($_.ExecutablePath)" -eq $dpath } | ForEach-Object { [int]$_.ProcessId })
+    $dprocs = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $dids -contains [int]$_.IDProcess })
+    $dws = [math]::Round((($dprocs | Measure-Object -Property WorkingSet -Sum).Sum) / 1MB, 1)
+    $dpriv = [math]::Round((($dprocs | Measure-Object -Property WorkingSetPrivate -Sum).Sum) / 1MB, 1)
+    $results.zatvordWorkingSetMB = $dws
+    $results.zatvordPrivateWorkingSetMB = $dpriv
+    Write-Host "  zatvord after connect: $($dprocs.Count) process(es), working set $dws MB, private $dpriv MB"
+    Check ($dprocs.Count -ge 1 -and $dws -le $MaxZatvordMB) "zatvord working set after a connect $dws MB (private $dpriv MB) <= $MaxZatvordMB MB ($($dprocs.Count) process(es))"
+    $summary.Add("| zatvord working set after a connect (private $dpriv MB, $($dprocs.Count) process(es)) | $dws MB | <= $MaxZatvordMB MB |")
 
     # ---- the panel: second start, then the tray's Open panel ----
     Check (-not (Send-Cmd 'state').panelVisible) 'the panel is not open yet'
