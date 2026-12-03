@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,7 +52,7 @@ func cmdUninstallCleanup(args []string, env func(string) string, stdout, stderr 
 	if *logPath != "" {
 		if f, err := os.Create(*logPath); err == nil {
 			defer f.Close()
-			stdout, stderr = io.MultiWriter(stdout, f), io.MultiWriter(stderr, f)
+			stdout, stderr = io.MultiWriter(f, lenient{stdout}), io.MultiWriter(f, lenient{stderr})
 		}
 	}
 	c, err := connect(dirs, shortTimeout)
@@ -80,6 +81,13 @@ func cmdUninstallCleanup(args []string, env func(string) string, stdout, stderr 
 	}
 }
 
+// lenient hides write errors: the installer gives its custom actions no
+// usable console, and a failing writer must neither stop the log copy nor
+// block the child that writes into the pipe behind it.
+type lenient struct{ w io.Writer }
+
+func (l lenient) Write(p []byte) (int, error) { _, _ = l.w.Write(p); return len(p), nil }
+
 // revertOnly runs the daemon's own one-shot revert.
 func revertOnly(dirs appdir.Dirs, stdout, stderr io.Writer) int {
 	exe, err := zatvordPath()
@@ -87,7 +95,9 @@ func revertOnly(dirs appdir.Dirs, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "zatvor: %v\n", err)
 		return exitError
 	}
-	cmd := exec.Command(exe, "--revert-only", "--data-dir", dirs.Data)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "--revert-only", "--data-dir", dirs.Data)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(stderr, "zatvor: zatvord --revert-only: %v\n", err)

@@ -156,6 +156,7 @@ jobs:
         run: go build -tags systemtest -o testserver.exe ./tools/testserver
       - name: test the MSI and the portable zip
         shell: pwsh
+        timeout-minutes: 20
         run: >-
           installer\test-msi.ps1
           -Msi "dist\zatvor-$env:ZATVOR_VERSION.msi"
