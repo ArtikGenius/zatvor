@@ -1,0 +1,48 @@
+name: ui-baselines
+
+# Regenerates the Playwright screenshot baselines on the same runner image the
+# CI `ui` job compares on (the committed linux baselines must come from it,
+# since font rasterising differs between distro releases). After a deliberate
+# visual change, push the branch as ui-baselines/<name>; this job commits the
+# new images there. Look at them, then bring that commit into the branch and
+# delete ui-baselines/<name>.
+on:
+  push:
+    branches: ["ui-baselines/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: npm ci
+        working-directory: ui
+        run: npm ci
+      - name: regenerate screenshots
+        working-directory: ui
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test -g screenshot --update-snapshots=all
+      - name: commit changed baselines
+        run: |
+          git add ui/tests/__screenshots__/linux
+          if git diff --cached --quiet; then
+            echo "baselines unchanged"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898699+github-actions[bot]@users.noreply.github.com" \
+              commit -m "test(ui): screenshot baselines from the CI runner"
+          git push
