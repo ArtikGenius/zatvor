@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -126,7 +127,7 @@ func (b *backend) saveSettings(edit func(*settings.Settings)) error {
 	defer b.setMu.Unlock()
 	next := b.st
 	edit(&next)
-	if next == b.st {
+	if reflect.DeepEqual(next, b.st) {
 		return nil
 	}
 	if err := settings.Save(b.settingsPath, next); err != nil {

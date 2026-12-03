@@ -12,13 +12,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/gen"
 )
 
 // CurrentVersion is the file format version this build reads and writes.
-const CurrentVersion = 2
+const CurrentVersion = 3
 
 // Settings are the persisted daemon settings.
 type Settings struct {
@@ -37,6 +38,65 @@ type Settings struct {
 	StartAtLogin bool `json:"startAtLogin"`
 	// UI holds the UI's preferences (v2).
 	UI UIPrefs `json:"ui"`
+	// Protection is the app protection configuration (v3).
+	Protection Protection `json:"protection"`
+}
+
+// Protection modes.
+const (
+	ModeTunnel         = "tunnel"
+	ModeProtectionOnly = "protection-only"
+)
+
+// DefaultCloseAfterSec is how long apps stay frozen before they are closed.
+const DefaultCloseAfterSec = 60
+
+// Protection is the app protection configuration.
+type Protection struct {
+	Enabled bool `json:"enabled"`
+	// Mode is "tunnel" or "protection-only".
+	Mode          string       `json:"mode"`
+	KeepFrozen    bool         `json:"keepFrozen"`
+	CloseAfterSec int          `json:"closeAfterSec"`
+	Groups        []Group      `json:"groups"`
+	Trusted       []TrustedNet `json:"trusted"`
+	Failover      Failover     `json:"failover"`
+}
+
+// Group is a set of apps that share one allow rule.
+type Group struct {
+	ID   string   `json:"id"`
+	Name string   `json:"name"`
+	Apps []AppRef `json:"apps"`
+	Rule Rule     `json:"rule"`
+}
+
+// AppRef names one app; exactly one of Catalog, Path, Exe is set.
+type AppRef struct {
+	Catalog string `json:"catalog,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Exe     string `json:"exe,omitempty"`
+	Args    string `json:"args,omitempty"`
+}
+
+// Rule says where an app's outside traffic may exit. A rule with nothing set
+// allows nothing.
+type Rule struct {
+	TunnelOnly bool     `json:"tunnelOnly"`
+	Countries  []string `json:"countries"`
+	CIDRs      []string `json:"cidrs"`
+}
+
+// TrustedNet is a network (by gateway MAC) where protection stands down.
+type TrustedNet struct {
+	MAC  string `json:"mac"`
+	Name string `json:"name"`
+}
+
+// Failover lists the profiles to try when the active one fails.
+type Failover struct {
+	Enabled  bool     `json:"enabled"`
+	Profiles []string `json:"profiles"`
 }
 
 // UIPrefs are the UI's own preferences.
@@ -45,6 +105,8 @@ type UIPrefs struct {
 	Lang string `json:"lang"`
 	// Theme is "system", "light" or "dark".
 	Theme string `json:"theme"`
+	// HideIP hides the IP address in the UI (screen-share mode, v3).
+	HideIP bool `json:"hideIP"`
 }
 
 // Errors for errors.Is. Messages never hold file contents.
@@ -60,7 +122,11 @@ var (
 
 // Defaults are the settings used when no file exists.
 func Defaults() Settings {
-	return Settings{Version: CurrentVersion, LogLevel: "warning", StartAtLogin: true, UI: UIPrefs{Theme: "system"}}
+	return Settings{Version: CurrentVersion, LogLevel: "warning", StartAtLogin: true, UI: UIPrefs{Theme: "system"}, Protection: defaultProtection()}
+}
+
+func defaultProtection() Protection {
+	return Protection{Mode: ModeTunnel, CloseAfterSec: DefaultCloseAfterSec}
 }
 
 // afterTemp is a test hook run after the temp file is written, before the
@@ -91,12 +157,16 @@ func parse(data []byte) (Settings, error) {
 	case s.Version < 1:
 		return Settings{}, fmt.Errorf("%w: missing version", ErrCorrupt)
 	}
-	if s.Version < CurrentVersion {
+	if s.Version < 2 {
 		// v1 -> v2: the fields v2 added get their defaults.
-		s.Version = CurrentVersion
 		s.StartAtLogin = true
 		s.UI.Theme = "system"
 	}
+	if s.Version < 3 {
+		// v2 -> v3: protection off, no groups; hideIP stays false.
+		s.Protection = defaultProtection()
+	}
+	s.Version = CurrentVersion
 	return s, nil
 }
 
@@ -111,7 +181,7 @@ func Save(path string, s Settings) error {
 	old, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		if s == (Settings{}) && len(bytes.TrimSpace(old)) > 0 {
+		if reflect.DeepEqual(s, Settings{}) && len(bytes.TrimSpace(old)) > 0 {
 			return ErrRefuseEmpty
 		}
 		// A downgrade must not destroy a newer file.
@@ -124,6 +194,12 @@ func Save(path string, s Settings) error {
 	// Always write the current format, so that a value a caller kept from an
 	// older version is not reloaded as a migrated v1 file.
 	s.Version = CurrentVersion
+	if s.Protection.Mode == "" { // a value that never had protection set
+		s.Protection.Mode = ModeTunnel
+		if s.Protection.CloseAfterSec == 0 {
+			s.Protection.CloseAfterSec = DefaultCloseAfterSec
+		}
+	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("settings: encode: %w", err)
