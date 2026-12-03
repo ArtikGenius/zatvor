@@ -2,19 +2,16 @@ package engine
 
 import (
 	"context"
-	"io"
-	"net/http"
-	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/ArtikGenius/zatvor/internal/probe"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
 )
 
 // DefaultCheckServices are the public IP-check services of the tunnel
 // check: HTTPS, none in .ru, three independent operators (spec R3.10).
-var DefaultCheckServices = []string{"https://api.ipify.org", "https://ifconfig.co/ip", "https://icanhazip.com"}
+var DefaultCheckServices = probe.IPv4Services
 
 // Status is a tri-state check outcome. Only OK is good: the zero value and
 // Unknown never count as OK (pitfall K13).
@@ -24,112 +21,69 @@ const (
 	Unknown Status = "unknown" // too few answers to decide
 	OK      Status = "ok"      // two services agree on the exit address
 	Bad     Status = "bad"     // services of one address family disagree
+	None    Status = "none"    // IPv6Status only: the path has no IPv6
 )
 
-// CheckResult is one tunnel check. IPv4/IPv6 hold the agreed exit address
-// of that family, only when Status is OK. Gen is the engine's network
+// CheckResult is one tunnel check. Family 4 decides Status; family 6 is
+// reported apart in IPv6Status (empty when it was not checked). IPv4/IPv6
+// hold the agreed exit address of that family, only when it is OK. Gen is the engine's network
 // generation the check ran in.
 type CheckResult struct {
-	Status Status    `json:"status"`
-	IPv4   string    `json:"ipv4,omitempty"`
-	IPv6   string    `json:"ipv6,omitempty"`
-	At     time.Time `json:"at"`
-	Gen    uint64    `json:"gen"`
+	Status Status `json:"status"`
+	IPv4   string `json:"ipv4,omitempty"`
+	IPv6   string `json:"ipv6,omitempty"`
+	// IPv6Status is the family 6 result: ok, bad, unknown or none (no IPv6
+	// on the path); "" when no IPv6 service was asked. It never changes Status.
+	IPv6Status Status    `json:"ipv6_status,omitempty"`
+	At         time.Time `json:"at"`
+	Gen        uint64    `json:"gen"`
 }
 
-const (
-	checkTimeout = 10 * time.Second
-	maxIPBody    = 256
-)
+// check6Timeout bounds the IPv6 part of the default checker, so a path whose
+// IPv6 silently hangs cannot slow connect down.
+const check6Timeout = 4 * time.Second
 
-// TunnelCheck asks every service, in parallel and through dial (the
-// authenticated probe inbound), for the caller's address. A service answers
-// when it returns 200 with a body that is an IPv4 or IPv6 address after
-// trimming space; anything else is no answer. The result is OK once two
-// services name the same address, Bad when at least two answers of one
-// family exist and no two of them agree, and Unknown otherwise (fewer than
-// two answers, or answers of different families only). It returns as soon
-// as two services agree. Each request has its own 10 s limit within ctx.
+// TunnelCheck asks the family 4 services, in parallel and through dial (the
+// authenticated probe inbound), for the exit address, via
+// probe.IPFirstAgree. It is OK once two services name the same address, Bad
+// when at least two answers exist and none two agree, and Unknown
+// otherwise. It returns as soon as two services agree. Answers of the other
+// family are ignored here.
 func TunnelCheck(ctx context.Context, dial subfetch.Dialer, services []string) CheckResult {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	tr := &http.Transport{
-		Proxy:               nil,
-		DialContext:         dial,
-		DisableKeepAlives:   true,
-		TLSHandshakeTimeout: checkTimeout,
-	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{
-		Transport:     tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-
-	answers := make(chan netip.Addr, len(services))
-	var wg sync.WaitGroup
-	for _, svc := range services {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if a, ok := askIP(ctx, client, svc); ok {
-				answers <- a
-			}
-		}()
-	}
-	go func() { wg.Wait(); close(answers) }()
-
-	votes := map[netip.Addr]int{}
-	var got []netip.Addr
-	for a := range answers {
-		got = append(got, a)
-		votes[a]++
-		if votes[a] >= 2 {
-			cancel()
-			res := CheckResult{Status: OK, At: time.Now()}
-			if a.Is4() {
-				res.IPv4 = a.String()
-			} else {
-				res.IPv6 = a.String()
-			}
-			return res
-		}
-	}
-	v4, v6 := 0, 0
-	for _, a := range got {
-		if a.Is4() {
-			v4++
-		} else {
-			v6++
-		}
-	}
-	if v4 >= 2 || v6 >= 2 { // same-family answers, none agreeing
-		return CheckResult{Status: Bad, At: time.Now()}
-	}
-	return CheckResult{Status: Unknown, At: time.Now()}
+	return toCheck(probe.IPFirstAgree(ctx, probe.FromDialer(probe.Dialer(dial)), 4, services, 0), 4)
 }
 
-func askIP(ctx context.Context, c *http.Client, url string) (netip.Addr, bool) {
-	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return netip.Addr{}, false
+// tunnelCheckBoth is TunnelCheck plus the IPv6 services, run in parallel.
+func tunnelCheckBoth(ctx context.Context, dial subfetch.Dialer, svcs4, svcs6 []string) CheckResult {
+	if len(svcs6) == 0 {
+		return TunnelCheck(ctx, dial, svcs4)
 	}
-	resp, err := c.Do(req)
-	if err != nil {
-		return netip.Addr{}, false
+	var wg sync.WaitGroup
+	var r6 CheckResult
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctx6, cancel := context.WithTimeout(ctx, check6Timeout)
+		defer cancel()
+		r6 = toCheck(probe.IPFirstAgree(ctx6, probe.FromDialer(probe.Dialer(dial)), 6, svcs6, 0), 6)
+	}()
+	res := TunnelCheck(ctx, dial, svcs4)
+	wg.Wait()
+	res.IPv6, res.IPv6Status = r6.IPv6, r6.Status
+	return res
+}
+
+func toCheck(r probe.Result, family int) CheckResult {
+	res := CheckResult{At: r.At, Status: Status(r.Status)}
+	if r.Status == probe.StatusOK {
+		for _, a := range r.Answers {
+			if family == 4 {
+				res.IPv4 = a.Addr.String()
+			} else {
+				res.IPv6 = a.Addr.String()
+			}
+			break
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return netip.Addr{}, false
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxIPBody+1))
-	if err != nil || len(b) > maxIPBody {
-		return netip.Addr{}, false
-	}
-	a, err := netip.ParseAddr(strings.TrimSpace(string(b)))
-	if err != nil || a.Zone() != "" {
-		return netip.Addr{}, false
-	}
-	return a.Unmap(), true
+	return res
 }

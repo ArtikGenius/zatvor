@@ -29,6 +29,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/journal"
 	"github.com/ArtikGenius/zatvor/internal/ports"
+	"github.com/ArtikGenius/zatvor/internal/probe"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
@@ -113,6 +114,10 @@ type Deps struct {
 	Checker Checker
 	// CheckServices are the IP-check URLs (default DefaultCheckServices).
 	CheckServices []string
+	// CheckServices6 are the IPv6 IP-check URLs; with CheckServices left at
+	// its default they default to probe.IPv6Services, otherwise to none
+	// (no IPv6 check). Used only by the default Checker.
+	CheckServices6 []string
 	// Options returns the current build settings (default zero).
 	Options func() BuildOptions
 	// Safe is reported in State.
@@ -162,10 +167,15 @@ func (d *Deps) defaults() {
 	}
 	if d.CheckServices == nil {
 		d.CheckServices = DefaultCheckServices
+		if d.CheckServices6 == nil {
+			d.CheckServices6 = probe.IPv6Services
+		}
 	}
 	if d.Checker == nil {
-		svcs := d.CheckServices
-		d.Checker = func(ctx context.Context, dial subfetch.Dialer) CheckResult { return TunnelCheck(ctx, dial, svcs) }
+		svcs4, svcs6 := d.CheckServices, d.CheckServices6
+		d.Checker = func(ctx context.Context, dial subfetch.Dialer) CheckResult {
+			return tunnelCheckBoth(ctx, dial, svcs4, svcs6)
+		}
 	}
 	if d.Options == nil {
 		d.Options = func() BuildOptions { return BuildOptions{} }

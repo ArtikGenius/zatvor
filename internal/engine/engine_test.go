@@ -1009,8 +1009,20 @@ func TestTunnelCheckAgreement(t *testing.T) {
 	}
 }
 
+// TestEnginesCheckUsesProbe: TunnelCheck answers come from the probe package:
+// family 4 decides, an IPv6 answer is ignored, and the default checker
+// reports family 6 apart in IPv6Status.
+func TestEnginesCheckUsesProbe(t *testing.T) {
+	a := ipServer(t, "203.0.113.9", 200)
+	v6 := ipServer(t, "2001:db8::5", 200)
+	got := engine.TunnelCheck(context.Background(), directDial, []string{a, v6, a})
+	if got.Status != engine.OK || got.IPv4 != "203.0.113.9" || got.IPv6Status != "" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestDefaultCheckServices(t *testing.T) {
-	want := []string{"https://api.ipify.org", "https://ifconfig.co/ip", "https://icanhazip.com"}
+	want := []string{"https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me"}
 	if strings.Join(engine.DefaultCheckServices, ",") != strings.Join(want, ",") {
 		t.Fatalf("DefaultCheckServices = %v", engine.DefaultCheckServices)
 	}
