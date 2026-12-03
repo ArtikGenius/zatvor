@@ -1229,3 +1229,34 @@ func TestCmdNeverExpandsUndefinedWithModifiers(t *testing.T) {
 		}
 	}
 }
+
+// writeRecorder counts every mutating call.
+type writeRecorder struct {
+	FS
+	n int
+}
+
+func (r *writeRecorder) WriteFile(p string, d []byte, o WriteOpts) error {
+	r.n++
+	return r.FS.WriteFile(p, d, o)
+}
+func (r *writeRecorder) Remove(p string) error   { r.n++; return r.FS.Remove(p) }
+func (r *writeRecorder) MkdirAll(p string) error { r.n++; return r.FS.MkdirAll(p) }
+
+// Status is what GET /v1/devtools serves: it must never touch a file.
+func TestStatusWritesNothing(t *testing.T) {
+	e := newEnv(t, "home/.claude", "docs/PowerShell")
+	mustEnable(t, e.m)
+	rec := &writeRecorder{FS: e.fs}
+	m := testManager(e.roots, e.j, rec)
+	before := read(t, e.path("claude"))
+	if got := m.Status(); len(got) != 7 {
+		t.Fatalf("Status has %d targets, want 7", len(got))
+	}
+	if rec.n != 0 {
+		t.Errorf("Status made %d writes, want 0", rec.n)
+	}
+	if !bytes.Equal(read(t, e.path("claude")), before) {
+		t.Errorf("Status changed the claude settings file")
+	}
+}

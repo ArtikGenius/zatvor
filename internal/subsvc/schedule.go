@@ -21,6 +21,8 @@ type EventKind int
 const (
 	Updated EventKind = iota
 	Failed
+	// Edited: Edit saved changes; nothing was fetched.
+	Edited
 )
 
 // Event reports an update result for the API's event stream. Code is set for
@@ -98,6 +100,9 @@ func (s *Service) runDue(ctx context.Context) {
 	for _, sub := range subs {
 		if ctx.Err() != nil {
 			return
+		}
+		if sub.Manual {
+			continue
 		}
 		now := s.d.Clock.Now()
 		iv := interval(sub.Info.UpdateInterval)

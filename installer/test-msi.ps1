@@ -1,0 +1,332 @@
+<#
+.SYNOPSIS
+CI test of the Windows MSI and the portable zip (stage 1c, task 10). It
+installs, upgrades, connects through a local test server in live mode and
+uninstalls, so it runs ONLY on GitHub's disposable windows-latest runners:
+it refuses unless CI=true and GITHUB_ACTIONS=true. It is never run on a
+developer PC.
+
+.PARAMETER Msi
+The release MSI (the build under test).
+
+.PARAMETER OldMsis
+Two older-version MSIs (oldest first, e.g. 0.0.1 and 0.0.2) built from the
+same payload: the second must upgrade the first in place (dev to dev), and
+the release MSI the second (dev to release).
+
+.PARAMETER Testserver
+tools/testserver built with -tags systemtest (see its package comment).
+
+.PARAMETER Xray
+xray.exe for the test server.
+
+.PARAMETER Version
+The version zatvord must report (the release version, e.g. 0.1.0-dev.7).
+
+.PARAMETER Zip
+The portable safe-only zip (optional).
+
+.PARAMETER LogDir
+Where msiexec and daemon logs go (default: msi-test-logs).
+
+.EXAMPLE
+installer\test-msi.ps1 -Msi dist\zatvor-0.1.0-dev.7.msi -OldMsis dist\test\zatvor-0.0.1.msi,dist\test\zatvor-0.0.2.msi -Testserver testserver.exe -Xray xray.exe -Version 0.1.0-dev.7 -Zip dist\zatvor-portable-safe-0.1.0-dev.7.zip
+#>
+param(
+    [Parameter(Mandatory)][string]$Msi,
+    [Parameter(Mandatory)][string[]]$OldMsis,
+    [Parameter(Mandatory)][string]$Testserver,
+    [Parameter(Mandatory)][string]$Xray,
+    [Parameter(Mandatory)][string]$Version,
+    [string]$Zip,
+    [string]$LogDir = 'msi-test-logs'
+)
+$ErrorActionPreference = 'Stop'
+if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') {
+    [Console]::Error.WriteLine('runs only on GitHub Actions runners (CI=true, GITHUB_ACTIONS=true): it installs and removes software')
+    exit 2
+}
+# The live-mode gate of the system tests (ADR 0004, internal/systest): this
+# is a CI runner, so live may be allowed. The MSI build is live by itself.
+$env:ZATVOR_ALLOW_LIVE = '1'
+# The MSI's uninstall action runs in the Windows Installer service, which does
+# not see this process's environment, and the live build is still gated by
+# ZATVOR_ALLOW_LIVE (daemon liveGate; the fix is deferred to before the first
+# public release, docs/STATUS.md). So, on this disposable runner only, the
+# variable is also set machine-wide here and removed again in the finally
+# block. Nothing shipped (MSI, build.ps1, the binaries) sets it.
+function Set-RunnerLiveGate([bool]$On) {
+    if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'machine-level gate only on CI runners' }
+    [Environment]::SetEnvironmentVariable('ZATVOR_ALLOW_LIVE', $(if ($On) { '1' } else { $null }), 'Machine')
+    # a stopped service starts again with the current machine environment
+    Stop-Service -Name msiserver -Force -ErrorAction SilentlyContinue
+}
+Remove-Item Env:ZATVOR_SAFE -ErrorAction SilentlyContinue
+
+$Msi = (Resolve-Path $Msi).Path
+$OldMsis = @($OldMsis | ForEach-Object { (Resolve-Path $_).Path })
+if ($OldMsis.Count -ne 2) { throw "-OldMsis wants two MSIs, got $($OldMsis.Count)" }
+$Testserver = (Resolve-Path $Testserver).Path
+$Xray = (Resolve-Path $Xray).Path
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$LogDir = (Resolve-Path $LogDir).Path
+
+$InstallDir = Join-Path $env:ProgramFiles 'Zatvor'
+$UserData = Join-Path $env:LOCALAPPDATA 'Zatvor'
+$Inet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$RunKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'
+$failures = New-Object System.Collections.Generic.List[string]
+
+function Check([bool]$Ok, [string]$What) {
+    if ($Ok) { Write-Host "ok   $What" } else { Write-Host "FAIL $What"; $failures.Add($What) }
+}
+
+function Get-ProxySnapshot {
+    $p = Get-ItemProperty -LiteralPath $Inet
+    [ordered]@{
+        ProxyEnable   = [int]$(if ($null -ne $p.ProxyEnable) { $p.ProxyEnable } else { 0 })
+        ProxyServer   = "$($p.ProxyServer)"
+        ProxyOverride = "$($p.ProxyOverride)"
+        AutoConfigURL = "$($p.AutoConfigURL)"
+    }
+}
+function Format-Snapshot($s) { ($s.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; ' }
+
+function Get-Arp {
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        foreach ($k in (Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty -LiteralPath $k.PSPath
+            if ("$($p.DisplayName)" -eq 'Zatvor') { [pscustomobject]@{ Code = (Split-Path -Leaf $k.Name); Version = "$($p.DisplayVersion)" } }
+        }
+    }
+}
+
+function Get-MachinePathEntries {
+    ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+}
+
+function Invoke-Msiexec([string[]]$ArgList, [string]$Log) {
+    $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') -ArgumentList ($ArgList + @('/qn', '/norestart', '/l*v', "`"$Log`"")) -Wait -PassThru
+    $p.ExitCode
+}
+function Install-Msi([string]$Path, [string]$Name) { Invoke-Msiexec @('/i', "`"$Path`"") (Join-Path $LogDir "$Name.log") }
+function Uninstall-Zatvor([string]$Name) {
+    $arp = @(Get-Arp)
+    if ($arp.Count -ne 1) { throw "want one ARP entry to uninstall, found $($arp.Count)" }
+    Invoke-Msiexec @('/x', $arp[0].Code) (Join-Path $LogDir "$Name.log")
+}
+
+# A new process would read the machine PATH from the registry: do the same.
+function Update-SessionPath {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+}
+
+function Wait-For([scriptblock]$Cond, [int]$Seconds, [string]$What) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
+        if (& $Cond) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Host "timed out waiting for $What"
+    $false
+}
+
+function Start-Daemon([string]$Name) {
+    $exe = Join-Path $InstallDir 'zatvord.exe'
+    $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $LogDir "$Name.out.log") -RedirectStandardError (Join-Path $LogDir "$Name.err.log")
+    $ok = Wait-For { Test-Path -LiteralPath (Join-Path $UserData 'run\api.json') } 60 'the daemon to publish api.json'
+    if (-not $ok) { throw 'the installed daemon did not start' }
+    $p
+}
+
+function Start-TestServer {
+    $out = Join-Path $LogDir 'testserver.out.txt'
+    $p = Start-Process -FilePath $Testserver -ArgumentList @('-xray', "`"$Xray`"", '-templates', "`"$(Join-Path $PSScriptRoot '..\testdata\e2e')`"") `
+        -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError (Join-Path $LogDir 'testserver.err.txt')
+    $ok = Wait-For { (Test-Path $out) -and ((Get-Content $out -ErrorAction SilentlyContinue) -contains 'ready') } 90 'the test server'
+    if (-not $ok) { throw 'the test server did not start' }
+    $lines = @(Get-Content $out)
+    [pscustomobject]@{ Process = $p; Link = $lines[0]; Echo = ($lines[1] -replace '^echo ', '') }
+}
+
+function Show-Logs {
+    foreach ($f in Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue) {
+        if ($f.Name -like 'testserver.out*') { continue } # holds the share link
+        Write-Host "::group::$($f.Name)"
+        if ($f.Name -like '*.log' -and (Get-Content -LiteralPath $f.FullName -TotalCount 1) -match 'Verbose logging') {
+            # An msiexec log is long: keep the lines about our actions.
+            Select-String -LiteralPath $f.FullName -Pattern 'Zatvor(Uninstall|Cleanup)|uninstall-cleanup|Action start|Return value [^1]|CustomAction|error|1603|1722' |
+                Select-Object -First 80 | ForEach-Object { $_.Line }
+        } else {
+            Get-Content -LiteralPath $f.FullName -Tail 60 -ErrorAction SilentlyContinue
+        }
+        Write-Host '::endgroup::'
+    }
+    $dl = Join-Path $UserData 'logs'
+    if (Test-Path $dl) { Get-ChildItem $dl -File | ForEach-Object { Write-Host "::group::daemon $($_.Name)"; Get-Content $_.FullName -Tail 80; Write-Host '::endgroup::' } }
+}
+
+function Assert-Gone([string]$When) {
+    Check (-not (Test-Path -LiteralPath $InstallDir)) "${When}: install directory is gone"
+    Check ($null -eq (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue)) "${When}: Run value is gone"
+    Check (-not (@(Get-MachinePathEntries) -contains $InstallDir.TrimEnd('\'))) "${When}: machine PATH has no Zatvor entry"
+    Check (@(Get-Arp).Count -eq 0) "${When}: no ARP entry"
+    Check (Test-Path -LiteralPath $UserData) "${When}: user data (%LOCALAPPDATA%\Zatvor) kept"
+    # Processes running from the install directory (by image path, never by
+    # name: the test server's own xray.exe runs from elsewhere).
+    $inDir = { @(Get-Process -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited -and "$($_.Path)" -like "$InstallDir\*" }) }
+    # a daemon that was asked to quit may still be on its way out when msiexec returns
+    [void](Wait-For { (& $inDir).Count -eq 0 } 20 "the processes of the install directory to exit")
+    $left = & $inDir
+    Check ($left.Count -eq 0) "${When}: no process of the install directory left ($(($left | ForEach-Object { "$($_.Id) $($_.Path) started $($_.StartTime.ToString('HH:mm:ss'))" }) -join '; '))"
+}
+
+# Connects the installed daemon to the test server and returns its mixed address (the registry proxy).
+function Connect-ThroughTestServer($ts) {
+    $cli = Join-Path $InstallDir 'zatvor.exe'
+    $added = $ts.Link | & $cli add 2>&1 | Out-String
+    Check ($LASTEXITCODE -eq 0) 'zatvor add (test server link)'
+    if ($LASTEXITCODE -ne 0) { throw 'zatvor add failed' }
+    $profiles = (& $cli profiles --json | Out-String) | ConvertFrom-Json
+    $id = @($profiles.profiles)[0].id
+    if (-not $id) { throw 'no profile after add' }
+    & $cli connect $id | Out-Host
+    Check ($LASTEXITCODE -eq 0) 'zatvor connect'
+    if ($LASTEXITCODE -ne 0) { throw 'zatvor connect failed' }
+    $snap = Get-ProxySnapshot
+    Check ($snap.ProxyEnable -eq 1 -and $snap.ProxyServer -like '127.0.0.1:*') "system proxy is Zatvor's mixed port ($(Format-Snapshot $snap))"
+    $snap.ProxyServer
+}
+
+$ts = $null
+$ui = $null
+try {
+    Set-RunnerLiveGate $true
+    $before = Get-ProxySnapshot
+    "system proxy before install: $(Format-Snapshot $before)"
+    if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue) -or @(Get-Arp).Count -gt 0 -or (Test-Path $InstallDir)) {
+        throw 'the runner already has a Zatvor install'
+    }
+
+    # ---- install, then upgrade in place: dev to dev, dev to release ----
+    # The MSI version of the release under test (build.ps1: dev builds are 0.0.<run>).
+    $relVer = if ($Version -match '-dev\.(\d+)$') { "0.0.$($Matches[1])" } else { $Version }
+    Check ((Install-Msi $OldMsis[0] 'install-old') -eq 0) 'install of the oldest MSI succeeds'
+    Check (@(Get-Arp).Count -eq 1) "one ARP entry after the first install ($(@(Get-Arp).Count))"
+    Check ((Install-Msi $OldMsis[1] 'upgrade-dev') -eq 0) 'dev to dev upgrade succeeds'
+    $arp = @(Get-Arp)
+    Check ($arp.Count -eq 1 -and $arp[0].Version -eq '0.0.2') "dev to dev: one ARP entry, version 0.0.2 ($($arp.Count): $(($arp | ForEach-Object { $_.Version }) -join ','))"
+    Check ((Install-Msi $Msi 'upgrade') -eq 0) 'upgrade to the release MSI succeeds'
+    $arp = @(Get-Arp)
+    Check ($arp.Count -eq 1 -and $arp[0].Version -eq $relVer) "dev to release: one ARP entry, version $relVer ($($arp.Count): $(($arp | ForEach-Object { $_.Version }) -join ','))"
+    Check ((Install-Msi $OldMsis[0] 'downgrade') -ne 0) 'installing an older MSI over the newer one is refused'
+    Check (@(Get-Arp).Count -eq 1) 'still one ARP entry after the refused downgrade'
+
+    # ---- what the install put on the machine ----
+    foreach ($f in 'zatvor-ui.exe', 'zatvord.exe', 'zatvor.exe', 'xray.exe', 'xray-pin.json', 'NOTICE', 'LICENSE',
+                   'geo\roscomvpn-geoip.dat', 'geo\roscomvpn-geosite.dat', 'geo\v2fly-geoip.dat', 'geo\v2fly-geosite.dat', 'geo\sources.json') {
+        Check (Test-Path -LiteralPath (Join-Path $InstallDir $f)) "installed file $f"
+    }
+    $run = (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue).Zatvor
+    Check ($run -eq "`"$InstallDir\zatvor-ui.exe`" --autostart") "Run value is the UI with --autostart ($run)"
+    Check (@(Get-MachinePathEntries) -contains $InstallDir.TrimEnd('\')) 'machine PATH has the install directory'
+    Check (Test-Path -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Zatvor.lnk')) 'Start-menu shortcut Zatvor'
+    Update-SessionPath
+    $found = Get-Command zatvord -ErrorAction SilentlyContinue
+    Check ($null -ne $found -and $found.Source -eq (Join-Path $InstallDir 'zatvord.exe')) 'zatvord is found on PATH'
+    $ver = (& zatvord --version | Out-String).Trim()
+    Check ($ver -eq $Version) "zatvord --version from PATH is $Version (got '$ver')"
+    $mode = (& zatvord --print-mode | Out-String).Trim()
+    Check ($mode -eq 'live (build default)') "the MSI build is live by default (got '$mode')"
+
+    # ---- scenario A: a connected daemon, uninstall quits it and restores the proxy ----
+    $ts = Start-TestServer
+    $daemon = Start-Daemon 'daemon-a'
+    $server = Connect-ThroughTestServer $ts
+    # The UI runs during the uninstall, as it does for a real user (Run key).
+    # It is started from the installed path; --autostart opens no window.
+    $ui = Start-Process -FilePath (Join-Path $InstallDir 'zatvor-ui.exe') -ArgumentList '--autostart' -PassThru
+    Start-Sleep -Seconds 5
+    Check (-not $ui.HasExited) 'A: the UI is running before the uninstall'
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -Proxy "http://$server" -Uri "http://$($ts.Echo)/ip" -TimeoutSec 20
+        Check ($r.StatusCode -eq 200) 'a request through the system proxy reaches the echo via the test server'
+    } catch { Check $false "a request through the system proxy ($($_.Exception.Message))" }
+    Check ((Uninstall-Zatvor 'uninstall-a') -eq 0) 'uninstall with a connected daemon succeeds'
+    Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-a.txt') -ErrorAction SilentlyContinue
+    Check ($ui.WaitForExit(20000)) 'A: the UI exited by itself (closed through the product)'
+    Assert-Gone 'A'
+    $after = Get-ProxySnapshot
+    Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "A: system proxy equals the one before install ($(Format-Snapshot $after))"
+    Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+
+    # ---- scenario B: the daemon was killed with the proxy ours; uninstall reverts the journal ----
+    Check ((Install-Msi $Msi 'install-b') -eq 0) 'B: fresh install of the release MSI'
+    Remove-Item -LiteralPath (Join-Path $UserData 'run\api.json') -Force -ErrorAction SilentlyContinue
+    $daemon = Start-Daemon 'daemon-b'
+    [void](Connect-ThroughTestServer $ts)
+    & taskkill.exe /F /T /PID $daemon.Id | Out-Host # the supervisor and its child at once: nothing reverts
+    Start-Sleep -Seconds 2
+    $stuck = Get-ProxySnapshot
+    Check ($stuck.ProxyEnable -eq 1 -and $stuck.ProxyServer -like '127.0.0.1:*') "B: the killed daemon left the proxy set ($(Format-Snapshot $stuck))"
+    Check ((Uninstall-Zatvor 'uninstall-b') -eq 0) 'B: uninstall with no daemon succeeds'
+    Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-b.txt') -ErrorAction SilentlyContinue
+    Assert-Gone 'B'
+    $after = Get-ProxySnapshot
+    Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "B: system proxy equals the one before install ($(Format-Snapshot $after))"
+
+    # ---- scenario C: a real machine has no ZATVOR_ALLOW_LIVE (STATUS "Release blocker") ----
+    # The live daemon refuses live there, so "zatvord --revert-only --live" exits 4 and the
+    # cleanup must fall back to the safe journal and still let the uninstall through. The
+    # variable is removed machine-level (CI runner only, restored below and in finally) and
+    # from this process, whose environment an immediate action may inherit.
+    Check ((Install-Msi $Msi 'install-c') -eq 0) 'C: fresh install of the release MSI'
+    Remove-Item -LiteralPath (Join-Path $UserData 'run\api.json') -Force -ErrorAction SilentlyContinue
+    try {
+        Set-RunnerLiveGate $false
+        Remove-Item Env:ZATVOR_ALLOW_LIVE -ErrorAction SilentlyContinue
+        Check ((Uninstall-Zatvor 'uninstall-c') -eq 0) 'C: uninstall succeeds without ZATVOR_ALLOW_LIVE on the machine'
+        Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-c.txt') -ErrorAction SilentlyContinue
+        $cleanup = Get-Content -LiteralPath (Join-Path $LogDir 'uninstall-cleanup-c.txt') -ErrorAction SilentlyContinue | Out-String
+        Check ($cleanup -match 'reverting the safe journal only') 'C: the cleanup took the safe fallback'
+    } finally {
+        $env:ZATVOR_ALLOW_LIVE = '1'
+        Set-RunnerLiveGate $true
+    }
+    Assert-Gone 'C'
+    $after = Get-ProxySnapshot
+    Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "C: system proxy equals the one before install ($(Format-Snapshot $after))"
+
+    # ---- the portable zip: safe-only, changes nothing ----
+    if ($Zip) {
+        $dir = Join-Path $env:RUNNER_TEMP 'zatvor-portable'
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        Expand-Archive -LiteralPath (Resolve-Path $Zip).Path -DestinationPath $dir
+        foreach ($f in 'zatvor-ui.exe', 'zatvord.exe', 'zatvor.exe', 'xray.exe', 'README-ru.txt', 'geo\roscomvpn-geoip.dat') {
+            Check (Test-Path -LiteralPath (Join-Path $dir $f)) "portable file $f"
+        }
+        $mode = (& (Join-Path $dir 'zatvord.exe') --print-mode | Out-String).Trim()
+        Check ($mode -eq 'safe (build default)') "portable build is safe (got '$mode')"
+        $out = & (Join-Path $dir 'zatvord.exe') --live --print-mode 2>&1 | Out-String
+        Check ($LASTEXITCODE -eq 2) "portable build refuses --live even with ZATVOR_ALLOW_LIVE=1 (exit $LASTEXITCODE)"
+        Check ((Get-ProxySnapshot | ForEach-Object { Format-Snapshot $_ }) -eq (Format-Snapshot $before)) 'system proxy unchanged by the portable build'
+        Check ($null -eq (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue)) 'portable build wrote no Run value'
+    }
+} catch {
+    $failures.Add("exception: $($_.Exception.Message)")
+    Write-Host "exception: $($_.Exception.Message)"
+    Write-Host $_.ScriptStackTrace
+} finally {
+    try { Set-RunnerLiveGate $false } catch { Write-Host "could not remove the machine-level ZATVOR_ALLOW_LIVE: $($_.Exception.Message)" }
+    if ($ui -and -not $ui.HasExited) { Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue }
+    if ($ts) { Stop-Process -Id $ts.Process.Id -Force -ErrorAction SilentlyContinue }
+    if ($failures.Count -gt 0) { Show-Logs }
+}
+if ($failures.Count -gt 0) {
+    "`n$($failures.Count) failure(s):"
+    $failures | ForEach-Object { "  - $_" }
+    exit 1
+}
+"`nall checks passed"
+exit 0

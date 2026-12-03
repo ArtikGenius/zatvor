@@ -21,9 +21,11 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/appdir"
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/link"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/subhdr"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
@@ -39,24 +41,30 @@ const (
 
 // fakeBackend is an in-memory api.Backend.
 type fakeBackend struct {
-	mu        sync.Mutex
-	state     engine.State
-	subs      []profile.Subscription
-	profiles  []profile.Profile
-	set       settings.Settings
-	err       error // returned by every mutating call when set
-	connected string
-	added     [2]string
-	updated   string
-	removed   string
-	devtools  *bool
-	force     *bool
-	shows     int
-	panicMsg  string // Status panics with it when set
-	listeners map[chan api.Event]struct{}
-	checkRes  engine.CheckResult
-	checks    int
-	diagBody  []byte // what Diag writes, also before it fails with err
+	mu         sync.Mutex
+	state      engine.State
+	subs       []profile.Subscription
+	profiles   []profile.Profile
+	set        settings.Settings
+	err        error // returned by every mutating call when set
+	connected  string
+	added      [2]string
+	imported   string
+	importOpt  subsvc.ImportOptions
+	updated    string
+	removed    string
+	edited     string
+	edit       subsvc.EditRequest
+	devtools   *bool
+	force      *bool
+	shows      int
+	quits      int
+	latencyIDs []string
+	panicMsg   string // Status panics with it when set
+	listeners  map[chan api.Event]struct{}
+	checkRes   engine.CheckResult
+	checks     int
+	diagBody   []byte // what Diag writes, also before it fails with err
 }
 
 func newFake() *fakeBackend {
@@ -155,6 +163,17 @@ func (f *fakeBackend) AddSubscription(_ context.Context, rawURL, ua string) (pro
 	return s, profile.Diff{Added: []string{"p1"}}, nil
 }
 
+func (f *fakeBackend) ImportText(_ context.Context, text string, o subsvc.ImportOptions) (subsvc.ImportResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.imported, f.importOpt = text, o
+	if f.err != nil {
+		return subsvc.ImportResult{}, f.err
+	}
+	return subsvc.ImportResult{Kind: "profiles", Subscription: profile.Subscription{ID: "manual", Manual: true},
+		Diff: profile.Diff{Added: []string{"p1"}}}, nil
+}
+
 func (f *fakeBackend) UpdateSubscription(_ context.Context, id string) (profile.Diff, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -163,6 +182,16 @@ func (f *fakeBackend) UpdateSubscription(_ context.Context, id string) (profile.
 		return profile.Diff{}, f.err
 	}
 	return profile.Diff{Changed: []string{"p1"}}, nil
+}
+
+func (f *fakeBackend) EditSubscription(id string, e subsvc.EditRequest) (profile.Subscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.edited, f.edit = id, e
+	if f.err != nil {
+		return profile.Subscription{}, f.err
+	}
+	return profile.Subscription{ID: id, URL: "sub.example.com", HappHint: true}, nil
 }
 
 func (f *fakeBackend) RemoveSubscription(id string) error {
@@ -198,7 +227,33 @@ func (f *fakeBackend) SetDevTools(on bool) ([]devtools.Target, error) {
 	return []devtools.Target{{Name: "claude", Path: "/x/settings.json", State: st}}, nil
 }
 
+func (f *fakeBackend) DevTools() (bool, []devtools.Target) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.devtoolsOn(), []devtools.Target{{Name: "claude", Path: "/x/settings.json", State: devtools.Off}}
+}
+
+func (f *fakeBackend) devtoolsOn() bool { return f.devtools != nil && *f.devtools }
+
+func (f *fakeBackend) Info() api.Info {
+	return api.Info{Version: "0.1.0", OS: "windows", XrayVersion: "26.11.9", UAPresets: api.UAPresets{
+		Zatvor: "Zatvor/0.1.0 (windows)", HappCompatible: "Zatvor/0.1.0 (windows; happ-compatible)", Happ: "Happ/4.7.2/Windows/zatvor"}}
+}
+
 func (f *fakeBackend) Show() { f.mu.Lock(); f.shows++; f.mu.Unlock() }
+
+func (f *fakeBackend) Latency(_ context.Context, ids []string) ([]api.LatencyResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.latencyIDs = ids
+	if f.err != nil {
+		return nil, f.err
+	}
+	ms := 42
+	return []api.LatencyResult{{ID: "p1", MS: &ms}, {ID: "p2", Code: api.CodeLatencyFailed}}, nil
+}
+
+func (f *fakeBackend) Quit() { f.mu.Lock(); f.quits++; f.mu.Unlock() }
 
 func (f *fakeBackend) Check(context.Context) (engine.CheckResult, error) {
 	f.mu.Lock()
@@ -642,8 +697,8 @@ func TestSubscriptionsListRedacted(t *testing.T) {
 	p := profile.Profile{ID: "p1", Name: "alpha", SubscriptionID: "s1", Node: node,
 		RoutingSource: profile.Source{Kind: profile.SourcePreset, Preset: profile.PresetAllExceptRU}}
 	f.subs = []profile.Subscription{{
-		ID: "s1", URL: subURL, Title: "My provider", UA: "zatvor/1", SendDevice: true,
-		Profiles: []profile.Profile{p},
+		ID: "s1", URL: subURL, Title: "My provider", UA: "zatvor/1", SendDevice: true, ProviderRouting: &happ.Profile{},
+		Profiles: []profile.Profile{p}, Info: subhdr.Info{SupportURL: "https://support.example.org/chat"},
 	}, {
 		ID: "s2", URL: "user:" + nodePass + "@sub2.example.org/" + subTok, Title: "Second",
 	}}
@@ -661,7 +716,9 @@ func TestSubscriptionsListRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got.Subscriptions) != 2 || got.Subscriptions[0].Host != "sub.example.org" || got.Subscriptions[0].Profiles != 1 ||
-		got.Subscriptions[0].Title != "My provider" || !got.Subscriptions[0].SendDevice || got.Subscriptions[1].Host != "sub2.example.org" {
+		got.Subscriptions[0].Title != "My provider" || !got.Subscriptions[0].SendDevice || got.Subscriptions[1].Host != "sub2.example.org" ||
+		got.Subscriptions[0].SupportURL != "https://support.example.org/chat" || got.Subscriptions[1].SupportURL != "" ||
+		!got.Subscriptions[0].HasProviderRouting || got.Subscriptions[0].HasHappRouting || got.Subscriptions[1].HasProviderRouting {
 		t.Errorf("subscriptions = %+v", got.Subscriptions)
 	}
 
@@ -756,9 +813,13 @@ func TestRoutesReachBackend(t *testing.T) {
 	check("POST", "/v1/proxy/resolve-conflict", `{"force":false}`, `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
 	check("POST", "/v1/subscriptions/s7/update", "", `{"diff":{"added":[],"removed":[],"changed":["p1"],"warnings":[]}}`)
 	check("DELETE", "/v1/subscriptions/s8", "", `{"ok":true}`)
+	check("GET", "/v1/devtools", "", `{"on":false,"targets":[{"name":"claude","path":"/x/settings.json","state":"off"}]}`)
+	if f.devtools != nil {
+		t.Errorf("GET /v1/devtools must not change dev tools, got %v", *f.devtools)
+	}
 	check("POST", "/v1/devtools", `{"on":true}`, `{"targets":[{"name":"claude","path":"/x/settings.json","state":"on"}]}`)
 	check("PUT", "/v1/settings", `{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"logLevel":"info"}`,
-		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0}`)
+		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":""}}`)
 	check("POST", "/v1/show", "", `{"ok":true}`)
 	if f.connected != "p1" || f.updated != "s7" || f.removed != "s8" || f.devtools == nil || !*f.devtools ||
 		f.force == nil || *f.force || f.shows != 1 || f.set.LogLevel != "info" {
@@ -999,5 +1060,186 @@ func TestRepublishRewritesFiles(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(e.dirs.Run, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s there after Stop (%v)", name, err)
 		}
+	}
+}
+
+func TestEditUnknownField(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	for _, body := range []string{`{"url":"https://secret.example/x"}`, `{"ua":"X","extra":1}`, `{"routing":{"kind":"preset","preset":"all-proxy","x":1}}`, `[]`} {
+		code, resp := e.req("PATCH", "/v1/subscriptions/s1", body, nil)
+		if code != 400 || !strings.Contains(resp, `"code":"bad_request"`) {
+			t.Errorf("%s: %d %s", body, code, resp)
+		}
+		if strings.Contains(resp, "secret.example") {
+			t.Errorf("response echoes the URL: %s", resp)
+		}
+	}
+	if f.edited != "" {
+		t.Fatal("backend was called")
+	}
+	for _, body := range []string{`{"routing":{"kind":"nope"}}`, `{"routing":{"kind":"preset","preset":"x"}}`, `{"routing":{"kind":"happ","preset":"all-proxy"}}`} {
+		if code, resp := e.req("PATCH", "/v1/subscriptions/s1", body, nil); code != 400 {
+			t.Errorf("%s: %d %s", body, code, resp)
+		}
+	}
+}
+
+func TestEditSubscriptionRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("PATCH", "/v1/subscriptions/s1", `{"ua":"X/1","sendDevice":false,"routing":{"kind":"preset","preset":"all-except-ru"}}`, nil)
+	if code != 200 || !strings.Contains(body, `"happHint":true`) || !strings.Contains(body, `"subscription"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	if f.edited != "s1" || *f.edit.UA != "X/1" || *f.edit.SendDevice || f.edit.Routing.Preset != profile.PresetAllExceptRU {
+		t.Fatalf("%+v", f.edit)
+	}
+	f.setErr(&subsvc.Error{Code: "no_happ_routing", Message: "no Happ routing profile is imported for the subscription"})
+	code, body = e.req("PATCH", "/v1/subscriptions/s1", `{"routing":{"kind":"happ"}}`, nil)
+	if code != 422 || !strings.Contains(body, `"code":"no_happ_routing"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestImportRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("POST", "/v1/import", `{"text":"vless://x","subscription":"s1","ua":"U/1"}`, nil)
+	if strings.Contains(body, "vless://x") {
+		t.Fatalf("response echoes the pasted text: %s", body)
+	}
+	if code != 200 || !strings.Contains(body, `"kind":"profiles"`) || !strings.Contains(body, `"manual":true`) || !strings.Contains(body, `"added":["p1"]`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	if f.imported != "vless://x" || f.importOpt.Subscription != "s1" || f.importOpt.UA != "U/1" {
+		t.Fatalf("%q %+v", f.imported, f.importOpt)
+	}
+	code, body = e.req("POST", "/v1/import", `{"text":"  "}`, nil)
+	if code != 400 || !strings.Contains(body, `"code":"bad_request"`) {
+		t.Fatalf("%d %s", code, body)
+	}
+	for _, tc := range []struct {
+		code   string
+		status int
+	}{{"routing_needs_subscription", 400}, {"manual_subscription", 409}, {"unrecognized", 422}, {"invalid_profile", 422}} {
+		f.setErr(&subsvc.Error{Code: tc.code, Message: "m"})
+		code, body = e.req("POST", "/v1/import", `{"text":"abc"}`, nil)
+		if code != tc.status || !strings.Contains(body, `"code":"`+tc.code+`"`) {
+			t.Fatalf("%s: %d %s", tc.code, code, body)
+		}
+	}
+}
+
+func TestManualCannotUpdateRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	f.setErr(&subsvc.Error{Code: "manual_subscription", Message: "m"})
+	code, body := e.req("POST", "/v1/subscriptions/manual/update", "", nil)
+	if code != 409 || !strings.Contains(body, `"code":"manual_subscription"`) || f.updated != "manual" {
+		t.Fatalf("%d %s", code, body)
+	}
+	f.setErr(nil)
+	code, body = e.req("DELETE", "/v1/subscriptions/manual", "", nil)
+	if code != 200 || f.removed != "manual" {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestGetSettingsNoSecrets(t *testing.T) {
+	f := newFake()
+	f.set.UI = settings.UIPrefs{Lang: "ru", Theme: "dark"}
+	e := startServer(t, f)
+	code, body := e.req("GET", "/v1/settings", "", nil)
+	if code != 200 {
+		t.Fatalf("%d %s", code, body)
+	}
+	want, _ := json.Marshal(f.set)
+	if strings.TrimSpace(body) != string(want) {
+		t.Fatalf("body %s, want %s", body, want)
+	}
+	if strings.Contains(body, e.token) {
+		t.Fatal("token in settings")
+	}
+}
+
+func TestLatencyRoute(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("POST", "/v1/latency", `{"ids":["p1","p2"]}`, nil)
+	if code != 200 || strings.TrimSpace(body) != `{"results":[{"id":"p1","ms":42},{"id":"p2","code":"latency_failed"}]}` {
+		t.Fatalf("latency = %d %s", code, body)
+	}
+	if len(f.latencyIDs) != 2 {
+		t.Fatalf("backend saw ids %v", f.latencyIDs)
+	}
+	// No body at all means every profile.
+	if code, body = e.req("POST", "/v1/latency", "", nil); code != 200 || len(f.latencyIDs) != 0 {
+		t.Fatalf("latency without body = %d %s, ids %v", code, body, f.latencyIDs)
+	}
+	f.setErr(&api.Error{Code: api.CodeBusy, Message: "a latency test is running"})
+	if code, body = e.req("POST", "/v1/latency", `{}`, nil); code != 409 || !strings.Contains(body, `"busy"`) {
+		t.Fatalf("busy = %d %s, want 409 busy", code, body)
+	}
+	f.setErr(&api.Error{Code: api.CodeNotFound, Message: "no such profile"})
+	if code, _ = e.req("POST", "/v1/latency", `{"ids":["zz"]}`, nil); code != 404 {
+		t.Fatalf("unknown id = %d, want 404", code)
+	}
+}
+
+func TestQuitRouteAnswers202First(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	code, body := e.req("POST", "/v1/quit", "", nil)
+	if code != 202 || strings.TrimSpace(body) != `{"ok":true}` {
+		t.Fatalf("quit = %d %s, want 202", code, body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.mu.Lock()
+		n := f.quits
+		f.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("backend saw %d quits, want 1", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestShowEventWire(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	r, _ := http.NewRequest("GET", "http://"+e.addr+"/v1/events", nil)
+	r.Header.Set("Authorization", "Bearer "+e.token)
+	resp, err := client.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	sr := &sseReader{bufio.NewScanner(resp.Body)}
+	sr.next(t) // the state
+	f.emit(api.ShowEvent())
+	if name, data := sr.next(t); name != "show" || data != "{}" {
+		t.Fatalf("event %q data %q, want show with {}", name, data)
+	}
+}
+
+func TestInfo(t *testing.T) {
+	e := startServer(t, newFake())
+	code, body := e.req("GET", "/v1/info", "", nil)
+	want := `{"version":"0.1.0","os":"windows","xrayVersion":"26.11.9","uaPresets":{"zatvor":"Zatvor/0.1.0 (windows)","happCompatible":"Zatvor/0.1.0 (windows; happ-compatible)","happ":"Happ/4.7.2/Windows/zatvor"}}`
+	if code != 200 || strings.TrimSpace(body) != want {
+		t.Fatalf("info: %d %s", code, body)
+	}
+	for _, s := range []string{subTok, subPath, nodeID, nodePass, "token="} {
+		if strings.Contains(body, s) {
+			t.Errorf("info leaks %q", s)
+		}
+	}
+	if code, _ := e.req("GET", "/v1/info", "", func(r *http.Request) { r.Header.Set("Authorization", "Bearer bad") }); code == 200 {
+		t.Error("info answered without a valid token")
 	}
 }

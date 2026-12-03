@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
@@ -20,6 +21,7 @@ import (
 
 const (
 	nodeA = "vless://00000000-0000-4000-8000-000000000000@a.example.com:443?security=tls#alpha\n"
+	nodeC = "vless://00000000-0000-4000-8000-000000000000@c.example.com:443?security=tls#gamma\n"
 	nodeB = "vless://00000000-0000-4000-8000-000000000000@b.example.com:443?security=tls#beta\n"
 )
 
@@ -830,5 +832,110 @@ func TestCanceledScheduledUpdateNoBackoff(t *testing.T) {
 	var se *Error
 	if !errors.As(err, &se) || se.Code != CodeCanceled {
 		t.Fatalf("canceled Update = %v, want code %s", err, CodeCanceled)
+	}
+}
+
+func TestEditRoutingAppliesToAllProfiles(t *testing.T) {
+	p := newProvider(t, nodeA+nodeB)
+	e := newEnv(t, nil)
+	sub := e.seed(t, p.URL+"/s", 0)
+	hits := p.hits.Load()
+	saves := e.st.saves
+	src := profile.Source{Kind: profile.SourcePreset, Preset: profile.PresetAllExceptRU}
+	got, err := e.svc.Edit(sub.ID, EditRequest{Routing: &src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.hits.Load() != hits {
+		t.Fatal("Edit fetched")
+	}
+	if e.st.saves != saves+1 {
+		t.Fatalf("saves = %d, want one", e.st.saves-saves)
+	}
+	if strings.Contains(got.URL, "/s") {
+		t.Fatalf("URL not reduced: %q", got.URL)
+	}
+	subs, _ := e.st.Load()
+	if len(subs[0].Profiles) < 2 {
+		t.Fatalf("fixture has %d profiles", len(subs[0].Profiles))
+	}
+	for _, pr := range subs[0].Profiles {
+		if pr.RoutingSource != src {
+			t.Fatalf("profile %s source = %+v", pr.ID, pr.RoutingSource)
+		}
+	}
+	select {
+	case ev := <-e.svc.Events():
+		if ev.Kind != Edited || ev.ID != sub.ID {
+			t.Fatalf("%+v", ev)
+		}
+	default:
+		t.Fatal("no edited event")
+	}
+	// A profile added by the next update gets the subscription's choice.
+	p.body.Store(nodeA + nodeB + nodeC)
+	if _, err := e.svc.Update(context.Background(), sub.ID, User); err != nil {
+		t.Fatal(err)
+	}
+	subs, _ = e.st.Load()
+	if len(subs[0].Profiles) != 3 {
+		t.Fatalf("profiles = %d", len(subs[0].Profiles))
+	}
+	for _, pr := range subs[0].Profiles {
+		if pr.RoutingSource != src {
+			t.Fatalf("after update, profile %s source = %+v", pr.ID, pr.RoutingSource)
+		}
+	}
+}
+
+func TestEditProviderNeedsHeader(t *testing.T) {
+	p := newProvider(t, nodeA)
+	e := newEnv(t, nil)
+	sub := e.seed(t, p.URL+"/s", 0)
+	var se *Error
+	_, err := e.svc.Edit(sub.ID, EditRequest{Routing: &profile.Source{Kind: profile.SourceProvider}})
+	if !errors.As(err, &se) || se.Code != "no_provider_routing" {
+		t.Fatalf("err = %v", err)
+	}
+	_, err = e.svc.Edit(sub.ID, EditRequest{Routing: &profile.Source{Kind: profile.SourceHapp}})
+	if !errors.As(err, &se) || se.Code != "no_happ_routing" {
+		t.Fatalf("err = %v", err)
+	}
+	_, err = e.svc.Edit("nope", EditRequest{})
+	if !errors.As(err, &se) || se.Code != CodeNotFound {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestEditHappSelectsImportedProfile(t *testing.T) {
+	p := newProvider(t, nodeA)
+	e := newEnv(t, nil)
+	sub := e.seed(t, p.URL+"/s", 0)
+	subs, _ := e.st.Load()
+	subs[0].HappRouting = &happ.Profile{Name: "Mine"}
+	_ = e.st.Save(subs)
+	if _, err := e.svc.Edit(sub.ID, EditRequest{Routing: &profile.Source{Kind: profile.SourceHapp}}); err != nil {
+		t.Fatal(err)
+	}
+	subs, _ = e.st.Load()
+	if rs := subs[0].Profiles[0].RoutingSource; rs.Kind != profile.SourceHapp || rs.Happ == nil || rs.Happ.Name != "Mine" {
+		t.Fatalf("source = %+v", rs)
+	}
+}
+
+func TestEditUAClearsHappHint(t *testing.T) {
+	p := newProvider(t, nodeA)
+	e := newEnv(t, nil)
+	sub := e.seed(t, p.URL+"/s", 0)
+	subs, _ := e.st.Load()
+	subs[0].HappHint = true
+	_ = e.st.Save(subs)
+	ua, sd := "X/1", false
+	got, err := e.svc.Edit(sub.ID, EditRequest{UA: &ua, SendDevice: &sd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HappHint || got.UA != "X/1" || got.SendDevice {
+		t.Fatalf("%+v", got)
 	}
 }

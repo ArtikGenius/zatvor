@@ -14,6 +14,8 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,6 +117,15 @@ type Deps struct {
 	Options func() BuildOptions
 	// Safe is reported in State.
 	Safe bool
+	// Country maps the exit address to its country code (default none; State
+	// then has no country). It runs under the engine mutex, so it must be an
+	// in-memory lookup that never waits and never reads a file.
+	Country func(netip.Addr) string
+	// LoadCountry prepares what Country needs (optional). The engine runs it
+	// once, in its own goroutine, when the first connect starts; when it
+	// returns the state is derived again, so the country appears without
+	// anything else changing.
+	LoadCountry func()
 }
 
 func (d *Deps) defaults() {
@@ -167,6 +178,8 @@ type Engine struct {
 	d      Deps
 	events chan State
 
+	countryOnce sync.Once // the load of the country table
+
 	// opMu serializes operations: Connect, Disconnect, ResolveConflict and
 	// the session loop's handlers.
 	opMu     sync.Mutex
@@ -207,6 +220,7 @@ type session struct {
 	in        gen.Input // the profile's own build input (no bootstrap)
 	pg        *assets.ProfileGeo
 	cfg       []byte               // config running now
+	proxyTags []string             // outbounds that carry tunnel traffic (gen.Report.ProxyOutbounds)
 	dir       string               // its geo set
 	runner    Runner               // the adopted runner (Start succeeded)
 	events    <-chan xrayrun.Event // its events; nil when none is adopted
@@ -227,6 +241,19 @@ func New(d Deps) *Engine {
 		ports:  d.InitialPorts,
 		st:     State{Phase: Disconnected, Ports: d.InitialPorts, Safe: d.Safe},
 	}
+}
+
+// warmCountry starts the one-off load of the country table, off the mutex.
+func (e *Engine) warmCountry() {
+	if e.d.LoadCountry == nil {
+		return
+	}
+	e.countryOnce.Do(func() {
+		go func() {
+			e.d.LoadCountry()
+			e.update(func(*State) {}) // derive the country of a check already made
+		}()
+	})
 }
 
 func loopback(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
@@ -268,6 +295,17 @@ func (e *Engine) ProbeDialer() (subfetch.Dialer, bool) {
 	return socksDialer(s.in.Ports.Probe, s.in.ProbeUser, s.in.ProbePass), true
 }
 
+// ProxyTags are the tags of the running config's outbounds that carry
+// tunnel traffic, for the traffic counters; nil without a session.
+func (e *Engine) ProxyTags() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sess == nil {
+		return nil
+	}
+	return slices.Clone(e.sess.proxyTags)
+}
+
 // newRunner makes the runner of one Xray run and remembers it for
 // XrayOutput.
 func (e *Engine) newRunner(dir string) Runner {
@@ -300,6 +338,13 @@ func (e *Engine) setSess(s *session) {
 func (e *Engine) setXrayUp(s *session, up bool) {
 	e.mu.Lock()
 	s.xrayUp = up
+	e.mu.Unlock()
+}
+
+// setProxyTags changes s.proxyTags under mu, where ProxyTags reads it.
+func (e *Engine) setProxyTags(s *session, tags []string) {
+	e.mu.Lock()
+	s.proxyTags = tags
 	e.mu.Unlock()
 }
 
@@ -386,6 +431,7 @@ func (e *Engine) connect(ctx context.Context, p profile.Profile, force bool) err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	e.warmCountry()
 	e.mu.Lock()
 	if e.connCancel != nil {
 		e.connCancel(errSuperseded) // an older connect still in flight
@@ -480,7 +526,7 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 	in := gen.Input{Profile: p, Ports: pp, ProbeUser: randHex(16), ProbePass: randHex(16),
 		DevTools: o.DevTools, DevToolsInbound: o.DevToolsInbound, AIDomains: o.AIDomains, UserBlocks: o.UserBlocks,
 		SelectedSites: o.SelectedSites, LogLevel: o.LogLevel}
-	cfg, _, err := gen.Build(in)
+	cfg, rep, err := gen.Build(in)
 	if err != nil {
 		return nil, profileError(CodeBuildFailed, "cannot build the Xray config", err, p)
 	}
@@ -530,7 +576,7 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 	work, workCancel := context.WithCancel(sctx)
 	s := &session{ctx: sctx, cancel: scancel, done: make(chan struct{}),
 		work: work, workCancel: workCancel,
-		prof: p, in: in, pg: pg, cfg: cfg, dir: dir,
+		prof: p, in: in, pg: pg, cfg: cfg, dir: dir, proxyTags: rep.ProxyOutbounds,
 		bootstrap: boot, xrayUp: true, applied: true}
 	s.adopt(r)
 	return s, nil

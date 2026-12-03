@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Zatvor: окно у трея, защита включена</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#0B111B}
+a{color:#9DB4FF}a:hover{color:#C3D1FF}
+button:focus-visible,a:focus-visible{outline:2px solid #9DB4FF;outline-offset:2px}
+</style>
+</helmet>
+<div style="width: 360px; height: 560px; box-sizing: border-box; background: #121B28; color: #E7EEF7; font-family: Onest, system-ui, sans-serif; font-size: 13px; line-height: 1.45; border: 1px solid #263449; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column">
+
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 0 16px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#9DB4FF" stroke-width="1.6"></circle><path d="M12.0 2.0L21.2 15.9M20.7 7.0L13.2 21.9M20.7 17.0L4.0 18.0M12.0 22.0L2.8 8.1M3.3 17.0L10.8 2.1M3.3 7.0L20.0 6.0" stroke="#9DB4FF" stroke-width="1.3" fill="none"></path></svg>
+<span style="font-weight: 600; font-size: 14px; letter-spacing: 0.01em">Zatvor</span>
+</div>
+<div style="display: flex; gap: 2px">
+<button aria-label="Открыть панель" style="width: 32px; height: 32px; border: 0; background: transparent; color: #95A5BB; border-radius: 8px; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg></button>
+<button aria-label="Ещё" style="width: 32px; height: 32px; border: 0; background: transparent; color: #95A5BB; border-radius: 8px; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg></button>
+</div>
+</div>
+
+<div style="display: flex; align-items: center; gap: 18px; padding: 18px 20px 16px 20px">
+<div style="position: relative; width: 112px; height: 112px; flex: none">
+<svg width="112" height="112" viewBox="0 0 128 128" role="img" aria-label="Затвор открыт: защита включена">
+<defs><clipPath id="ap1"><circle cx="64" cy="64" r="56"></circle></clipPath></defs>
+<circle cx="64" cy="64" r="56" fill="#0E1520"></circle>
+<g clip-path="url(#ap1)"><path d="M64.0 8.0L114.7 87.9M112.5 36.0L68.7 119.8M112.5 92.0L18.0 95.9M64.0 120.0L13.3 40.1M15.5 92.0L59.3 8.2M15.5 36.0L110.0 32.1" stroke="#2E4A43" stroke-width="1.4" fill="none"></path></g>
+<circle cx="64" cy="64" r="56" fill="none" stroke="#5EDC9F" stroke-width="2.5"></circle>
+<circle cx="64" cy="64" r="61.5" fill="none" stroke="#5EDC9F" stroke-opacity="0.25" stroke-width="1"></circle>
+</svg>
+<div style="position: absolute; inset: 0; display: grid; place-items: center; font-weight: 700; font-size: 26px; letter-spacing: 0.04em; color: #E7EEF7">NL</div>
+</div>
+<div style="display: flex; flex-direction: column; gap: 4px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 6px; color: #5EDC9F; font-weight: 600"><svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="#5EDC9F"></circle></svg>Защита включена</div>
+<div style="font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em">185.12.40.17</div>
+<div style="color: #95A5BB">Нидерланды, Амстердам</div>
+<div style="color: #95A5BB">IPv6 нет, DNS через туннель</div>
+</div>
+</div>
+
+<div style="margin: 0 16px; padding: 12px 14px; background: #182434; border: 1px solid #263449; border-radius: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px">
+<div style="min-width: 0">
+<div style="font-weight: 600">Hysteria2-DNS, Амстердам</div>
+<div style="color: #95A5BB; font-variant-numeric: tabular-nums">12 ч 40 мин, ↓ 3,2 МБ/с, ↑ 410 КБ/с</div>
+</div>
+<button aria-pressed="true" aria-label="Туннель включён" style="flex: none; width: 52px; height: 30px; border-radius: 15px; border: 0; background: #5EDC9F; position: relative; cursor: pointer"><span style="position: absolute; top: 3px; right: 3px; width: 24px; height: 24px; border-radius: 12px; background: #0E1520"></span></button>
+</div>
+
+<div style="padding: 16px 16px 0 16px; display: flex; flex-direction: column; gap: 2px; flex: 1">
+<div style="color: #95A5BB; padding: 0 4px 6px 4px">Под защитой: только через туннель Zatvor</div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #1F2C3D"><span>Claude</span><span style="color: #5EDC9F">работает</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #1F2C3D"><span>Claude Code</span><span style="color: #5EDC9F">работает, 3 процесса</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #1F2C3D"><span>Codex</span><span style="color: #95A5BB">не запущен</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #1F2C3D"><span>Cursor</span><span style="color: #95A5BB">не запущен</span></div>
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid #263449">
+<button style="height: 48px; border: 0; background: transparent; color: #E7EEF7; font: inherit; cursor: pointer">Пауза</button>
+<button style="height: 48px; border: 0; border-left: 1px solid #263449; background: transparent; color: #E7EEF7; font: inherit; cursor: pointer">Проверить</button>
+<button style="height: 48px; border: 0; border-left: 1px solid #263449; background: transparent; color: #E7EEF7; font: inherit; cursor: pointer">Панель</button>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":360,"height":560}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

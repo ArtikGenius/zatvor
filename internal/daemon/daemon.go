@@ -32,6 +32,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/api"
@@ -39,9 +40,11 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/geo/assets"
+	"github.com/ArtikGenius/zatvor/internal/geo/ipcountry"
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/rotlog"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -114,6 +117,8 @@ type hooks struct {
 	// storeOpened is told the store directory and key file openStore uses.
 	storeOpened func(dir, key string)
 	onShow      func()
+	// latency replaces xrayrun.Latency.
+	latency func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
 }
 
 func (o *Options) defaults() {
@@ -157,7 +162,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 	l := log.New(opts.Log, "zatvord: ", log.LstdFlags|log.Lmsgprefix)
-	d := &daemon{opts: opts, logf: l.Printf}
+	d := &daemon{opts: opts, logf: l.Printf, quit: make(chan struct{})}
 
 	name := opts.hooks.lockName
 	if name == "" {
@@ -200,6 +205,15 @@ type daemon struct {
 	opts    Options
 	logf    func(string, ...any)
 	apiAddr string // the address of the last API start; run goroutine only
+
+	quit     chan struct{} // closed by POST /v1/quit
+	quitOnce sync.Once
+}
+
+// requestQuit asks run to shut down and return nil, as when its ctx ends.
+func (d *daemon) requestQuit() {
+	d.logf("quit requested through the API")
+	d.quitOnce.Do(func() { close(d.quit) })
 }
 
 func (d *daemon) run(ctx context.Context) error {
@@ -237,6 +251,7 @@ func (d *daemon) run(ctx context.Context) error {
 	b := newBackend(d, settingsPath, st, stateFile, sys, gs)
 	b.ensurePorts()
 
+	country, loadCountry := ipcountry.Deferred(filepath.Join(o.BundledGeo, assets.V2flyGeoIP))
 	ed := engine.Deps{
 		XrayPath:     o.XrayPath,
 		Assets:       assets.New(o.BundledGeo, filepath.Join(o.Dirs.Geo, "cache"), filepath.Join(o.Dirs.Geo, "sets")),
@@ -247,6 +262,8 @@ func (d *daemon) run(ctx context.Context) error {
 		Clock:        o.Clock,
 		Options:      b.buildOptions,
 		Safe:         o.Mode == safemode.Safe,
+		Country:      country,
+		LoadCountry:  loadCountry,
 	}
 	if len(o.CheckServices) > 0 {
 		ed.CheckServices = append([]string(nil), o.CheckServices...)
@@ -271,7 +288,17 @@ func (d *daemon) run(ctx context.Context) error {
 
 	pumpCtx, stopPump := context.WithCancel(context.Background())
 	pumpDone := make(chan struct{})
-	go func() { defer close(pumpDone); b.pump(pumpCtx) }()
+	smp := &sampler{
+		clock: o.Clock, subs: b.fan.count, wake: b.fan.wake, state: b.eng.State, tags: b.eng.ProxyTags,
+		query: queryXray, publish: b.fan.publish, logf: d.logf,
+	}
+	go func() {
+		defer close(pumpDone)
+		var wg sync.WaitGroup
+		wg.Go(func() { b.pump(pumpCtx) })
+		wg.Go(func() { smp.run(pumpCtx) })
+		wg.Wait()
+	}()
 
 	if b.settings().DevTools {
 		if _, err := b.setDevTools(true); err != nil {
@@ -304,6 +331,9 @@ func (d *daemon) run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			exit()
+			return nil
+		case <-d.quit:
 			exit()
 			return nil
 		case <-o.Clock.After(discoveryCheck):

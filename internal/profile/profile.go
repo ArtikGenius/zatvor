@@ -63,8 +63,21 @@ type Subscription struct {
 	SendDevice         bool
 	Info               subhdr.Info
 	ProviderRouting    *happ.Profile
-	LastGood           time.Time
-	Profiles           []Profile
+	// HappRouting is a Happ routing profile the user imported for this
+	// subscription; it differs from ProviderRouting, which comes from the
+	// provider's header.
+	HappRouting *happ.Profile
+	// Routing is the user's routing choice for the whole subscription; nil
+	// means the defaults of Apply.
+	Routing *Source
+	// HappHint: the provider looks Happ-oriented and our UA is not a Happ
+	// one; set by Apply, cleared when the UA is edited.
+	HappHint bool
+	// Manual marks the one subscription of pasted links and JSON configs:
+	// it has no URL and is never fetched.
+	Manual   bool
+	LastGood time.Time
+	Profiles []Profile
 }
 
 // URLHost reduces a subscription URL (or a URL already reduced to its host)

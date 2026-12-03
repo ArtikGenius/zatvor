@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,6 +53,16 @@ Commands:
   check [--json]               run a fresh tunnel check through the connected tunnel
   diag -o FILE.zip [--force]   save the diagnostics bundle (secrets redacted); --force
                                replaces an existing FILE.zip
+  profiles [--json]            list the profiles: id, name, protocol, subscription
+  add                          add a subscription link, server link, Xray JSON or Happ rules:
+                               reads them from standard input (never from the command line,
+                               so they stay out of the shell history)
+  connect <id>                 connect the profile with this id (see profiles)
+  disconnect                   disconnect and restore the system proxy
+  quit                         stop the daemon: disconnect, restore, exit
+  uninstall-cleanup            for the uninstaller: stop the daemon and wait until it is gone
+                               (it restores the system proxy), or, with no daemon running,
+                               run "zatvord --revert-only" from this directory
 
 Every command takes --data-dir DIR: the daemon's data directory (default:
 the per-user data directory of this OS, as for zatvord).
@@ -62,16 +73,21 @@ Exit codes of check:
   2  unknown: the check could not decide or could not run; also a usage error
   3  the daemon is not running
 
-Exit codes of status and diag:
+Exit codes of status, diag, profiles, add, connect, disconnect and quit:
   0  done
-  1  the command failed
+  1  the command failed (an error of the daemon is printed with its code)
   2  a usage error
   3  the daemon is not running
 `
 
-func main() { os.Exit(run(os.Args[1:], os.Getenv, os.Stdout, os.Stderr)) }
+func main() { os.Exit(runWith(os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)) }
 
+// run is runWith without a stdin.
 func run(args []string, env func(string) string, stdout, stderr io.Writer) int {
+	return runWith(args, env, strings.NewReader(""), stdout, stderr)
+}
+
+func runWith(args []string, env func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return exitUnknown
@@ -86,6 +102,18 @@ func run(args []string, env func(string) string, stdout, stderr io.Writer) int {
 		return cmdCheck(args[1:], env, stdout, stderr)
 	case "diag":
 		return cmdDiag(args[1:], env, stdout, stderr)
+	case "profiles":
+		return cmdProfiles(args[1:], env, stdout, stderr)
+	case "add":
+		return cmdAdd(args[1:], env, stdin, stdout, stderr)
+	case "connect":
+		return cmdConnect(args[1:], env, stdout, stderr)
+	case "disconnect":
+		return cmdDisconnect(args[1:], env, stdout, stderr)
+	case "quit":
+		return cmdQuit(args[1:], env, stdout, stderr)
+	case "uninstall-cleanup":
+		return cmdUninstallCleanup(args[1:], env, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "zatvor: unknown command %q\n\n%s", args[0], usage)
 	return exitUnknown
@@ -100,31 +128,46 @@ var errNotRunning = errors.New("the daemon is not running")
 // commonFlags parses the flags of one command. --data-dir is shared; add
 // registers the command's own flags.
 func commonFlags(name string, args []string, env func(string) string, stderr io.Writer, add func(*flag.FlagSet)) (appdir.Dirs, error) {
+	dirs, rest, err := commonFlagsArgs(name, args, env, stderr, add)
+	if err == nil && len(rest) > 0 {
+		fmt.Fprintf(stderr, "zatvor %s: unexpected argument %q\n", name, rest[0])
+		return appdir.Dirs{}, errUsage
+	}
+	return dirs, err
+}
+
+// commonFlagsArgs is commonFlags for a command that takes arguments: they
+// are returned, and flags may stand before, between and after them.
+func commonFlagsArgs(name string, args []string, env func(string) string, stderr io.Writer, add func(*flag.FlagSet)) (appdir.Dirs, []string, error) {
 	fs := flag.NewFlagSet("zatvor "+name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dataDir := fs.String("data-dir", "", "the daemon's data directory (default: the per-user directory of this OS)")
 	add(fs)
-	if err := fs.Parse(args); err != nil {
-		return appdir.Dirs{}, errUsage
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "zatvor %s: unexpected argument %q\n", name, fs.Arg(0))
-		return appdir.Dirs{}, errUsage
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return appdir.Dirs{}, nil, errUsage
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		rest = append(rest, fs.Arg(0))
+		args = fs.Args()[1:]
 	}
 	base := *dataDir
 	if base != "" {
 		if err := appdir.ValidateDataDir(base, appdir.Home(env)); err != nil {
 			fmt.Fprintf(stderr, "zatvor %s: --data-dir: %v\n", name, err)
-			return appdir.Dirs{}, errUsage
+			return appdir.Dirs{}, nil, errUsage
 		}
 	} else {
 		var err error
 		if base, err = appdir.Default(env); err != nil {
-			return appdir.Dirs{}, err
+			return appdir.Dirs{}, nil, err
 		}
 	}
 	// Layout only: a client never creates or changes the data directory.
-	return appdir.Layout(base), nil
+	return appdir.Layout(base), rest, nil
 }
 
 // ---- the API client ----
@@ -170,14 +213,30 @@ func connect(dirs appdir.Dirs, timeout time.Duration) (*client, error) {
 	}, nil
 }
 
-// do sends one request and returns the body of a 200 answer with its
+// do sends one request and returns the body of a 200 or 202 answer with its
 // Content-Type. A port that refuses the connection, or answers 403 (our
 // token is not the one of whoever listens there now), means the daemon is
 // not running; another non-200 answer is an *apiError.
 func (c *client) do(method, path string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(context.Background(), method, c.base+path, nil)
+	return c.doBody(method, path, nil)
+}
+
+// doBody is do with a JSON request body (nil: none).
+func (c *client) doBody(method, path string, body any) ([]byte, string, error) {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, "", err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, c.base+path, rd)
 	if err != nil {
 		return nil, "", err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	// The URL sets Host to exactly 127.0.0.1:<port>, as the API requires.
 	req.Header.Set("Authorization", "Bearer "+c.token)
@@ -190,34 +249,37 @@ func (c *client) do(method, path string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("the daemon did not answer: %w", errors.Unwrap(err))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	out, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		return nil, "", fmt.Errorf("reading the daemon's answer: %w", err)
 	}
-	if int64(len(body)) > maxResponse {
+	if int64(len(out)) > maxResponse {
 		return nil, "", fmt.Errorf("the daemon's answer is larger than %d bytes", maxResponse)
 	}
 	ct := resp.Header.Get("Content-Type")
-	if resp.StatusCode == http.StatusOK {
-		return body, ct, nil
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		return out, ct, nil
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		return nil, "", errNotRunning
 	}
 	ae := &apiError{Status: resp.StatusCode}
-	if !strings.HasPrefix(ct, "application/json") || json.Unmarshal(body, ae) != nil || ae.Code == "" {
+	if !strings.HasPrefix(ct, "application/json") || json.Unmarshal(out, ae) != nil || ae.Code == "" {
 		ae.Code, ae.Message = fmt.Sprintf("http_%d", resp.StatusCode), "unexpected answer from the daemon"
 	}
 	return nil, "", ae
 }
 
 // getJSON decodes the JSON answer of method path into v.
-func (c *client) getJSON(method, path string, v any) error {
-	body, ct, err := c.do(method, path)
+func (c *client) getJSON(method, path string, v any) error { return c.callJSON(method, path, nil, v) }
+
+// callJSON sends body (nil: none) and decodes the JSON answer into v.
+func (c *client) callJSON(method, path string, body, v any) error {
+	out, ct, err := c.doBody(method, path, body)
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(ct, "application/json") || json.Unmarshal(body, v) != nil {
+	if !strings.HasPrefix(ct, "application/json") || json.Unmarshal(out, v) != nil {
 		return errors.New("unexpected answer from the daemon")
 	}
 	return nil

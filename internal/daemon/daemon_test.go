@@ -32,6 +32,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
 	"github.com/ArtikGenius/zatvor/internal/link"
+	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/rotlog"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
@@ -616,7 +617,9 @@ func TestPutSettingsValidates(t *testing.T) {
 	base := cur()
 	for name, edit := range map[string]func(*settings.Settings){
 		"version 0":       func(s *settings.Settings) { s.Version = 0 },
-		"version 2":       func(s *settings.Settings) { s.Version = 2 },
+		"version 3":       func(s *settings.Settings) { s.Version = 3 },
+		"bad theme":       func(s *settings.Settings) { s.UI.Theme = "neon" },
+		"bad lang":        func(s *settings.Settings) { s.UI.Lang = "de" },
 		"duplicate ports": func(s *settings.Settings) { s.Ports.Probe = s.Ports.Mixed },
 		"port too big":    func(s *settings.Settings) { s.Ports.Mixed = 70000 },
 		"bad log level":   func(s *settings.Settings) { s.LogLevel = "loud" },
@@ -642,6 +645,20 @@ func TestPutSettingsValidates(t *testing.T) {
 	}
 	if got := cur(); got.Ports != base.Ports || !got.UpdateOnStart {
 		t.Fatalf("saved %+v, want the current ports and UpdateOnStart", got)
+	}
+
+	// The UI choices survive a PUT and a reload; a v1 PUT is refused.
+	s = cur()
+	s.StartAtLogin, s.UI.Theme = false, "dark"
+	if st, body := run.call("PUT", "/v1/settings", s); st != 200 {
+		t.Fatalf("PUT: %d %s", st, body)
+	}
+	if got := cur(); got.Version != 2 || got.StartAtLogin || got.UI.Theme != "dark" {
+		t.Fatalf("reloaded %+v", got)
+	}
+	s.Version = 1
+	if st, _ := run.call("PUT", "/v1/settings", s); st != http.StatusBadRequest {
+		t.Fatalf("v1 PUT: %d, want 400", st)
 	}
 }
 
@@ -1247,5 +1264,174 @@ func TestDevToolsInboundWithoutAIRule(t *testing.T) {
 				t.Fatalf("AI-domain rule present = %v with dev tools %v", aiRule, on)
 			}
 		})
+	}
+}
+
+// ---- quit, show, latency ----
+
+func TestQuitRevertsAndExits(t *testing.T) {
+	r := newRig(t)
+	id := r.seed()
+	user := sysapi.ProxyState{AutoDetect: true}
+	fp := &fakeProxy{lan: user}
+	r.opts.hooks.sysProxy = fp
+	run := r.start()
+	run.connect(id)
+	if got := fp.LAN(); !got.Enabled {
+		t.Fatalf("LAN while connected = %+v, want ours", got)
+	}
+	if st, body := run.call("POST", "/v1/quit", nil); st != 202 {
+		t.Fatalf("quit = %d %s, want 202", st, body)
+	}
+	select {
+	case err := <-run.done:
+		run.done <- err // for the cleanup
+		if err != nil {
+			t.Fatalf("Run = %v, want nil (exit 0)", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the daemon did not exit after quit")
+	}
+	if got := fp.LAN(); got.Enabled || !got.AutoDetect {
+		t.Fatalf("LAN after quit = %+v, want the user's %+v", got, user)
+	}
+	if p := pending(t, filepath.Join(r.dirs.Journal, "safe")); len(p) != 0 {
+		t.Fatalf("pending after quit = %+v, want none", p)
+	}
+	for _, f := range []string{api.DiscoveryFile, api.TokenFile} {
+		if _, err := os.Stat(filepath.Join(r.dirs.Run, f)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s after quit: %v", f, err)
+		}
+	}
+}
+
+func TestShowEvent(t *testing.T) {
+	r := newRig(t)
+	run := r.start()
+	tok, err := api.ReadToken(r.dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+run.addr+"/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	next := func() string {
+		for sc.Scan() {
+			if l := sc.Text(); strings.HasPrefix(l, "event: ") {
+				return strings.TrimPrefix(l, "event: ")
+			}
+		}
+		t.Fatalf("stream ended: %v", sc.Err())
+		return ""
+	}
+	if got := next(); got != "state" {
+		t.Fatalf("first event %q, want state", got)
+	}
+	if st, body := run.call("POST", "/v1/show", nil); st != 200 {
+		t.Fatalf("show = %d %s", st, body)
+	}
+	if got := next(); got != "show" {
+		t.Fatalf("event %q, want show", got)
+	}
+}
+
+func TestLatencyUnknownID(t *testing.T) {
+	r := newRig(t)
+	r.seed()
+	r.opts.hooks.latency = func(context.Context, string, string, []*ojson.Object, string, time.Duration) []xrayrun.LatencyResult {
+		t.Error("nothing may be measured for an unknown ID")
+		return nil
+	}
+	run := r.start()
+	st, body := run.call("POST", "/v1/latency", map[string]any{"ids": []string{"prof-1", "nope"}})
+	if st != 404 || !strings.Contains(string(body), `"not_found"`) {
+		t.Fatalf("latency = %d %s, want 404 not_found", st, body)
+	}
+}
+
+func TestLatencyBusy(t *testing.T) {
+	r := newRig(t)
+	r.seed()
+	entered, release := make(chan struct{}), make(chan struct{})
+	r.opts.hooks.latency = func(_ context.Context, _, _ string, outs []*ojson.Object, _ string, _ time.Duration) []xrayrun.LatencyResult {
+		close(entered)
+		<-release
+		return make([]xrayrun.LatencyResult, len(outs))
+	}
+	run := r.start()
+	first := make(chan int, 1)
+	go func() {
+		st, _ := run.call("POST", "/v1/latency", nil)
+		first <- st
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first latency test never started")
+	}
+	st, body := run.call("POST", "/v1/latency", nil)
+	if st != 409 || !strings.Contains(string(body), `"busy"`) {
+		t.Fatalf("second latency = %d %s, want 409 busy", st, body)
+	}
+	close(release)
+	if st := <-first; st != 200 {
+		t.Fatalf("first latency = %d, want 200", st)
+	}
+}
+
+func TestLatencyResults(t *testing.T) {
+	r := newRig(t)
+	id := r.seed()
+	var calls int
+	var gotOuts []*ojson.Object
+	var mu sync.Mutex
+	rtt, lerr := 120*time.Millisecond, error(nil)
+	r.opts.hooks.latency = func(_ context.Context, xray, assetDir string, outs []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		gotOuts = outs
+		res := make([]xrayrun.LatencyResult, len(outs))
+		for i := range res {
+			res[i].RTT, res[i].Err = rtt, lerr
+		}
+		return res
+	}
+	run := r.start()
+	var out struct {
+		Results []api.LatencyResult `json:"results"`
+	}
+	st, body := run.call("POST", "/v1/latency", map[string]any{"ids": []string{id}})
+	if err := json.Unmarshal(body, &out); st != 200 || err != nil || len(out.Results) != 1 ||
+		out.Results[0].ID != id || out.Results[0].MS == nil || *out.Results[0].MS != 120 || out.Results[0].Code != "" {
+		t.Fatalf("latency = %d %s (%v)", st, body, err)
+	}
+	mu.Lock()
+	if calls != 1 || len(gotOuts) != 1 {
+		t.Fatalf("hook calls %d with %d outbounds, want one run with one outbound", calls, len(gotOuts))
+	}
+	if p, _ := gotOuts[0].Get("protocol"); p != "vless" {
+		t.Fatalf("outbound protocol %v, want the profile's own vless outbound", p)
+	}
+	mu.Unlock()
+	if bytes.Contains(body, []byte("reality.example.com")) {
+		t.Fatalf("the answer names the server: %s", body)
+	}
+
+	mu.Lock()
+	lerr = errors.New("probe failed")
+	mu.Unlock()
+	st, body = run.call("POST", "/v1/latency", nil)
+	out.Results = nil
+	if err := json.Unmarshal(body, &out); st != 200 || err != nil || len(out.Results) != 1 ||
+		out.Results[0].MS != nil || out.Results[0].Code != api.CodeLatencyFailed {
+		t.Fatalf("failed latency = %d %s (%v)", st, body, err)
 	}
 }

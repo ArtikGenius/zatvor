@@ -294,7 +294,7 @@ func (e *Engine) switchGeo(s *session, fetchErr error) (retry, again bool) {
 		e.warn(&Error{Code: WarnGeoSwitchFailed, Message: "the tunnel was down when the geo files arrived; staying on the bundled set"})
 		return false, false
 	}
-	cfg, _, err := gen.Build(s.in)
+	cfg, rep, err := gen.Build(s.in)
 	if err != nil {
 		e.warn(profileError(WarnGeoSwitchFailed, "cannot build the profile's config", err, s.prof))
 		return false, false
@@ -327,6 +327,7 @@ func (e *Engine) switchGeo(s *session, fetchErr error) (retry, again bool) {
 	} else {
 		s.adopt(r)
 		s.cfg, s.dir, s.bootstrap = cfg, dir, false
+		e.setProxyTags(s, rep.ProxyOutbounds)
 		e.update(func(st *State) { st.Check, st.GeoBootstrap = res, false })
 		return false, false
 	}

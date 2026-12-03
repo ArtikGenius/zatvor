@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/devtools"
@@ -32,6 +33,8 @@ const (
 	CodeShuttingDown = "shutting_down"
 )
 
+// CodeBusy, CodeLatencyFailed and CodeLatencyTimeout are in codes.go.
+
 // Error is an API error with a stable code and an English developer
 // message. A Backend returns it for failures that have no domain error, such
 // as an unknown profile ID (CodeNotFound).
@@ -48,14 +51,17 @@ type errorJSON struct {
 // Status codes by error code. Codes not listed are 422: the request was
 // understood but the operation failed.
 var codeStatus = map[string]int{
-	CodeForbidden:         http.StatusForbidden,
-	CodeBadRequest:        http.StatusBadRequest,
-	CodeNotFound:          http.StatusNotFound,
-	CodeBodyTooLarge:      http.StatusRequestEntityTooLarge,
-	CodeSettingsEmpty:     http.StatusBadRequest,
-	CodeInternal:          http.StatusInternalServerError,
-	CodeShuttingDown:      http.StatusServiceUnavailable,
-	subsvc.CodeInvalidURL: http.StatusBadRequest,
+	CodeForbidden:                       http.StatusForbidden,
+	CodeBadRequest:                      http.StatusBadRequest,
+	CodeNotFound:                        http.StatusNotFound,
+	CodeBodyTooLarge:                    http.StatusRequestEntityTooLarge,
+	CodeSettingsEmpty:                   http.StatusBadRequest,
+	CodeInternal:                        http.StatusInternalServerError,
+	CodeShuttingDown:                    http.StatusServiceUnavailable,
+	CodeBusy:                            http.StatusConflict,
+	subsvc.CodeInvalidURL:               http.StatusBadRequest,
+	subsvc.CodeRoutingNeedsSubscription: http.StatusBadRequest,
+	subsvc.CodeManualSubscription:       http.StatusConflict,
 	// subsvc.CodeNotFound is "not_found" as well.
 	engine.CodeProxyConflict:    http.StatusConflict,
 	engine.CodeNoConflict:       http.StatusConflict,
@@ -190,18 +196,25 @@ func allowed(r *http.Request, host string, want []byte) bool {
 // routes registers every /v1 endpoint.
 func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/status", s.status)
+	mux.HandleFunc("GET /v1/info", s.info)
 	mux.HandleFunc("GET /v1/events", s.events)
 	mux.HandleFunc("GET /v1/profiles", s.profiles)
 	mux.HandleFunc("POST /v1/connect", s.connect)
 	mux.HandleFunc("POST /v1/disconnect", s.disconnect)
 	mux.HandleFunc("GET /v1/subscriptions", s.subscriptions)
 	mux.HandleFunc("POST /v1/subscriptions", s.addSubscription)
+	mux.HandleFunc("POST /v1/import", s.importText)
 	mux.HandleFunc("POST /v1/subscriptions/{id}/update", s.updateSubscription)
 	mux.HandleFunc("DELETE /v1/subscriptions/{id}", s.removeSubscription)
+	mux.HandleFunc("PATCH /v1/subscriptions/{id}", s.editSubscription)
+	mux.HandleFunc("GET /v1/settings", s.getSettings)
 	mux.HandleFunc("PUT /v1/settings", s.putSettings)
+	mux.HandleFunc("GET /v1/devtools", s.getDevtools)
 	mux.HandleFunc("POST /v1/devtools", s.devtools)
 	mux.HandleFunc("POST /v1/proxy/resolve-conflict", s.resolveConflict)
 	mux.HandleFunc("POST /v1/show", s.show)
+	mux.HandleFunc("POST /v1/latency", s.latency)
+	mux.HandleFunc("POST /v1/quit", s.quit)
 	mux.HandleFunc("POST /v1/check", s.check)
 	mux.HandleFunc("GET /v1/diag", s.diag)
 }
@@ -209,6 +222,26 @@ func (s *Server) routes(mux *http.ServeMux) {
 var okJSON = struct {
 	OK bool `json:"ok"`
 }{true}
+
+// Info is GET /v1/info: facts the UI shows and the User-Agent preset strings
+// (the UI cannot build them: version and OS are the daemon's).
+type Info struct {
+	Version     string    `json:"version"`
+	OS          string    `json:"os"`
+	XrayVersion string    `json:"xrayVersion"`
+	UAPresets   UAPresets `json:"uaPresets"`
+}
+
+// UAPresets are the three User-Agent presets of a subscription.
+type UAPresets struct {
+	Zatvor         string `json:"zatvor"`
+	HappCompatible string `json:"happCompatible"`
+	Happ           string `json:"happ"`
+}
+
+func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Info())
+}
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.b.Status())
@@ -306,6 +339,33 @@ func (s *Server) addSubscription(w http.ResponseWriter, r *http.Request) {
 	}{subscriptionInfo(sub), diffOf(diff)})
 }
 
+// importText: POST /v1/import. The text holds secrets and is never echoed.
+func (s *Server) importText(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text         string `json:"text"`
+		UA           string `json:"ua"`
+		Subscription string `json:"subscription"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		writeError(w, badRequest("text is required"))
+		return
+	}
+	res, err := s.b.ImportText(opContext(r), req.Text, subsvc.ImportOptions{UA: req.UA, Subscription: req.Subscription})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Kind         string           `json:"kind"`
+		Subscription SubscriptionInfo `json:"subscription"`
+		Diff         diffJSON         `json:"diff"`
+	}{res.Kind, subscriptionInfo(res.Subscription), diffOf(res.Diff)})
+}
+
 func (s *Server) updateSubscription(w http.ResponseWriter, r *http.Request) {
 	diff, err := s.b.UpdateSubscription(opContext(r), r.PathValue("id"))
 	if err != nil {
@@ -325,6 +385,68 @@ func (s *Server) removeSubscription(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, okJSON)
 }
 
+func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Settings())
+}
+
+// editSubscription: PATCH /v1/subscriptions/{id}. Unknown fields, the URL
+// included, are refused.
+func (s *Server) editSubscription(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UA         *string `json:"ua"`
+		SendDevice *bool   `json:"sendDevice"`
+		Routing    *struct {
+			Kind   string `json:"kind"`
+			Preset string `json:"preset"`
+		} `json:"routing"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		var mb *http.MaxBytesError
+		if errors.As(err, &mb) {
+			writeError(w, err)
+		} else {
+			writeError(w, badRequest("body is not a valid subscription edit"))
+		}
+		return
+	}
+	if dec.More() {
+		writeError(w, badRequest("more than one JSON value in the body"))
+		return
+	}
+	e := subsvc.EditRequest{UA: req.UA, SendDevice: req.SendDevice}
+	if rt := req.Routing; rt != nil {
+		src := profile.Source{Kind: profile.SourceKind(rt.Kind), Preset: profile.Preset(rt.Preset)}
+		switch src.Kind {
+		case profile.SourceProvider, profile.SourceHapp:
+			if rt.Preset != "" {
+				writeError(w, badRequest("routing.preset is only for kind preset"))
+				return
+			}
+		case profile.SourcePreset:
+			switch src.Preset {
+			case profile.PresetAllProxy, profile.PresetAllExceptRU, profile.PresetSelectedOnly:
+			default:
+				writeError(w, badRequest("routing.preset must be all-proxy, all-except-ru or selected-only"))
+				return
+			}
+		default:
+			writeError(w, badRequest("routing.kind must be provider, preset or happ"))
+			return
+		}
+		e.Routing = &src
+	}
+	sub, err := s.b.EditSubscription(r.PathValue("id"), e)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Subscription SubscriptionInfo `json:"subscription"`
+	}{subscriptionInfo(sub)})
+}
+
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req settings.Settings
 	if err := decode(r, &req); err != nil {
@@ -337,6 +459,19 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, saved)
+}
+
+// getDevtools: GET /v1/devtools. Read-only: the on/off choice and the targets'
+// current state, with no file written.
+func (s *Server) getDevtools(w http.ResponseWriter, _ *http.Request) {
+	on, targets := s.b.DevTools()
+	if targets == nil {
+		targets = []devtools.Target{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		On      bool              `json:"on"`
+		Targets []devtools.Target `json:"targets"`
+	}{on, targets})
 }
 
 func (s *Server) devtools(w http.ResponseWriter, r *http.Request) {
@@ -367,6 +502,47 @@ func (s *Server) devtools(w http.ResponseWriter, r *http.Request) {
 func (s *Server) show(w http.ResponseWriter, _ *http.Request) {
 	s.b.Show()
 	writeJSON(w, http.StatusOK, okJSON)
+}
+
+// LatencyResult is the outcome for one profile: the time to the response
+// headers in milliseconds, or a code.
+type LatencyResult struct {
+	ID   string `json:"id"`
+	MS   *int   `json:"ms,omitempty"`
+	Code string `json:"code,omitempty"`
+}
+
+// latency: POST /v1/latency {"ids"?: [...]}; no ids means every profile. The
+// body may be empty.
+func (s *Server) latency(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	res, err := s.b.Latency(opContext(r), req.IDs)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if res == nil {
+		res = []LatencyResult{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Results []LatencyResult `json:"results"`
+	}{res})
+}
+
+// quit answers 202 first; only then does it ask the daemon to stop, which
+// disconnects, reverts its journal and exits.
+func (s *Server) quit(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusAccepted, okJSON)
+	_ = http.NewResponseController(w).Flush()
+	s.b.Quit()
 }
 
 // check answers with the engine.CheckResult of a fresh tunnel check.
@@ -425,21 +601,36 @@ func profileInfo(p profile.Profile) ProfileInfo {
 // SubscriptionInfo is a subscription as the API lists it: the URL reduced to
 // its host, no profiles (only their count), no provider links.
 type SubscriptionInfo struct {
-	ID               string     `json:"id"`
-	Host             string     `json:"host"`
-	Title            string     `json:"title"`
-	UA               string     `json:"ua"`
-	SendDevice       bool       `json:"sendDevice"`
-	Upload           int64      `json:"upload"`
-	Download         int64      `json:"download"`
-	Total            int64      `json:"total"`
-	Expire           *time.Time `json:"expire,omitempty"`
-	UpdateInterval   int64      `json:"updateIntervalSec"`
-	Announce         string     `json:"announce,omitempty"`
-	HWIDNotSupported bool       `json:"hwidNotSupported"`
-	HWIDLimitReached bool       `json:"hwidLimitReached"`
-	LastGood         *time.Time `json:"lastGood,omitempty"`
-	Profiles         int        `json:"profiles"`
+	ID               string      `json:"id"`
+	Host             string      `json:"host"`
+	Title            string      `json:"title"`
+	UA               string      `json:"ua"`
+	SendDevice       bool        `json:"sendDevice"`
+	Upload           int64       `json:"upload"`
+	Download         int64       `json:"download"`
+	Total            int64       `json:"total"`
+	Expire           *time.Time  `json:"expire,omitempty"`
+	UpdateInterval   int64       `json:"updateIntervalSec"`
+	Announce         string      `json:"announce,omitempty"`
+	HWIDNotSupported bool        `json:"hwidNotSupported"`
+	HWIDLimitReached bool        `json:"hwidLimitReached"`
+	LastGood         *time.Time  `json:"lastGood,omitempty"`
+	Profiles         int         `json:"profiles"`
+	HappHint         bool        `json:"happHint"`
+	Manual           bool        `json:"manual"`
+	Routing          RoutingInfo `json:"routing"`
+	// HasProviderRouting: the provider sent routing rules; HasHappRouting: the user imported a Happ routing profile.
+	HasProviderRouting bool `json:"hasProviderRouting"`
+	HasHappRouting     bool `json:"hasHappRouting"`
+	// SupportURL is the provider's support-url header (a link, not a secret).
+	SupportURL string `json:"supportUrl,omitempty"`
+}
+
+// RoutingInfo is a subscription's routing choice. Preset is set for kind
+// "preset" only.
+type RoutingInfo struct {
+	Kind   string `json:"kind"`
+	Preset string `json:"preset,omitempty"`
 }
 
 func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
@@ -448,7 +639,16 @@ func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
 		Upload: s.Info.Upload, Download: s.Info.Download, Total: s.Info.Total,
 		UpdateInterval: int64(s.Info.UpdateInterval / time.Second), Announce: s.Info.Announce,
 		HWIDNotSupported: s.Info.HWIDNotSupported, HWIDLimitReached: s.Info.HWIDLimitReached,
-		Profiles: len(s.Profiles),
+		Profiles: len(s.Profiles), HappHint: s.HappHint, Manual: s.Manual, SupportURL: s.Info.SupportURL,
+		HasProviderRouting: s.ProviderRouting != nil, HasHappRouting: s.HappRouting != nil,
+	}
+	switch {
+	case s.Routing != nil:
+		si.Routing = RoutingInfo{string(s.Routing.Kind), string(s.Routing.Preset)}
+	case s.ProviderRouting != nil:
+		si.Routing = RoutingInfo{Kind: string(profile.SourceProvider)}
+	default:
+		si.Routing = RoutingInfo{string(profile.SourcePreset), string(profile.PresetAllProxy)}
 	}
 	if !s.Info.Expire.IsZero() {
 		t := s.Info.Expire

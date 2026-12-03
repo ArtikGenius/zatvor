@@ -8,7 +8,7 @@ One file per decision: context, options, decision, consequences. Numbers are nev
 | [0002](0002-xray-separate-process.md) | Official Xray binary as a supervised child process | accepted |
 | [0003](0003-tun-front.md) | TUN front: Xray's own `tun` inbound (A); sing-tun (B) kept as fallback | accepted |
 | [0004](0004-safe-mode-and-test-guard.md) | Safe mode by default, recorder, test process guard | accepted |
-| [0005](0005-ui-framework.md) | UI framework: Tauri 2 | accepted, macOS check pending |
+| [0005](0005-ui-framework.md) | UI framework: Tauri 2 | accepted, Mac check done 2026-11-22 |
 | [0006](0006-installer-and-install-script.md) | Windows installer WiX v5 / MSI, signed install scripts | accepted |
 | [0007](0007-xray-pin-and-geo-merge.md) | Xray pin v26.11.9, verified fetch, roscomvpn-wins geo merge | accepted |
 | [0008](0008-hwid-algorithm.md) | HWID algorithm, frozen forever | accepted, frozen |
@@ -17,3 +17,4 @@ One file per decision: context, options, decision, consequences. Numbers are nev
 | [0011](0011-store-format-and-backup.md) | Encrypted store format and one-generation backup | accepted |
 | [0012](0012-journal-and-revert.md) | Journal and revert semantics: write ahead, revert only what is still ours | accepted |
 | [0013](0013-devtool-routing-targets.md) | Dev-tool routing targets, projection, wrappers, state file | accepted |
+| [0014](0014-ui-process-model.md) | UI process model: Rust core is the only API client, HTTP only, autostart, quit | accepted |

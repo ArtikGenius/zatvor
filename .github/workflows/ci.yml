@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.97.0"
+  NODE_VERSION: "22"
+
 jobs:
   test:
     strategy:
@@ -91,6 +95,185 @@ jobs:
       # system proxy (HKCU), so their test binaries must not overlap.
       - run: go test -tags systemtest -p 1 -v ${{ matrix.pkgs }}
 
+  package-windows:
+    # The MSI (live build) and the portable safe-only zip, then
+    # installer/test-msi.ps1: install, upgrade, a live daemon through the
+    # local test server, uninstall. Installing happens only here, on a
+    # disposable runner (the script refuses off GitHub Actions).
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      WIX_VERSION: "5.0.2"
+      DOTNET_ROLL_FORWARD: Major # wix 5 targets net6; the runner has newer runtimes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: third_party/geo/files
+          key: geo-${{ hashFiles('third_party/geo/pin.json') }}
+      - name: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.1.0-dev.${GITHUB_RUN_NUMBER}"; fi
+          echo "ZATVOR_VERSION=$v" >> "$GITHUB_ENV"
+      - run: go run ./tools/geofetch -dest third_party/geo/files
+      - run: go run ./tools/xrayfetch -platform windows-amd64 -dest third_party/xray/bin/windows-amd64
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: WiX ${{ env.WIX_VERSION }}
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" --version
+      - name: build the MSI and the portable zip
+        shell: pwsh
+        run: installer\build.ps1 -Version $env:ZATVOR_VERSION -TestMsiVersions 0.0.1,0.0.2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zatvor-windows
+          path: |
+            dist/zatvor-*.msi
+            dist/zatvor-portable-safe-*.zip
+            dist/SHA256SUMS
+      - name: test server (CI-only, tag systemtest)
+        shell: pwsh
+        run: go build -tags systemtest -o testserver.exe ./tools/testserver
+      - name: test the MSI and the portable zip
+        shell: pwsh
+        timeout-minutes: 20
+        run: >-
+          installer\test-msi.ps1
+          -Msi "dist\zatvor-$env:ZATVOR_VERSION.msi"
+          -OldMsis dist\test\zatvor-0.0.1.msi,dist\test\zatvor-0.0.2.msi
+          -Testserver .\testserver.exe
+          -Xray third_party\xray\bin\windows-amd64\xray.exe
+          -Version $env:ZATVOR_VERSION
+          -Zip "dist\zatvor-portable-safe-$env:ZATVOR_VERSION.zip"
+
+  ui-selftest-windows:
+    # The live UI check (stage 1c, task 11): the MSI built with the cargo
+    # feature `selftest` (this job only; releases never carry it) is installed
+    # on the runner and scripts/ci/ui-selftest.ps1 drives the real UI: working
+    # set while hidden, popup open time measured from outside (pixelwatch),
+    # page styles and network, a connect to the local test server, quit.
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      WIX_VERSION: "5.0.2"
+      DOTNET_ROLL_FORWARD: Major
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: third_party/geo/files
+          key: geo-${{ hashFiles('third_party/geo/pin.json') }}
+      - name: version
+        shell: bash
+        run: echo "ZATVOR_VERSION=0.1.0-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+      - run: go run ./tools/geofetch -dest third_party/geo/files
+      - run: go run ./tools/xrayfetch -platform windows-amd64 -dest third_party/xray/bin/windows-amd64
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+          key: selftest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: WiX ${{ env.WIX_VERSION }}
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: build the selftest MSI (cargo feature selftest)
+        shell: pwsh
+        run: installer\build.ps1 -Version $env:ZATVOR_VERSION -SelfTest
+      - name: test server and pixelwatch (CI-only tools)
+        shell: pwsh
+        run: |
+          go build -tags systemtest -o testserver.exe ./tools/testserver
+          Push-Location proto/ui
+          go build -o ..\..\pixelwatch.exe ./pixelwatch
+          Pop-Location
+      - name: live UI self-test
+        shell: pwsh
+        timeout-minutes: 20
+        run: >-
+          scripts\ci\ui-selftest.ps1
+          -Msi "dist\zatvor-$env:ZATVOR_VERSION.msi"
+          -Testserver .\testserver.exe
+          -Xray third_party\xray\bin\windows-amd64\xray.exe
+          -Pixelwatch .\pixelwatch.exe
+          -Version $env:ZATVOR_VERSION
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-selftest
+          path: ui-selftest-out
+          if-no-files-found: ignore
+
+  build-macos-cli:
+    # Universal zatvord, zatvor and Xray for the home-internet acceptance on
+    # a Mac. The build is live by default, which off Windows resolves to safe.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: third_party/geo/files
+          key: geo-${{ hashFiles('third_party/geo/pin.json') }}
+      - name: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.1.0-dev.${GITHUB_RUN_NUMBER}"; fi
+          echo "ZATVOR_VERSION=$v" >> "$GITHUB_ENV"
+      - run: go run ./tools/geofetch -dest third_party/geo/files
+      - run: go run ./tools/xrayfetch -platform darwin-arm64 -dest third_party/xray/bin/darwin-arm64
+      - run: go run ./tools/xrayfetch -platform darwin-amd64 -dest third_party/xray/bin/darwin-amd64
+      - run: installer/build-macos-cli.sh "$ZATVOR_VERSION" dist
+      - name: smoke test (the arm64 slice runs here)
+        run: |
+          d="dist/zatvor-macos-cli-$ZATVOR_VERSION"
+          for f in zatvord zatvor xray; do echo "$f: $(lipo -archs "$d/$f")"; done
+          test "$("$d/zatvord" --version)" = "$ZATVOR_VERSION"
+          test "$("$d/zatvord" --print-mode)" = "safe (build default)"
+          "$d/xray" version | head -1
+          "$d/zatvor" help | head -3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zatvor-macos-cli
+          path: |
+            dist/zatvor-macos-cli-*.tar.gz
+            dist/SHA256SUMS
+
   secrets:
     runs-on: ubuntu-latest
     steps:
@@ -105,3 +288,65 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go run ./tools/secretscan .
+
+  ui:
+    # The Tauri core (Rust) and the page (Vitest, Playwright). The page makes
+    # no network request: every Playwright test fails on one.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+      - name: Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: npm ci
+        working-directory: ui
+        run: npm ci
+      - name: Build the page (the core embeds ui/dist)
+        working-directory: ui
+        run: npm run build
+      - name: cargo test
+        working-directory: ui/src-tauri
+        run: cargo test
+      - name: cargo clippy
+        working-directory: ui/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: no inline styles (CSP style-src 'self')
+        run: |
+          if grep -rnE 'style=|\.style\.' ui/src; then
+            echo "inline style or element.style write found in ui/src" >&2
+            exit 1
+          fi
+      - name: typecheck
+        working-directory: ui
+        run: npm run typecheck
+      - name: vitest
+        working-directory: ui
+        run: npm test
+      - name: playwright (chromium)
+        working-directory: ui
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ui-playwright-results
+          path: ui/test-results
+          if-no-files-found: ignore

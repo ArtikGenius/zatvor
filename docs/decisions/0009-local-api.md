@@ -1,7 +1,7 @@
 # 0009: Local API
 
 Status: accepted, 2026-11-19 (spec §4.5). Implemented in stage 1b (`internal/api`, `internal/instance`);
-transport settled 2026-11-22: HTTP only in 1b, named pipe reconsidered in 1c.
+transport settled 2026-11-22: HTTP only in 1b; settled again in 1c (2026-12-03): HTTP only, used by the UI from Rust ([0014](0014-ui-process-model.md)).
 
 ## Context
 
@@ -25,9 +25,8 @@ users.
 - JSON bodies; long-poll or SSE for state changes.
 - Used by the UI, the CLI and later the browser extension.
 - Transport, settled for 1b: **HTTP only.** 1b has no UI, and the CLI uses the same HTTP
-  API as everything else, so one transport and one set of checks is tested. A named pipe for the UI and
-  CLI is reconsidered in 1c, when the UI is wired (the Tauri prototype in [0005](0005-ui-framework.md)
-  did not exercise it).
+  API as everything else, so one transport and one set of checks is tested. Settled in 1c: no named pipe. The UI's Rust core is the only client of the UI
+  and talks HTTP; no browser origin is added ([0014](0014-ui-process-model.md)).
 
 ## Implementation (stage 1b)
 
@@ -43,7 +42,7 @@ users.
   port are still ours and the token only if it is still ours (K34).
 - **Checks on every request**, failing with 403 `{"code":"forbidden","message":"forbidden"}` and no
   detail: `Host` equals the exact string `127.0.0.1:<port>`; `Origin` is absent, empty or `null`
-  (1c adds the UI's own origin); `Authorization: Bearer <token>` matches in constant time. A CORS
+  (the UI needs no origin: its Rust core calls the API, [0014](0014-ui-process-model.md)); `Authorization: Bearer <token>` matches in constant time. A CORS
   preflight from a page therefore fails, and no CORS headers are ever sent.
 - **Bodies** are capped at 64 KiB (413 `body_too_large`), must be one JSON value, and every response
   is JSON with `Cache-Control: no-store` and `nosniff`. The one exception is the zip of `GET diag`

@@ -30,6 +30,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
 const (
@@ -69,18 +70,37 @@ type Backend interface {
 	// SubscriptionInfo.
 	Subscriptions() []profile.Subscription
 	AddSubscription(ctx context.Context, rawURL, ua string) (profile.Subscription, profile.Diff, error)
+	// ImportText imports pasted text: a subscription URL, share links, Xray
+	// JSON or a Happ routing profile.
+	ImportText(ctx context.Context, text string, o subsvc.ImportOptions) (subsvc.ImportResult, error)
 	// UpdateSubscription is the user's update button.
 	UpdateSubscription(ctx context.Context, id string) (profile.Diff, error)
 	RemoveSubscription(id string) error
+	// EditSubscription changes a subscription's settings without fetching.
+	EditSubscription(id string, e subsvc.EditRequest) (profile.Subscription, error)
 	// Settings are the current settings; LocalAPIPort is the port Start
 	// tries first.
 	Settings() settings.Settings
 	// PutSettings saves s and returns what was saved.
 	PutSettings(s settings.Settings) (settings.Settings, error)
+	// DevTools reports whether dev-tool routing is on and each target's
+	// current state. It only reads: no file is written.
+	DevTools() (bool, []devtools.Target)
 	// SetDevTools turns developer-tool routing on or off.
 	SetDevTools(on bool) ([]devtools.Target, error)
-	// Show asks the UI to show its window (a second launch, K43).
+	// Show asks the UI to show its window (a second launch, K43, or
+	// POST /v1/show); the daemon sends the "show" event to the subscribers.
 	Show()
+	// Info is the daemon's version, OS, Xray version and the User-Agent
+	// presets, as subsvc would send them. It never fails.
+	Info() Info
+	// Latency measures the profiles with these IDs (none: every profile)
+	// through Xray, one result per profile in order. An unknown ID is an
+	// *Error with CodeNotFound; a test already running is CodeBusy.
+	Latency(ctx context.Context, ids []string) ([]LatencyResult, error)
+	// Quit asks the daemon to stop: disconnect, revert the journal, exit 0.
+	// It returns at once; the API has answered 202 before it is called.
+	Quit()
 	// Check runs a fresh tunnel check (engine.Recheck); not connected is
 	// an *engine.Error with engine.CodeNotConnected.
 	Check(ctx context.Context) (engine.CheckResult, error)

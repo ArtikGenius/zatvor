@@ -67,6 +67,11 @@ const (
 // (the working directory of `go test`).
 var templateDir = filepath.Join("..", "..", "testdata", "e2e")
 
+// SetTemplateDir points the server starters at another directory of
+// config templates, for programs that do not run from this package's
+// directory (tools/testserver).
+func SetTemplateDir(dir string) { templateDir = dir }
+
 // Keys are one run's server secrets.
 type Keys struct {
 	UUID          string

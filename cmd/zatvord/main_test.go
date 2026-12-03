@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -196,6 +198,59 @@ func TestKilledSupervisorStopsChild(t *testing.T) {
 	waitFile(t, disc, false)
 }
 
+// TestSupervisorStopsOnQuit: POST /v1/quit makes the --supervised child exit
+// 0 after its normal shutdown; the supervisor does not restart a clean exit,
+// so the whole zatvord process exits 0 and leaves no discovery file.
+func TestSupervisorStopsOnQuit(t *testing.T) {
+	bin := build(t)
+	data := filepath.Join(t.TempDir(), "zatvor")
+	cmd := exec.Command(bin, "--data-dir", data)
+	cmd.Env = fakeUserEnv(t)
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	dirs := appdir.Dirs{Run: filepath.Join(data, "run")}
+	disc := filepath.Join(dirs.Run, api.DiscoveryFile)
+	waitFile(t, disc, true)
+	d, err := api.ReadDiscovery(dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := api.ReadToken(dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/v1/quit", d.Port), nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := (&http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("quit = %d, want 202", resp.StatusCode)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("zatvord exit: %v\n%s", err, errOut.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("zatvord did not exit after quit")
+	}
+	if _, err := os.Stat(disc); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("api.json left behind after quit")
+	}
+	if strings.Contains(errOut.String(), "crashed") {
+		t.Fatalf("the supervisor saw a crash:\n%s", errOut.String())
+	}
+}
+
 // cleanEnv drops the mode switches so the build default shows.
 func cleanEnv() []string {
 	var env []string
@@ -285,5 +340,95 @@ func TestSupervisorJournalNotOpenedWhileLocked(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(filepath.Join(safe, "journal.jsonl")); !bytes.Equal(after, before) {
 		t.Fatal("the journal of a running daemon was opened")
+	}
+}
+
+// TestRevertOnlyRevertsJournal: --revert-only is the supervisor's revert
+// (same journal, reverters and cleanup), run once without a daemon. It
+// uses the safe mode's recorder, so nothing on this host changes.
+func TestRevertOnlyRevertsJournal(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "zatvor")
+	dirs, err := appdir.Resolve(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin(t, filepath.Join(dirs.Journal, "safe"), "ras:safe-entry")
+	begin(t, filepath.Join(dirs.Journal, "live"), "ras:live-entry")
+	state := filepath.Join(dirs.Run, daemon.StateFileName)
+	if err := os.WriteFile(state, []byte("routes to a dead port"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(k string) string {
+		if k == "HOME" || k == "USERPROFILE" {
+			return t.TempDir()
+		}
+		return ""
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--revert-only", "--safe", "--data-dir", base}, env, nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if p := pending(t, filepath.Join(dirs.Journal, "safe")); len(p) != 0 {
+		t.Fatalf("safe journal still has %d pending entries", len(p))
+	}
+	if p := pending(t, filepath.Join(dirs.Journal, "live")); len(p) != 1 {
+		t.Fatalf("live journal has %d pending entries, want its 1 (R16: only the mode's journal)", len(p))
+	}
+	if b, _ := os.ReadFile(state); len(b) != 0 {
+		t.Fatalf("dev-tool state file not emptied: %q", b)
+	}
+	if !strings.Contains(out.String(), "reverted") {
+		t.Fatalf("stdout = %q, want a summary", out.String())
+	}
+}
+
+// TestRevertOnlyLeavesRunningDaemonAlone: while a daemon holds the instance
+// lock its journal is not opened or reverted.
+func TestRevertOnlyLeavesRunningDaemonAlone(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "zatvor")
+	dirs, err := appdir.Resolve(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin(t, filepath.Join(dirs.Journal, "safe"), "ras:safe-entry")
+	release, held, err := instance.Acquire(instance.Name(dirs))
+	if err != nil || held {
+		t.Fatalf("acquire: held=%v err=%v", held, err)
+	}
+	defer release()
+	var out, errOut bytes.Buffer
+	code := run([]string{"--revert-only", "--safe", "--data-dir", base}, func(string) string { return "" }, nil, &out, &errOut)
+	if code != 3 || !strings.Contains(errOut.String(), "running") {
+		t.Fatalf("exit %d, stderr %q; want 3 and a running-daemon message", code, errOut.String())
+	}
+	if p := pending(t, filepath.Join(dirs.Journal, "safe")); len(p) != 1 {
+		t.Fatalf("a running daemon's journal was reverted (%d pending)", len(p))
+	}
+}
+
+func pending(t *testing.T, dir string) []journal.Entry {
+	t.Helper()
+	j, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := j.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A live revert that the live gate refuses opens nothing and says so with
+// its own exit code (the uninstaller then falls back to the safe revert).
+func TestRevertOnlyLiveRefusedExitCode(t *testing.T) {
+	dirs, err := appdir.Resolve(filepath.Join(t.TempDir(), "zatvor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := daemon.Options{Dirs: dirs, Mode: safemode.Live, Env: func(string) string { return "" }}
+	var out, errOut bytes.Buffer
+	if code := runRevertOnly(opts, &out, &errOut); code != exitLiveRefused {
+		t.Fatalf("exit %d (%s), want %d", code, errOut.String(), exitLiveRefused)
 	}
 }

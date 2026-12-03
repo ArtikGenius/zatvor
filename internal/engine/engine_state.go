@@ -3,9 +3,11 @@ package engine
 import (
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/gen"
 	"github.com/ArtikGenius/zatvor/internal/profile"
@@ -133,12 +135,17 @@ func asConflict(err error) (*sysproxy.ConflictError, bool) {
 
 // State is a snapshot of the engine. Profile is the profile ID.
 type State struct {
-	Phase    Phase       `json:"phase"`
-	Profile  string      `json:"profile,omitempty"`
-	Ports    gen.Ports   `json:"ports"`
-	Check    CheckResult `json:"check"`
-	Err      *Error      `json:"error,omitempty"`
-	Warnings []Error     `json:"warnings,omitempty"`
+	Phase   Phase       `json:"phase"`
+	Profile string      `json:"profile,omitempty"`
+	Ports   gen.Ports   `json:"ports"`
+	Check   CheckResult `json:"check"`
+	// Country is the exit country (ISO 3166, upper case) of Check.IPv4, else
+	// of Check.IPv6; empty when unknown.
+	Country string `json:"country,omitempty"`
+	// Since is when the phase became Connected; nil in every other phase.
+	Since    *time.Time `json:"since,omitempty"`
+	Err      *Error     `json:"error,omitempty"`
+	Warnings []Error    `json:"warnings,omitempty"`
 	// GeoBootstrap: connected on the bundled geo set with everything
 	// through the tunnel while the profile's own geo files download
 	// (spec §16 Q2.10).
@@ -148,6 +155,10 @@ type State struct {
 }
 
 func (s State) clone() State {
+	if s.Since != nil {
+		t := *s.Since
+		s.Since = &t
+	}
 	if s.Err != nil {
 		e := s.Err.clone()
 		s.Err = &e
@@ -206,7 +217,9 @@ func (e *Engine) Events() <-chan State { return e.events }
 func (e *Engine) update(fn func(*State)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	was := e.st.Phase
 	fn(&e.st)
+	e.derive(was)
 	s := e.st.clone()
 	for {
 		select {
@@ -222,3 +235,26 @@ func (e *Engine) update(fn func(*State)) {
 }
 
 func (e *Engine) warn(w *Error) { e.update(func(s *State) { s.warn(w) }) }
+
+// derive sets the fields that follow from the others: Since while Connected
+// (from the moment it was entered) and Country from the tunnel check.
+func (e *Engine) derive(was Phase) {
+	st := &e.st
+	switch {
+	case st.Phase != Connected:
+		st.Since = nil
+	case was != Connected || st.Since == nil:
+		now := e.d.Clock.Now()
+		st.Since = &now
+	}
+	st.Country = ""
+	if e.d.Country == nil {
+		return
+	}
+	for _, s := range []string{st.Check.IPv4, st.Check.IPv6} {
+		if ip, err := netip.ParseAddr(s); err == nil {
+			st.Country = e.d.Country(ip)
+			return
+		}
+	}
+}

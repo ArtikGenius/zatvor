@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Zatvor: VPN упал, программы на паузе</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#0B111B}
+a{color:#9DB4FF}a:hover{color:#C3D1FF}
+button:focus-visible,a:focus-visible{outline:2px solid #9DB4FF;outline-offset:2px}
+</style>
+</helmet>
+<div style="width: 360px; height: 560px; box-sizing: border-box; background: #121B28; color: #E7EEF7; font-family: Onest, system-ui, sans-serif; font-size: 13px; line-height: 1.45; border: 1px solid #4A3A1C; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column">
+
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 0 16px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#F4B740" stroke-width="1.6"></circle><path d="M12.0 2.0L21.2 15.9M20.7 7.0L13.2 21.9M20.7 17.0L4.0 18.0M12.0 22.0L2.8 8.1M3.3 17.0L10.8 2.1M3.3 7.0L20.0 6.0" stroke="#F4B740" stroke-width="1.3" fill="none"></path></svg>
+<span style="font-weight: 600; font-size: 14px">Zatvor</span>
+</div>
+<button aria-label="Ещё" style="width: 32px; height: 32px; border: 0; background: transparent; color: #95A5BB; border-radius: 8px; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg></button>
+</div>
+
+<div style="display: flex; align-items: center; gap: 18px; padding: 18px 20px 14px 20px">
+<div style="position: relative; width: 112px; height: 112px; flex: none">
+<svg width="112" height="112" viewBox="0 0 128 128" role="img" aria-label="Затвор прикрыт: программы на паузе, 42 секунды до закрытия">
+<defs><clipPath id="ap2"><circle cx="64" cy="64" r="56"></circle></clipPath></defs>
+<circle cx="64" cy="64" r="56" fill="#1A1A16"></circle>
+<g clip-path="url(#ap2)"><path d="M64.0 8.0L98.1 108.4M112.5 36.0L42.6 115.7M112.5 92.0L8.5 71.3M64.0 120.0L29.9 19.6M15.5 92.0L85.4 12.3M15.5 36.0L119.5 56.7" stroke="#6B5524" stroke-width="1.6" fill="none"></path></g>
+<circle cx="64" cy="64" r="56" fill="none" stroke="#F4B740" stroke-width="2.5"></circle>
+<circle cx="64" cy="64" r="61.5" fill="none" stroke="#3A3222" stroke-width="3"></circle>
+<circle cx="64" cy="64" r="61.5" fill="none" stroke="#F4B740" stroke-width="3" stroke-linecap="round" stroke-dasharray="270.5 386.4" transform="rotate(-90 64 64)"></circle>
+</svg>
+<div style="position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; font-variant-numeric: tabular-nums"><span style="font-weight: 700; font-size: 28px; line-height: 1">42</span><span style="color: #C9B37E; font-size: 11px">секунды</span></div>
+</div>
+<div style="display: flex; flex-direction: column; gap: 4px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 6px; color: #F4B740; font-weight: 600"><svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="#F4B740"></circle></svg>Программы на паузе</div>
+<div style="font-size: 18px; font-weight: 600; line-height: 1.3">Туннель упал в 21:41</div>
+<div style="color: #B7C3D3">Переподключаюсь к Hysteria2-DNS, попытка 3</div>
+<div style="color: #95A5BB">Если не вернётся, закрою программы, не размораживая их</div>
+</div>
+</div>
+
+<div style="padding: 4px 16px 0 16px; display: flex; flex-direction: column; flex: 1">
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #2A2A22"><span>Claude</span><span style="color: #F4B740">на паузе</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #2A2A22"><span>Claude Code</span><span style="color: #F4B740">на паузе, 3 процесса</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #2A2A22"><span>Codex</span><span style="color: #95A5BB">не запущен</span></div>
+<div style="color: #95A5BB; padding: 10px 4px 0 4px">Остальные программы и браузер работают как обычно, напрямую</div>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 12px 16px 16px 16px">
+<button style="height: 44px; border-radius: 10px; border: 0; background: #F4B740; color: #1B1405; font: inherit; font-weight: 600; cursor: pointer">Переподключить сейчас</button>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+<button style="height: 44px; border-radius: 10px; border: 1px solid #3A4659; background: transparent; color: #E7EEF7; font: inherit; cursor: pointer">Не закрывать</button>
+<button style="height: 44px; border-radius: 10px; border: 1px solid #5A2E2A; background: transparent; color: #FF8A7A; font: inherit; cursor: pointer">Закрыть сейчас</button>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":360,"height":560}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

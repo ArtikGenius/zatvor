@@ -9,8 +9,11 @@ import (
 	"io"
 	mrand "math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,10 +24,12 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/gen"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/ports"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/store"
+	"github.com/ArtikGenius/zatvor/internal/subfetch"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 	"github.com/ArtikGenius/zatvor/internal/xrayrun"
 )
@@ -52,6 +57,13 @@ type backend struct {
 	dev          *devtools.Manager
 	fan          *fanout
 	onShow       func()
+	onQuit       func() // asks Run to shut down
+	xrayPath     string // the Xray binary of the latency tests
+	geoDir       string // the asset directory of the latency tests
+	latency      func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
+	latBusy      atomic.Bool // a latency test is running
+	xrayVerOnce  sync.Once
+	xrayVer      string // read on the first Info call; empty when unknown
 	clock        xrayrun.Clock
 	putState     func(path, v string) error // writeState; tests inject failures
 	version      string                     // zatvord's version, for the diagnostics
@@ -81,6 +93,10 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 	_, _ = rand.Read(seed[:])
 	ops, stop := context.WithCancel(context.Background())
 	put := writeState
+	latency := xrayrun.Latency
+	if d.opts.hooks.latency != nil {
+		latency = d.opts.hooks.latency
+	}
 	if d.opts.hooks.writeState != nil {
 		put = d.opts.hooks.writeState
 	}
@@ -88,7 +104,8 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 		clock: d.opts.Clock, putState: put,
 		logf: d.logf, settingsPath: settingsPath, stateFile: stateFile, dev: sys.dev,
 		version: d.opts.Version, journal: sys.journal, logPath: filepath.Join(d.opts.Dirs.Logs, LogFile), store: gs,
-		fan: newFanout(), onShow: d.opts.hooks.onShow, st: st,
+		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st,
+		xrayPath: d.opts.XrayPath, geoDir: d.opts.BundledGeo, latency: latency,
 		rnd: mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:])))),
 		ops: ops, stopOps: stop,
 	}
@@ -272,6 +289,15 @@ func (b *backend) AddSubscription(ctx context.Context, rawURL, ua string) (profi
 	return b.svc.Add(ctx, rawURL, ua)
 }
 
+func (b *backend) ImportText(ctx context.Context, text string, o subsvc.ImportOptions) (subsvc.ImportResult, error) {
+	ctx, done, err := b.enter(ctx)
+	defer done()
+	if err != nil {
+		return subsvc.ImportResult{}, err
+	}
+	return b.svc.Import(ctx, text, o)
+}
+
 func (b *backend) UpdateSubscription(ctx context.Context, id string) (profile.Diff, error) {
 	ctx, done, err := b.enter(ctx)
 	defer done()
@@ -279,6 +305,15 @@ func (b *backend) UpdateSubscription(ctx context.Context, id string) (profile.Di
 		return profile.Diff{}, err
 	}
 	return b.svc.Update(ctx, id, subsvc.User)
+}
+
+func (b *backend) EditSubscription(id string, e subsvc.EditRequest) (profile.Subscription, error) {
+	_, done, err := b.enter(context.Background())
+	defer done()
+	if err != nil {
+		return profile.Subscription{}, err
+	}
+	return b.svc.Edit(id, e)
 }
 
 func (b *backend) RemoveSubscription(id string) error {
@@ -336,6 +371,15 @@ func (b *backend) PutSettings(s settings.Settings) (settings.Settings, error) {
 	if s.LocalAPIPort != 0 && (s.LocalAPIPort < 1 || s.LocalAPIPort > 65535 || seen[s.LocalAPIPort]) {
 		return settings.Settings{}, badRequest("localApiPort must be a port none of Xray's ports uses")
 	}
+	if s.UI.Theme == "" {
+		s.UI.Theme = "system"
+	}
+	if s.UI.Theme != "system" && s.UI.Theme != "light" && s.UI.Theme != "dark" {
+		return settings.Settings{}, badRequest("ui.theme must be one of system, light, dark")
+	}
+	if s.UI.Lang != "" && s.UI.Lang != "ru" && s.UI.Lang != "en" {
+		return settings.Settings{}, badRequest("ui.lang must be empty, ru or en")
+	}
 	if s.LogLevel != "" && !logLevels[s.LogLevel] {
 		return settings.Settings{}, badRequest("logLevel must be one of debug, info, warning, error, none")
 	}
@@ -344,6 +388,12 @@ func (b *backend) PutSettings(s settings.Settings) (settings.Settings, error) {
 	}
 	b.st = s
 	return s, nil
+}
+
+// DevTools reads the state only: Status inspects the files and the journal
+// and writes nothing.
+func (b *backend) DevTools() (bool, []devtools.Target) {
+	return b.devOn.Load(), b.dev.Status()
 }
 
 func (b *backend) SetDevTools(on bool) ([]devtools.Target, error) {
@@ -413,12 +463,54 @@ func (b *backend) devToolsExit() {
 	b.devOn.Store(false)
 }
 
+// Info gives the version, OS and Xray version, and the User-Agent presets built
+// with the same version and OS the subscription fetches use.
+func (b *backend) Info() api.Info {
+	b.xrayVerOnce.Do(func() { b.xrayVer = readXrayVersion(b.xrayPath) })
+	happOS := runtime.GOOS
+	if happOS == "darwin" {
+		happOS = "macos"
+	}
+	return api.Info{
+		Version: b.version, OS: runtime.GOOS, XrayVersion: b.xrayVer,
+		UAPresets: api.UAPresets{
+			Zatvor:         subfetch.DefaultUA(b.version, runtime.GOOS),
+			HappCompatible: subfetch.HappCompatibleUA(b.version, runtime.GOOS),
+			Happ:           subfetch.HappUA(subfetch.HappPinnedVersion, happOS),
+		},
+	}
+}
+
+// readXrayVersion runs "xray version" and returns the number from its first
+// line ("Xray 26.11.9 (...)"); empty on any failure.
+func readXrayVersion(path string) string {
+	if path == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "version").Output()
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(out), "\n")
+	if f := strings.Fields(line); len(f) >= 2 && strings.EqualFold(f[0], "xray") {
+		return strings.TrimPrefix(f[1], "v")
+	}
+	return ""
+}
+
 func (b *backend) Show() {
-	b.logf("a second launch asked to show the window")
+	b.logf("a request to show the window")
+	b.fan.publish(api.ShowEvent())
 	if b.onShow != nil {
 		b.onShow()
 	}
 }
+
+// Quit asks Run to shut down: the usual exit path disconnects, reverts the
+// journal and stops the API, and Run returns nil.
+func (b *backend) Quit() { b.onQuit() }
 
 // Check runs a fresh tunnel check through the connected tunnel.
 func (b *backend) Check(ctx context.Context) (engine.CheckResult, error) {
@@ -484,6 +576,9 @@ func (b *backend) updateOnStart(ctx context.Context) {
 	for _, sub := range b.svc.List() {
 		if ctx.Err() != nil {
 			return
+		}
+		if sub.Manual {
+			continue
 		}
 		if _, err := b.svc.Update(ctx, sub.ID, subsvc.Start); err != nil {
 			var se *subsvc.Error
@@ -577,9 +672,29 @@ type fanout struct {
 	next   int
 	subs   map[int]chan api.Event
 	closed bool
+	// wake gets a signal (never blocking) whenever the subscriber count
+	// changes; the traffic sampler sleeps on it while nobody listens.
+	wake chan struct{}
 }
 
-func newFanout() *fanout { return &fanout{subs: map[int]chan api.Event{}} }
+func newFanout() *fanout {
+	return &fanout{subs: map[int]chan api.Event{}, wake: make(chan struct{}, 1)}
+}
+
+// count is the number of subscribers.
+func (f *fanout) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.subs)
+}
+
+// changed is called with mu held.
+func (f *fanout) changed() {
+	select {
+	case f.wake <- struct{}{}:
+	default:
+	}
+}
 
 func (f *fanout) subscribe(ctx context.Context) <-chan api.Event {
 	ch := make(chan api.Event, fanoutBuffer)
@@ -592,6 +707,7 @@ func (f *fanout) subscribe(ctx context.Context) <-chan api.Event {
 	id := f.next
 	f.next++
 	f.subs[id] = ch
+	f.changed()
 	context.AfterFunc(ctx, func() { f.drop(id) })
 	return ch
 }
@@ -602,6 +718,7 @@ func (f *fanout) drop(id int) {
 	if ch, ok := f.subs[id]; ok {
 		delete(f.subs, id)
 		close(ch)
+		f.changed()
 	}
 }
 
@@ -616,6 +733,7 @@ func (f *fanout) publish(e api.Event) {
 		default:
 			delete(f.subs, id)
 			close(ch)
+			f.changed()
 		}
 	}
 }
@@ -628,6 +746,7 @@ func (f *fanout) close() {
 		delete(f.subs, id)
 		close(ch)
 	}
+	f.changed()
 }
 
 // ---- the store guard ----

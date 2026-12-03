@@ -95,7 +95,26 @@ The service part is an argument from the formats' design. Stage 0c did not build
   - The one-liner form is `& ([scriptblock]::Create((irm <url>))) <args>`, because `irm | iex` cannot pass
     parameters.
   - `Ed25519.ps1` stays the source. CI checks that the copy inside `install.ps1` is identical.
-- The Inno-specific branch (`/VERYSILENT` for `.exe`) in `install.ps1` can be removed in stage 1, along
-  with `proto/installer/inno`.
+- The Inno-specific branch (`/VERYSILENT` for `.exe`) in `install.ps1` and `proto/installer/inno` were removed
+  in stage 1c (Task 10). The release MSI is `installer/zatvor.wxs`, built by `installer/build.ps1` and tested by
+  `installer/test-msi.ps1` on CI runners only.
+- Live gate and the uninstall revert (stage 1c, Task 10): `uninstall-cleanup` runs `zatvord --revert-only --live`
+  (the flag beats `ZATVOR_SAFE` in the user's environment). While `liveGate` still demands `ZATVOR_ALLOW_LIVE=1`
+  (deferred to before the first public release, STATUS "Release blocker"), a build without it exits 4 and the
+  cleanup falls back to `zatvord --revert-only --safe` for the safe journal (the flag is required: in a live build no
+  flag means live, which the gate refuses again, and every uninstall and upgrade would fail); a clean result is success, because without
+  the gate live never ran and no live journal can be pending. Edge: a user who once ran live with
+  `ZATVOR_ALLOW_LIVE=1` set and later removed it can have a live journal that the uninstall does not revert. Recovery:
+  set `ZATVOR_ALLOW_LIVE=1` for one command, run `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only --live`, then
+  uninstall. The edge disappears when the gate fix lands.
+- Uninstall and upgrade (stage 1c, Task 10): the MSI runs `zatvor uninstall-cleanup` before InstallValidate. It
+  writes a marker file in the run directory (a running UI exits when its daemon is gone and removes the marker),
+  quits the daemon, then runs `zatvord --revert-only --live` (with the `--safe` fallback above). The action is `Return="check"`: if the system could
+  not be restored, the uninstall or upgrade fails and Zatvor stays installed. Recovery: run
+  `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only --safe` as the same user (it refuses while a daemon runs;
+  with `ZATVOR_ALLOW_LIVE=1` set for that command, `--revert-only --live` reverts the live journal), then
+  uninstall again; the output of the failed action is in `%TEMP%\zatvor-uninstall-cleanup.log`. An upgrade also
+  quits the daemon, so the user is disconnected until the UI or daemon starts again. Dev MSIs are `0.0.<run>`
+  (the 4th version field is ignored by Windows Installer), with `AllowSameVersionUpgrades`.
 - macOS/Linux: `install.sh` needs OpenSSL 3 or newer. Stock macOS (LibreSSL) is refused with brew
   instructions, by design. There is no macOS/Linux package yet; `install.sh` stops after verification.

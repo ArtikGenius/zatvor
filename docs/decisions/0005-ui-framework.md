@@ -1,7 +1,8 @@
 # 0005: UI framework for zatvor-ui
 
-Status: accepted, 2026-11-21 (stage 0c, Task 9). The macOS rows are pending Artur's check on a real Mac
-(`proto/ui/RESULTS.md`, checklist). Revisit if that check fails a hard criterion.
+Status: accepted, 2026-11-21 (stage 0c, Task 9). Settled 2026-12-03: Artur's Mac check was done on 2026-11-22
+and Tauri stays. The stage 1c UI is built on it ([0014](0014-ui-process-model.md)). The popup placement on
+other taskbars and the first-open time on his Mac stay on the stage 1 acceptance list.
 
 ## Context
 

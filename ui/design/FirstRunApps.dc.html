@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Zatvor: первый запуск, что защищать</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#0B111B}
+a{color:#9DB4FF}a:hover{color:#C3D1FF}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #9DB4FF;outline-offset:2px}
+input[type=checkbox]{accent-color:#9DB4FF;width:18px;height:18px;margin:0}
+</style>
+</helmet>
+<div style="width: 720px; height: 560px; box-sizing: border-box; background: #121B28; color: #E7EEF7; font-family: Onest, system-ui, sans-serif; font-size: 14px; line-height: 1.5; border: 1px solid #263449; border-radius: 12px; overflow: hidden; display: flex">
+
+<div style="width: 240px; flex: none; box-sizing: border-box; padding: 32px 28px; background: #0E1520; border-right: 1px solid #1F2C3D; display: flex; flex-direction: column; justify-content: space-between">
+<svg width="88" height="88" viewBox="0 0 128 128" aria-hidden="true">
+<defs><clipPath id="ap6"><circle cx="64" cy="64" r="56"></circle></clipPath></defs>
+<g clip-path="url(#ap6)"><path d="M64.0 8.0L114.7 87.9M112.5 36.0L68.7 119.8M112.5 92.0L18.0 95.9M64.0 120.0L13.3 40.1M15.5 92.0L59.3 8.2M15.5 36.0L110.0 32.1" stroke="#5EDC9F" stroke-width="1.6" fill="none"></path></g>
+<circle cx="64" cy="64" r="56" fill="none" stroke="#5EDC9F" stroke-width="2"></circle>
+</svg>
+<ol style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 14px">
+<li style="display: flex; gap: 12px; align-items: baseline; color: #95A5BB"><span style="font-variant-numeric: tabular-nums">1</span><span>Ссылка на подписку</span></li>
+<li style="display: flex; gap: 12px; align-items: baseline; color: #95A5BB"><span style="font-variant-numeric: tabular-nums">2</span><span>Подключено: NL, 185.12.40.17</span></li>
+<li style="display: flex; gap: 12px; align-items: baseline"><span style="font-variant-numeric: tabular-nums; color: #9DB4FF; font-weight: 600">3</span><span style="font-weight: 600">Что защищать</span></li>
+</ol>
+<div style="color: #95A5BB; font-size: 12px">Список можно поменять в любой момент в панели.</div>
+</div>
+
+<div style="flex: 1; box-sizing: border-box; padding: 36px 40px 28px 40px; display: flex; flex-direction: column; gap: 16px">
+<h1 style="margin: 0; font-size: 26px; line-height: 1.2; font-weight: 600; letter-spacing: -0.01em">Какие программы не должны выходить в сеть без VPN?</h1>
+<p style="margin: 0; color: #B7C3D3">Если туннель упадёт, они встанут на паузу и продолжат с того же места, когда он вернётся.</p>
+
+<div style="display: flex; flex-direction: column">
+<label style="display: flex; align-items: center; gap: 12px; padding: 9px 2px; border-top: 1px solid #1F2C3D; cursor: pointer"><input type="checkbox" checked><span style="flex: 1">Claude</span><span style="color: #95A5BB">запущен</span></label>
+<label style="display: flex; align-items: center; gap: 12px; padding: 9px 2px; border-top: 1px solid #1F2C3D; cursor: pointer"><input type="checkbox" checked><span style="flex: 1">Claude Code</span><span style="color: #95A5BB">запущен в терминале</span></label>
+<label style="display: flex; align-items: center; gap: 12px; padding: 9px 2px; border-top: 1px solid #1F2C3D; cursor: pointer"><input type="checkbox" checked><span style="flex: 1">Codex</span><span style="color: #95A5BB">установлен</span></label>
+<label style="display: flex; align-items: center; gap: 12px; padding: 9px 2px; border-top: 1px solid #1F2C3D; border-bottom: 1px solid #1F2C3D; cursor: pointer"><input type="checkbox"><span style="flex: 1">Cursor</span><span style="color: #95A5BB">установлен</span></label>
+<a href="#" style="padding-top: 8px; text-decoration: none">Ещё программы, браузеры и своя программа</a>
+</div>
+
+<div style="padding: 12px 14px; border-radius: 10px; border: 1px solid #2E3E57; display: flex; flex-direction: column; gap: 2px">
+<div style="font-weight: 600">Правило: только через туннель Zatvor</div>
+<div style="color: #B7C3D3">Программы работают, пока они идут через ваш VPN. Страну или адрес можно разрешить позже, например чтобы оставить их в работе при смене сервера.</div>
+</div>
+
+<div style="flex: 1"></div>
+<div style="display: flex; align-items: center; justify-content: space-between">
+<a href="#">Назад</a>
+<button style="height: 46px; padding: 0 22px; border-radius: 10px; border: 0; background: #E7EEF7; color: #0F1724; font: inherit; font-weight: 600; cursor: pointer">Защищать 3 программы</button>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":720,"height":560}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

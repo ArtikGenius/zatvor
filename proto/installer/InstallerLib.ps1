@@ -58,11 +58,7 @@ function Get-ZatvorState {
 }
 
 function Get-InstallerCommand([string]$Path, [string]$Log) {
-    if ($Path -like '*.msi') {
-        @{ File = (Join-Path $env:SystemRoot 'System32\msiexec.exe'); Args = @('/i', "`"$Path`"", '/qn', '/norestart', '/l*v', "`"$Log`"") }
-    } else {
-        @{ File = $Path; Args = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$Log`"") }
-    }
+    @{ File = (Join-Path $env:SystemRoot 'System32\msiexec.exe'); Args = @('/i', "`"$Path`"", '/qn', '/norestart', '/l*v', "`"$Log`"") }
 }
 
 function Invoke-Timed([string]$File, [string[]]$ArgList) {
@@ -72,15 +68,14 @@ function Invoke-Timed([string]$File, [string[]]$ArgList) {
     [ordered]@{ exitCode = $p.ExitCode; seconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); command = "$File $($ArgList -join ' ')" }
 }
 
-# Waits until the uninstall entry and the install dir are gone (the Inno
-# uninstaller re-launches itself from %TEMP%, so the first process exits early).
+# Waits until the uninstall entry and the install dir are gone.
 function Wait-ZatvorGone([int]$TimeoutSeconds = 120) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         if (@(Get-ZatvorArp).Count -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $script:ZatvorDir 'zatvor.exe'))) { break }
         Start-Sleep -Milliseconds 250
     }
-    # Give a self-deleting uninstaller a moment to finish removing the dir.
+    # Give the installer a moment to finish removing the dir.
     $settle = [Diagnostics.Stopwatch]::StartNew()
     while ((Test-Path -LiteralPath $script:ZatvorDir) -and $settle.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 250 }
     [math]::Round($sw.Elapsed.TotalSeconds, 2)
@@ -92,12 +87,8 @@ function Invoke-ZatvorUninstall([string]$Log) {
     if ($arp.Count -ne 1) { throw "want exactly one Zatvor ARP entry, found $($arp.Count)" }
     $e = $arp[0]
     $code = Split-Path -Leaf $e.Key
-    if ($code -match '^\{[0-9A-Fa-f-]{36}\}$' -and "$($e.UninstallString)" -match 'msiexec') {
-        $r = Invoke-Timed (Join-Path $env:SystemRoot 'System32\msiexec.exe') @('/x', $code, '/qn', '/norestart', '/l*v', "`"$Log`"")
-    } else {
-        $exe = "$($e.UninstallString)".Trim().Trim('"')
-        $r = Invoke-Timed $exe @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$Log`"")
-    }
+    if ($code -notmatch '^\{[0-9A-Fa-f-]{36}\}$' -or "$($e.UninstallString)" -notmatch 'msiexec') { throw "not an MSI uninstall entry: $($e.Key)" }
+    $r = Invoke-Timed (Join-Path $env:SystemRoot 'System32\msiexec.exe') @('/x', $code, '/qn', '/norestart', '/l*v', "`"$Log`"")
     $r.secondsUntilGone = Wait-ZatvorGone
     $r
 }

@@ -6,6 +6,7 @@ package gen
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/link"
@@ -53,7 +54,11 @@ type Report struct {
 	// ProxyTag is the outbound, or balancer, that tunnel traffic and the
 	// probe inbound go to.
 	ProxyTag string
-	Warnings []string
+	// ProxyOutbounds are the exact tags of the outbounds that carry tunnel
+	// traffic: ProxyTag itself, or, when it is a balancer, the outbounds its
+	// selector matches. Helper outbounds (dialerProxy chains) are not in it.
+	ProxyOutbounds []string
+	Warnings       []string
 }
 
 // Outbound tags we use for link nodes.
@@ -238,7 +243,7 @@ func buildLink(in Input) (*ojson.Object, Report, error) {
 	if err != nil {
 		return nil, Report{}, err
 	}
-	rep := Report{ProxyTag: tagProxy}
+	rep := Report{ProxyTag: tagProxy, ProxyOutbounds: []string{tagProxy}}
 	rp, err := replacementFor(in, tagProxy, tagDirect, tagBlock, true)
 	if err != nil {
 		return nil, Report{}, err
@@ -253,6 +258,7 @@ func buildLink(in Input) (*ojson.Object, Report, error) {
 	root.Set("log", logSection(logLevel(in)))
 	root.Set("api", apiSection())
 	root.Set("stats", &ojson.Object{})
+	statsPolicy(root)
 	if rp.dns != nil {
 		root.Set("dns", rp.dns)
 	}
@@ -316,6 +322,10 @@ func buildConfig(in Input) (*ojson.Object, Report, error) {
 		}
 	}
 	rep.ProxyTag = proxy.tag
+	rep.ProxyOutbounds = []string{proxy.tag}
+	if proxy.balancer {
+		rep.ProxyOutbounds = balancerOutbounds(rt, proxy.tag, outs)
+	}
 
 	var fakedns bool
 	if rp != nil {
@@ -378,6 +388,7 @@ func buildConfig(in Input) (*ojson.Object, Report, error) {
 	root.Set("log", logSection(logLevel(in)))
 	root.Set("api", apiSection())
 	root.Set("stats", &ojson.Object{})
+	statsPolicy(root)
 	root.Set("inbounds", inbounds(in, mixedTag, fakedns))
 	root.Set("outbounds", outs)
 	root.Set("routing", rt)
@@ -590,4 +601,66 @@ func clone(v any) (any, error) {
 	default:
 		return v, nil
 	}
+}
+
+// statsPolicy turns on the outbound traffic counters (policy.system), which
+// the tray's speed reads through the stats service; Xray counts nothing
+// without them. A provider's own policy is kept, only these two keys are set.
+func statsPolicy(root *ojson.Object) {
+	pol, _ := root.Get("policy")
+	po, ok := pol.(*ojson.Object)
+	if !ok {
+		po = &ojson.Object{}
+	}
+	sys, _ := po.Get("system")
+	so, ok := sys.(*ojson.Object)
+	if !ok {
+		so = &ojson.Object{}
+	}
+	so.Set("statsOutboundUplink", true)
+	so.Set("statsOutboundDownlink", true)
+	po.Set("system", so)
+	root.Set("policy", po)
+}
+
+// balancerOutbounds are the outbound tags the selector of balancer tag
+// matches (Xray matches by prefix), in outbound order.
+func balancerOutbounds(routing *ojson.Object, tag string, outs []any) []string {
+	var selectors []string
+	if routing != nil {
+		if v, ok := routing.Get("balancers"); ok {
+			bs, _ := v.([]any)
+			for _, bv := range bs {
+				b, ok := bv.(*ojson.Object)
+				if !ok {
+					continue
+				}
+				if t, _ := getString(b, "tag"); t != tag {
+					continue
+				}
+				sv, _ := b.Get("selector")
+				sel, _ := sv.([]any)
+				for _, x := range sel {
+					if str, ok := x.(string); ok {
+						selectors = append(selectors, str)
+					}
+				}
+			}
+		}
+	}
+	var res []string
+	for _, v := range outs {
+		o, ok := v.(*ojson.Object)
+		if !ok {
+			continue
+		}
+		t, _ := getString(o, "tag")
+		for _, sel := range selectors {
+			if t != "" && strings.HasPrefix(t, sel) {
+				res = append(res, t)
+				break
+			}
+		}
+	}
+	return res
 }
