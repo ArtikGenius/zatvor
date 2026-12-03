@@ -2,13 +2,26 @@
 
 Russian version: [README.md](README.md)
 
-**Status: in development.** There is nothing to install yet.
+**Status: in development.** There is no release yet; CI builds are going through stage 1 acceptance (see "Install").
 
 Zatvor is a free desktop client that (1) runs Xray-core and accepts what the Happ client accepts, (2) keeps chosen applications from ever using a non-allowed public address (they are frozen, then closed or cut off from the network), and (3) sends Russian traffic directly while AI services, blocked sites and developer tools go through the tunnel. It is aimed at non-technical users in Russia who paste a subscription link, and at developers running Claude Code, Codex and Gemini CLI.
 
 No telemetry. No referral links.
 
 Licence: GPL-3.0, see [LICENSE](LICENSE). Third-party components: [NOTICE](NOTICE).
+
+## Install and first run
+
+There is no signed release yet. CI on GitHub builds the packages: open the latest green run of the `ci` workflow at https://github.com/ArtikGenius/zatvor/actions and download the artifacts at the bottom of the page.
+
+- `zatvor-windows`: `zatvor-<version>.msi` (per-machine, into `Program Files\Zatvor`, starts at login) and `zatvor-portable-safe-<version>.zip` (the portable safe build: unzip to a folder and run `zatvor-ui.exe`; it changes no system setting and cannot go live).
+- `zatvor-macos-cli`: `zatvor-macos-cli-<version>.tar.gz` with `zatvord`, `zatvor` and Xray, no window. On macOS the daemon runs in safe mode and uses only Xray's local ports.
+
+Check `SHA256SUMS` next to the files. The builds are unsigned, so Windows and macOS warn. Step by step acceptance of stage 1 (in Russian): [docs/checklists/stage-1c.md](docs/checklists/stage-1c.md). The MSI has not yet been checked by hand on a real system: do not install it on a computer you depend on.
+
+First run: paste a subscription link (or a single server link, or a config file). Before adding it, Zatvor warns that the provider will see a new device: adding registers it with the provider and takes one place in the device limit. Then the app connects and checks the tunnel.
+
+Uninstalling the MSI stops the daemon and restores the system proxy; if that cannot be done, the uninstall fails and Zatvor stays installed. Then run `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only` as the same user and uninstall again (the failed step's output is in `%TEMP%\zatvor-uninstall-cleanup.log`). Your data in `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
 
 ## What Zatvor sends
 
@@ -23,6 +36,8 @@ A request to a provider carries:
 - `x-device-os`, `x-ver-os`, `x-device-model`: OS name, OS version and device model. Sent by default. Turn them off with the "send device info" switch (`SendDevice`) in the subscription settings; `x-hwid` stays.
 
 New subscriptions are created with the device headers on (`SendDevice=true`, [ADR 0008](docs/decisions/0008-hwid-algorithm.md)); the switch to turn them off is in the subscription settings in the panel.
+
+The app itself makes no network request: its window talks only to the daemon on this computer (127.0.0.1), and the server's country comes from the bundled `geoip.dat`.
 
 Not sent: user name, computer name, installed programs, cookies. The request ignores the OS proxy settings. Adding a subscription, pressing refresh and the optional refresh at daemon start (setting `UpdateOnStart`, off by default) go through the tunnel when it is up and directly otherwise. Scheduled updates (every 24 hours by default, or the provider's interval, never more often than hourly) go only through the tunnel: with no tunnel they send nothing and are tried again a minute later.
 

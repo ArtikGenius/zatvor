@@ -1,6 +1,9 @@
 # Status
 
-Stage 1b (zatvord on Windows) is complete as of 2026-11-22 on branch `stage-1b`, including the 1b final fix wave, pending the merge to main. Next: stage 1c (UI and delivery). Stage 1a is complete and merged. Stage 0c is complete, pending the macOS UI check.
+Stage 1b is merged to main (7f4b1a0). Stage 1c (UI and delivery) is done on branch `stage-1c`, pending acceptance with Artur. Stage 1a is complete and merged. Stage 0c is complete.
+Plan of 1c: [docs/superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md](superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md).
+What to check: [docs/checklists/stage-1c.md](checklists/stage-1c.md) (Russian: the portable safe build on his Windows PC, then home internet on his Mac).
+
 Plan of 1b: [docs/superpowers/plans/2026-11-22-stage-1b-zatvord-windows.md](superpowers/plans/2026-11-22-stage-1b-zatvord-windows.md).
 What to check: [docs/checklists/stage-1b.md](checklists/stage-1b.md) (nothing to run by hand).
 Plan of 1a: [docs/superpowers/plans/2026-11-22-stage-1a-core-engine.md](superpowers/plans/2026-11-22-stage-1a-core-engine.md).
@@ -79,7 +82,7 @@ See [docs/decisions/README.md](decisions/README.md).
 - [0002](decisions/0002-xray-separate-process.md) Xray as separate process
 - [0003](decisions/0003-tun-front.md) TUN: Xray `tun` inbound
 - [0004](decisions/0004-safe-mode-and-test-guard.md) Safe mode and test guard
-- [0005](decisions/0005-ui-framework.md) UI: Tauri 2 (provisional until the Mac check)
+- [0005](decisions/0005-ui-framework.md) UI: Tauri 2 (Mac check done 2026-11-22)
 - [0006](decisions/0006-installer-and-install-script.md) Installer: WiX v5 / MSI
 - [0007](decisions/0007-xray-pin-and-geo-merge.md) Xray pin and geo merge
 - [0008](decisions/0008-hwid-algorithm.md) HWID, frozen forever
@@ -88,11 +91,12 @@ See [docs/decisions/README.md](decisions/README.md).
 - [0011](decisions/0011-store-format-and-backup.md) Encrypted store format and backup
 - [0012](decisions/0012-journal-and-revert.md) Journal and revert semantics
 - [0013](decisions/0013-devtool-routing-targets.md) Dev-tool routing targets
+- [0014](decisions/0014-ui-process-model.md) UI process model
 
 ## Open follow-ups
 
 Platform checks (stage 1 decision: automated Windows checks run on GitHub Actions Windows runners; hands-on checks run on Artur's Windows PC through a remote session when he is available, in safe mode except for the acceptance run he approves):
-- Mac tray check pending with Artur (`proto/ui/RESULTS.md`).
+- Mac tray check for the 0c prototype: done 2026-11-22 (ADR 0005).
 - Windows Sandbox harness deferred (Artur cannot reboot now; CI Windows runners used instead).
 - Windows-taskbar tray placement check deferred to stage 1 (no Windows device connected).
 - IPv6 leak and sleep/wake for TUN moved to the stage 3 VM.
@@ -145,16 +149,35 @@ Deferred minor review findings from 1b:
 - daemon, e2e: `saveRunner` and the gate are duplicated across the live-test packages.
 - Refactor planned for 1c: the atomic temp-file, fsync and rename write is copied in `daemon`, `api`, `settings`, `store` and `devtools` (and similar code lives in `journal` and `geo/assets`); move it to one shared helper.
 
-## Next: stage 1c
+## Done in 1c
 
-1c, UI and delivery:
-- The Tauri tray and popup on the local API: styles as classes, the origin added to the API allow-list, and a named pipe reconsidered (ADR 0009).
-- Panel basics: overview, profiles and subscriptions, settings, about.
-- First run: paste the link, then a warning that the first request registers a device, then connect.
-- The "send device info" switch, the Happ hint card (§5.3) and the update diff.
-- ru/en and light/dark.
-- MSI (WiX v5), machine-wide, with autostart and an installer layout that puts Xray and geo next to `zatvord.exe`.
-- Stage 1 acceptance with Artur: his test subscription imports, and Hysteria2-DNS, XHTTP and Vision connect from his home internet.
+- `ui`: Tauri 2 popup, panel and first run; ru/en, dark/light; Rust core as the only API client ([0014](decisions/0014-ui-process-model.md)).
+- `installer`: per-machine MSI (WiX 5.0.2, live build, `UpgradeCode` `F1EE344A-8F54-414D-96AD-5D33B283DC37`), portable safe-only zip, macOS CLI tarball. The uninstall action `zatvor uninstall-cleanup` is `Return="check"`; recovery is `zatvord --revert-only` ([0006](decisions/0006-installer-and-install-script.md)).
+- CLI: `profiles`, `add` (reads stdin), `connect`, `disconnect`, `quit`, `uninstall-cleanup`.
+- CI: `package-windows` (artifact `zatvor-windows`), `build-macos-cli` (artifact `zatvor-macos-cli`), the `ui` job (Rust tests, clippy, CSP greps, typecheck, vitest, Playwright), and the `ui-baselines` workflow. A CI-only live UI self-test (Task 11) is planned and has no result yet.
+- Screenshot baselines: push the branch as `ui-baselines/<name>`; the workflow commits regenerated images to it; look at them, bring the commit into the working branch, delete `ui-baselines/<name>`.
+
+## Rulings in 1c
+
+- Not in 1c, by stage. Stage 2: protection UI (apps, pause, allow-list, the "VPN down, apps paused" popup), notifications, statistics and history, the extra checks (IPv6, DNS, time zone), auto-select and failover (R3.7 needs the protection rules). Stage 3: QR from screen, the `zatvor://` deep link, the local-port-only and TUN modes, the updater, the full multi-user uninstall cleanup (B8 Active Setup), the signed release with Artur's Ed25519 key.
+- City is not shown: the country comes from the bundled `geoip.dat`, offline.
+- The token never reaches the page; HTTP stays the only transport (ADR 0009, 0014).
+- Autostart: one HKLM `Run` value written by the MSI and removed by its uninstall, plus the per-user `startAtLogin` setting. No per-user registry writes.
+- Routing changes apply at the next connect; the UI offers "Переподключить".
+- Speed and traffic are in 1c, sampled only while a UI is subscribed.
+
+## Build modes and what is verified
+
+- MSI and macOS CLI: `live` builds; the portable zip: `safe-only` ([0004](decisions/0004-safe-mode-and-test-guard.md)). Off Windows `live` resolves to safe, so the Mac check changes nothing system-wide.
+- The live MSI needs no `ZATVOR_ALLOW_LIVE` (ADR 0004). A code change to that is pending the owner's decision. The live MSI is not yet verified on a real system.
+- Data: `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
+- Artur's main PC runs only the portable safe build; nothing of this stage is installed there.
+
+## Deferred from 1c
+
+- Everything listed under "Rulings in 1c" as stage 2 or stage 3.
+- The atomic-file refactor (the temp-file, fsync and rename write copied in `daemon`, `api`, `settings`, `store`, `devtools`, `journal`, `geo/assets`): after stage 1 acceptance. It touches the store, settings and dev-tool writers and buys nothing for the UI.
+- Housekeeping: a temporary branch `ui-baselines/stage-1c` exists on GitHub and can be deleted (the agent's network cannot delete branches).
 
 Stage 1 overall:
 
