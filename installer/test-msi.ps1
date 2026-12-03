@@ -139,12 +139,18 @@ function Start-TestServer {
 function Show-Logs {
     foreach ($f in Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue) {
         if ($f.Name -like 'testserver.out*') { continue } # holds the share link
-        "::group::$($f.Name)"
-        Get-Content -LiteralPath $f.FullName -Tail 120 -ErrorAction SilentlyContinue
-        '::endgroup::'
+        Write-Host "::group::$($f.Name)"
+        if ($f.Name -like '*.log' -and (Get-Content -LiteralPath $f.FullName -TotalCount 1) -match 'Verbose logging') {
+            # An msiexec log is long: keep the lines about our actions.
+            Select-String -LiteralPath $f.FullName -Pattern 'Zatvor(Uninstall|Cleanup)|uninstall-cleanup|Action start|Return value [^1]|CustomAction|error|1603|1722' |
+                Select-Object -First 80 | ForEach-Object { $_.Line }
+        } else {
+            Get-Content -LiteralPath $f.FullName -Tail 60 -ErrorAction SilentlyContinue
+        }
+        Write-Host '::endgroup::'
     }
     $dl = Join-Path $UserData 'logs'
-    if (Test-Path $dl) { Get-ChildItem $dl -File | ForEach-Object { "::group::daemon $($_.Name)"; Get-Content $_.FullName -Tail 80; '::endgroup::' } }
+    if (Test-Path $dl) { Get-ChildItem $dl -File | ForEach-Object { Write-Host "::group::daemon $($_.Name)"; Get-Content $_.FullName -Tail 80; Write-Host '::endgroup::' } }
 }
 
 function Assert-Gone([string]$When) {
@@ -153,7 +159,9 @@ function Assert-Gone([string]$When) {
     Check (-not (@(Get-MachinePathEntries) -contains $InstallDir.TrimEnd('\'))) "${When}: machine PATH has no Zatvor entry"
     Check (@(Get-Arp).Count -eq 0) "${When}: no ARP entry"
     Check (Test-Path -LiteralPath $UserData) "${When}: user data (%LOCALAPPDATA%\Zatvor) kept"
-    Check (-not (Get-Process zatvord, zatvor-ui, xray -ErrorAction SilentlyContinue)) "${When}: no Zatvor process left"
+    # (the test server's own xray.exe runs from elsewhere)
+    $left = @(Get-Process zatvord, zatvor-ui, xray -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -ne 'xray' -or "$($_.Path)" -like "$InstallDir*" })
+    Check ($left.Count -eq 0) "${When}: no Zatvor process left ($(($left | ForEach-Object { $_.ProcessName }) -join ','))"
 }
 
 # Connects the installed daemon to the test server and returns its mixed address (the registry proxy).
