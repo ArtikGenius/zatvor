@@ -2,6 +2,8 @@ package fsm
 
 import (
 	"math/rand"
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -16,7 +18,14 @@ var allKinds = []InputKind{
 var allVerdicts = []rules.Verdict{rules.OK, rules.Bad, rules.Unknown}
 
 func TestEveryStateHasExit(t *testing.T) {
-	seed := time.Now().UnixNano()
+	seed := int64(20261203)
+	if v := os.Getenv("ZATVOR_FSM_SEED"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			t.Fatalf("bad ZATVOR_FSM_SEED: %v", err)
+		}
+		seed = n
+	}
 	t.Logf("seed %d", seed)
 	rng := rand.New(rand.NewSource(seed))
 
@@ -51,6 +60,9 @@ func TestEveryStateHasExit(t *testing.T) {
 			}
 			if outstanding < 0 || outstanding > 1 {
 				t.Fatalf("seed %d run %d step %d: outstanding freezes %d after %+v (%s->%s)", seed, run, step, outstanding, in, before.State, after.State)
+			}
+			if (outstanding == 1) != (after.State == StateSuspect) {
+				t.Fatalf("seed %d run %d step %d: outstanding %d but state %s", seed, run, step, outstanding, after.State)
 			}
 			if after.State == StatePaused && outstanding != 0 {
 				t.Fatalf("seed %d run %d: frozen while paused", seed, run)

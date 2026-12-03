@@ -169,10 +169,16 @@ func TestCloseAfter60s(t *testing.T) {
 	if h.View().State != StateClosed || !has(acts, Close) || h.View().Reason != "closed_by_user" {
 		t.Fatalf("closenow: %s %v", h.View().State, acts)
 	}
-	// AppsGone -> idle; restart while closed -> suspect + Freeze, timer restarts
+	// Close kills the processes: AppsGone keeps closed; a restart after a
+	// network change (no verdict of the new generation) freezes again.
 	h.Step(Input{Kind: AppsGone, At: at(12)})
-	if h.View().State != StateIdle {
-		t.Fatalf("want idle, got %s", h.View().State)
+	if h.View().State != StateClosed {
+		t.Fatalf("want closed, got %s", h.View().State)
+	}
+	h.Step(Input{Kind: NetChange, At: at(13)})
+	acts = h.Step(running(14))
+	if h.View().State != StateSuspect || !has(acts, Freeze) {
+		t.Fatalf("closed+gone+netchange+restart: %s %v", h.View().State, acts)
 	}
 	c := frozenGroup(t, false)
 	run(c, Input{Kind: Tick, At: at(70)})
@@ -327,5 +333,47 @@ func TestOffAndTrusted(t *testing.T) {
 	g.Step(Input{Kind: Enable, At: at(25)})
 	if g.View().State != StateIdle {
 		t.Fatalf("state %s", g.View().State)
+	}
+}
+
+func TestTunnelLossBumpsGeneration(t *testing.T) {
+	for _, k := range []InputKind{TunnelDown, Sleep} {
+		g := okGroup(t)
+		old := g.View().Gen
+		g.Step(Input{Kind: k, At: at(5)})
+		if g.View().Gen <= old {
+			t.Fatalf("kind %v: generation not bumped", k)
+		}
+		acts := g.Step(verdict(6, old, rules.OK))
+		if g.View().State != StateSuspect || has(acts, Resume) {
+			t.Fatalf("kind %v: in-flight ok resumed: %s %v", k, g.View().State, acts)
+		}
+	}
+}
+
+func TestIdleRestartVerdictAge(t *testing.T) {
+	mk := func() *Group {
+		g := New(time.Minute, false)
+		g.Step(verdict(0, g.View().Gen, rules.OK))
+		return g
+	}
+	g := mk()
+	acts := g.Step(running(120)) // exactly 2 minutes old
+	if g.View().State != StateOK || !has(acts, WantProbe) {
+		t.Fatalf("edge: %s %v", g.View().State, acts)
+	}
+	g = mk()
+	acts = g.Step(running(121))
+	if g.View().State != StateChecking || !has(acts, WantProbe) {
+		t.Fatalf("too old: %s %v", g.View().State, acts)
+	}
+}
+
+func TestIdleSingleUnknownFreezesOnStart(t *testing.T) {
+	g := New(time.Minute, false)
+	g.Step(verdict(0, g.View().Gen, rules.Unknown))
+	acts := g.Step(running(1))
+	if g.View().State != StateSuspect || !has(acts, Freeze) || g.View().Reason != "unknown" {
+		t.Fatalf("%s %q %v", g.View().State, g.View().Reason, acts)
 	}
 }

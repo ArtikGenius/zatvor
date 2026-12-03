@@ -82,6 +82,7 @@ type View struct {
 const (
 	reasonTunnelDown    = "tunnel_down"
 	reasonNotAllowed    = "not_allowed"
+	reasonUnknown       = "unknown"
 	reasonUnknownTwice  = "unknown_twice"
 	reasonSleep         = "sleep"
 	reasonUserPause     = "user_pause"
@@ -110,6 +111,7 @@ type Group struct {
 	// arrives. unknowns counts consecutive unknown verdicts of this generation.
 	hasVerdict bool
 	last       rules.Verdict
+	verdictAt  time.Time
 	unknowns   int
 
 	until    time.Time // pause end
@@ -141,8 +143,8 @@ func (g *Group) bumpGen() {
 	g.hasVerdict, g.last, g.unknowns = false, "", 0
 }
 
-func (g *Group) record(v rules.Verdict) {
-	g.hasVerdict, g.last = true, v
+func (g *Group) record(v rules.Verdict, at time.Time) {
+	g.hasVerdict, g.last, g.verdictAt = true, v, at
 	if v == rules.Unknown {
 		g.unknowns++
 	} else {
@@ -210,10 +212,13 @@ func (g *Group) Step(in Input) []Action {
 		switch g.state {
 		case StateIdle, StateClosed:
 			switch {
-			case g.lastOK():
+			case g.state == StateIdle && g.lastOK() && in.At.Sub(g.verdictAt) <= maxVerdictAge:
 				g.set(StateOK, in.At, "")
-			case g.hasVerdict:
-				return g.freeze(in.At, reasonFor(g.last, g.reason), acts)
+				return append(acts, Action{Kind: WantProbe})
+			case g.state == StateClosed && g.lastOK():
+				g.set(StateOK, in.At, "")
+			case g.hasVerdict && !g.lastOK():
+				return g.freeze(in.At, g.freezeReason(), acts)
 			case g.state == StateIdle:
 				return g.start(in.At, acts)
 			default: // closed, no verdict of this generation yet
@@ -222,7 +227,7 @@ func (g *Group) Step(in Input) []Action {
 		}
 	case AppsGone:
 		g.running = false
-		if g.state != StateIdle {
+		if g.state != StateIdle && g.state != StateClosed {
 			acts = g.unfreeze(acts) // the frozen processes are gone; keep the books balanced
 			g.set(StateIdle, in.At, "")
 		}
@@ -238,7 +243,8 @@ func (g *Group) Step(in Input) []Action {
 		if in.Kind == Sleep {
 			reason = reasonSleep
 		}
-		g.record(rules.Bad)
+		g.bumpGen() // a probe started before the loss must not resume the group
+		g.record(rules.Bad, in.At)
 		if g.state == StateChecking || g.state == StateOK {
 			return g.freeze(in.At, reason, acts)
 		}
@@ -269,13 +275,19 @@ func (g *Group) Step(in Input) []Action {
 	return acts
 }
 
-// reasonFor picks the reason for a freeze caused by a remembered verdict.
-func reasonFor(v rules.Verdict, remembered string) string {
-	if remembered == reasonTunnelDown || remembered == reasonSleep {
-		return remembered
+// maxVerdictAge is how old a remembered ok may be to count when apps start.
+const maxVerdictAge = 2 * time.Minute
+
+// freezeReason picks the reason for a freeze caused by a remembered verdict.
+func (g *Group) freezeReason() string {
+	if g.reason == reasonTunnelDown || g.reason == reasonSleep {
+		return g.reason
 	}
-	if v == rules.Unknown {
-		return reasonUnknownTwice
+	if g.last == rules.Unknown {
+		if g.unknowns >= 2 {
+			return reasonUnknownTwice
+		}
+		return reasonUnknown
 	}
 	return reasonNotAllowed
 }
@@ -287,7 +299,7 @@ func (g *Group) closeGroup(at time.Time, reason string, acts []Action) []Action 
 }
 
 func (g *Group) onVerdict(in Input, acts []Action) []Action {
-	g.record(in.Verdict)
+	g.record(in.Verdict, in.At)
 	switch g.state {
 	case StateIdle:
 		if in.Verdict != rules.OK {
@@ -312,7 +324,11 @@ func (g *Group) onVerdict(in Input, acts []Action) []Action {
 		}
 	case StateClosed:
 		if in.Verdict == rules.OK {
-			g.set(StateOK, in.At, "")
+			if g.running {
+				g.set(StateOK, in.At, "")
+			} else {
+				g.set(StateIdle, in.At, "")
+			}
 		}
 	}
 	return acts
