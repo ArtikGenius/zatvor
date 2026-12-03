@@ -179,9 +179,13 @@ function Test-NoConsole([int]$UiPid, [string]$When) {
     $tree = Get-Tree $UiPid
     Remember-Tree $tree
     $ids = [uint32[]]@($tree | ForEach-Object { [uint32]$_.ProcessId })
+    # CREATE_NO_WINDOW (Task 6: how the UI starts zatvord) gives the supervisor a windowless
+    # console host. That one conhost (its parent a zatvord of the tree) is expected; any
+    # other conhost, or any visible console window, is a failure.
     $conhost = @($tree | Where-Object { $_.Name -eq 'conhost.exe' })
-    if ($conhost.Count -gt 0) { $tree | ForEach-Object { Write-Host ("  tree {0,6} <- {1,6} {2} {3}" -f $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine) } }
-    Check ($conhost.Count -eq 0) "${When}: no conhost.exe in the UI's process tree ($($tree.Count) processes)"
+    $stray = @($conhost | Where-Object { $pp = $_.ParentProcessId; -not (@($tree | Where-Object { [int]$_.ProcessId -eq [int]$pp -and $_.Name -eq 'zatvord.exe' })) })
+    if ($conhost.Count -gt 0) { Write-Host "  ${When}: $($conhost.Count) windowless console host(s) of zatvord (CREATE_NO_WINDOW)" }
+    Check ($stray.Count -eq 0) "${When}: no conhost.exe in the UI's process tree besides the windowless host of the daemon ($($tree.Count) processes, $($stray.Count) other)"
     $vis = @([WinProbe]::VisibleConsoles($ids))
     Check ($vis.Count -eq 0) "${When}: no visible console window of the UI's process tree ($($vis -join ','))"
 }
@@ -299,7 +303,7 @@ try {
     $metrics = Join-Path $OutDir 'metrics.json'
     $json = '{"samples":[' + ((@($samples) | ForEach-Object { '{"id":' + $_.id + ',"t0UnixNs":' + $_.t0UnixNs + '}' }) -join ',') + ']}'
     [IO.File]::WriteAllText($metrics, $json, (New-Object Text.UTF8Encoding $false))
-    Check ($pw.WaitForExit(90000)) 'pixelwatch finished'
+    Check (Wait-For { $pw.HasExited } 90 'pixelwatch to finish') 'pixelwatch finished'
     $screen = Join-Path $OutDir 'screen.json'
     & $Pixelwatch -analyze -metrics $metrics -pixels $pixels -out $screen | Out-Null
     $sc = Get-Content -LiteralPath $screen -Raw | ConvertFrom-Json
