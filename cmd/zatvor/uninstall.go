@@ -108,7 +108,7 @@ func cmdUninstallCleanup(args []string, env func(string) string, stdout, stderr 
 		failed = true
 	}
 	if code := revertOnly(dirs, stdout, stderr); code != exitOK {
-		fmt.Fprintf(stderr, "zatvor: the system proxy and dev-tool settings could not be restored; run \"zatvord --revert-only\" from the install directory, then uninstall again\n")
+		fmt.Fprintf(stderr, "zatvor: the system proxy and dev-tool settings could not be restored; run \"zatvord.exe --revert-only --safe\" from the install directory (if live mode ran here with ZATVOR_ALLOW_LIVE=1 set, set it for one command and use --live instead of --safe), then uninstall again\n")
 		failed = true
 	}
 	if failed {
@@ -154,7 +154,8 @@ const exitLiveRefused = 4
 // was asked to quit still holds the instance lock it tries again. If the
 // live gate refuses live (a build that needs ZATVOR_ALLOW_LIVE, see ADR
 // 0006), live never ran, so no live journal can be pending: the revert runs
-// again without the flag, for the safe journal, and its result counts.
+// again with --safe, for the safe journal, and its result counts. The flag
+// is needed: in a live build no flag means live, which the gate refuses again.
 func revertOnly(dirs appdir.Dirs, stdout, stderr io.Writer) int {
 	code := revertOnlyRun(dirs, stdout, stderr, true)
 	if code == exitLiveRefused {
@@ -173,6 +174,8 @@ func revertOnlyRun(dirs appdir.Dirs, stdout, stderr io.Writer, live bool) int {
 	args := []string{"--revert-only"}
 	if live {
 		args = append(args, "--live")
+	} else {
+		args = append(args, "--safe")
 	}
 	args = append(args, "--data-dir", dirs.Data)
 	deadline := time.Now().Add(revertWait)

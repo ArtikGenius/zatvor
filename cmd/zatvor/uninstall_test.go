@@ -166,7 +166,7 @@ func TestUninstallCleanupRevertFailureFails(t *testing.T) {
 	base, _ := setup(t)
 	useZatvord(t, func() (string, error) { return filepath.Join(t.TempDir(), "no-such-zatvord"), nil })
 	code, _, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
-	if code != 1 || !strings.Contains(errOut, "zatvord --revert-only") {
+	if code != 1 || !strings.Contains(errOut, "zatvord.exe --revert-only --safe") {
 		t.Fatalf("exit %d, stderr %q; want 1 and how to recover", code, errOut)
 	}
 }
@@ -251,8 +251,8 @@ func TestUninstallCleanupFallsBackToSafeRevert(t *testing.T) {
 	rec := fakeZatvord(t, "4,0")
 	code, out, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
 	got := calls(t, rec)
-	if code != 0 || len(got) != 2 || !strings.Contains(got[0], "--live") || strings.Contains(got[1], "--live") || !strings.Contains(got[1], "--revert-only") {
-		t.Fatalf("exit %d (%s %s), calls %q; want --live, then the same without it", code, out, errOut, got)
+	if code != 0 || len(got) != 2 || !strings.Contains(got[0], "--live") || strings.Contains(got[1], "--live") || !strings.Contains(got[1], "--revert-only --safe --data-dir "+base) {
+		t.Fatalf("exit %d (%s %s), calls %q; want --live, then --revert-only --safe (a live build with no flag means live and the gate refuses it again)", code, out, errOut, got)
 	}
 }
 
@@ -260,7 +260,7 @@ func TestUninstallCleanupFallbackFailureFails(t *testing.T) {
 	base, _ := setup(t)
 	rec := fakeZatvord(t, "4,1")
 	code, _, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
-	if code != 1 || len(calls(t, rec)) != 2 || !strings.Contains(errOut, "zatvord --revert-only") {
+	if code != 1 || len(calls(t, rec)) != 2 || !strings.Contains(errOut, "zatvord.exe --revert-only --safe") {
 		t.Fatalf("exit %d, calls %q, stderr %q; want 1 after a failed fallback", code, calls(t, rec), errOut)
 	}
 }

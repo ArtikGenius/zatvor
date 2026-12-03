@@ -90,11 +90,11 @@
          "zatvor.exe uninstall-cleanup" asks a running zatvor-ui to exit
          (through a marker file it reads, not by looking for processes),
          stops the daemon (it restores the system proxy on its way out) and
-         always runs the revert-only flag of zatvord. Immediate, so it runs as the
+         runs the revert-only flag of zatvord (live, then safe if the live gate refuses). Immediate, so it runs as the
          installing user, whose %LOCALAPPDATA%\Zatvor it reads. Return=check:
          if the system could not be restored the uninstall (or upgrade)
          fails and Zatvor stays installed, so nothing is left pointing at a
-         dead proxy; recover by running "zatvord" with its revert-only flag from the
+         dead proxy; recover by running "zatvord --revert-only --safe" from the
          install directory and uninstalling again. Its output goes to
          %TEMP%\zatvor-uninstall-cleanup.log. Other users' journals: stage 3. -->
     <CustomAction Id="ZatvorUninstallCleanup" Directory="INSTALLFOLDER"

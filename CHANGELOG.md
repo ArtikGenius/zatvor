@@ -8,7 +8,7 @@ All notable changes to Zatvor are recorded here.
 
 - `ui`: Tauri 2 tray popup and panel (overview, profiles and subscriptions, routing, settings, about), first run with the device warning, ru/en and dark/light. The Rust core is the only API client; the page never sees the token ([ADR 0014](docs/decisions/0014-ui-process-model.md)). Autostart is one HKLM `Run` value plus the `startAtLogin` setting.
 - `docs`: ADR 0014 (UI process model); ADR 0005 settled (Mac check done 2026-11-22); ADR 0009 transport settled (HTTP only); README install and first run; stage 1c acceptance checklist (Russian).
-- `installer`: per-machine MSI (WiX 5.0.2, live build), portable safe-only zip and macOS CLI tarball (universal `zatvord`, `zatvor`, Xray). The uninstaller runs `zatvor uninstall-cleanup` (quit the daemon, or `zatvord --revert-only`) before removing files. Inno prototype removed. `tools/testserver` (tag `systemtest`) is the CI-only local test server.
+- `installer`: per-machine MSI (WiX 5.0.2, live build), portable safe-only zip and macOS CLI tarball (universal `zatvord`, `zatvor`, Xray). The uninstaller runs `zatvor uninstall-cleanup` (quit the daemon, or `zatvord --revert-only --safe`) before removing files. Inno prototype removed. `tools/testserver` (tag `systemtest`) is the CI-only local test server.
 
 ### Stage 1b (zatvord on Windows)
 

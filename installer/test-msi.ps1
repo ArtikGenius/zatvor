@@ -173,9 +173,10 @@ function Assert-Gone([string]$When) {
     Check (-not (@(Get-MachinePathEntries) -contains $InstallDir.TrimEnd('\'))) "${When}: machine PATH has no Zatvor entry"
     Check (@(Get-Arp).Count -eq 0) "${When}: no ARP entry"
     Check (Test-Path -LiteralPath $UserData) "${When}: user data (%LOCALAPPDATA%\Zatvor) kept"
-    # (the test server's own xray.exe runs from elsewhere)
-    $left = @(Get-Process zatvord, zatvor-ui, xray -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -ne 'xray' -or "$($_.Path)" -like "$InstallDir*" })
-    Check ($left.Count -eq 0) "${When}: no Zatvor process left ($(($left | ForEach-Object { $_.ProcessName }) -join ','))"
+    # Processes running from the install directory (by image path, never by
+    # name: the test server's own xray.exe runs from elsewhere).
+    $left = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { "$($_.Path)" -like "$InstallDir\*" })
+    Check ($left.Count -eq 0) "${When}: no process of the install directory left ($(($left | ForEach-Object { $_.Id }) -join ','))"
 }
 
 # Connects the installed daemon to the test server and returns its mixed address (the registry proxy).
@@ -264,7 +265,6 @@ try {
     [void](Connect-ThroughTestServer $ts)
     & taskkill.exe /F /T /PID $daemon.Id | Out-Host # the supervisor and its child at once: nothing reverts
     Start-Sleep -Seconds 2
-    Get-Process xray -ErrorAction SilentlyContinue | Stop-Process -Force
     $stuck = Get-ProxySnapshot
     Check ($stuck.ProxyEnable -eq 1 -and $stuck.ProxyServer -like '127.0.0.1:*') "B: the killed daemon left the proxy set ($(Format-Snapshot $stuck))"
     Check ((Uninstall-Zatvor 'uninstall-b') -eq 0) 'B: uninstall with no daemon succeeds'
@@ -272,6 +272,28 @@ try {
     Assert-Gone 'B'
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "B: system proxy equals the one before install ($(Format-Snapshot $after))"
+
+    # ---- scenario C: a real machine has no ZATVOR_ALLOW_LIVE (STATUS "Release blocker") ----
+    # The live daemon refuses live there, so "zatvord --revert-only --live" exits 4 and the
+    # cleanup must fall back to the safe journal and still let the uninstall through. The
+    # variable is removed machine-level (CI runner only, restored below and in finally) and
+    # from this process, whose environment an immediate action may inherit.
+    Check ((Install-Msi $Msi 'install-c') -eq 0) 'C: fresh install of the release MSI'
+    Remove-Item -LiteralPath (Join-Path $UserData 'run\api.json') -Force -ErrorAction SilentlyContinue
+    try {
+        Set-RunnerLiveGate $false
+        Remove-Item Env:ZATVOR_ALLOW_LIVE -ErrorAction SilentlyContinue
+        Check ((Uninstall-Zatvor 'uninstall-c') -eq 0) 'C: uninstall succeeds without ZATVOR_ALLOW_LIVE on the machine'
+        Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-c.txt') -ErrorAction SilentlyContinue
+        $cleanup = Get-Content -LiteralPath (Join-Path $LogDir 'uninstall-cleanup-c.txt') -ErrorAction SilentlyContinue | Out-String
+        Check ($cleanup -match 'reverting the safe journal only') 'C: the cleanup took the safe fallback'
+    } finally {
+        $env:ZATVOR_ALLOW_LIVE = '1'
+        Set-RunnerLiveGate $true
+    }
+    Assert-Gone 'C'
+    $after = Get-ProxySnapshot
+    Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "C: system proxy equals the one before install ($(Format-Snapshot $after))"
 
     # ---- the portable zip: safe-only, changes nothing ----
     if ($Zip) {

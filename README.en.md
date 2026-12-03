@@ -21,7 +21,7 @@ Check `SHA256SUMS` next to the files. The builds are unsigned, so Windows and ma
 
 First run: paste a subscription link (or a single server link, or a config file). Before adding it, Zatvor warns that the provider will see a new device: adding registers it with the provider and takes one place in the device limit. Then the app connects and checks the tunnel.
 
-Uninstalling the MSI stops the daemon and restores the system proxy; if that cannot be done, the uninstall fails and Zatvor stays installed. Then run `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only` as the same user and uninstall again (the failed step's output is in `%TEMP%\zatvor-uninstall-cleanup.log`). Your data in `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
+Uninstalling the MSI stops the daemon and restores the system proxy; if that cannot be done, the uninstall fails and Zatvor stays installed. Then run `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only --safe` as the same user (without `--safe` the MSI build wants `ZATVOR_ALLOW_LIVE=1` and refuses; if live mode ever ran with that variable set, set it for one command and use `--revert-only --live`) and uninstall again (the failed step's output is in `%TEMP%\zatvor-uninstall-cleanup.log`). Your data in `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
 
 ## What Zatvor sends
 
