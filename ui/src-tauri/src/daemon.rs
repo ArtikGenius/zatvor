@@ -95,13 +95,18 @@ const UNINSTALL_MARKER: &str = "uninstalling";
 /// A marker older than this is left over from an uninstall that failed.
 const MARKER_FRESH: Duration = Duration::from_secs(600);
 
+/// Whether a fresh marker is there (an uninstall or upgrade is under way).
+fn uninstalling(run: &Path) -> bool {
+    std::fs::metadata(run.join(UNINSTALL_MARKER))
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map_or(true, |age| age < MARKER_FRESH))
+        .unwrap_or(false)
+}
+
 /// Removes the marker and returns true when a fresh one is there.
 pub fn take_uninstall_marker(run: &Path) -> bool {
     let p = run.join(UNINSTALL_MARKER);
-    let fresh = std::fs::metadata(&p)
-        .and_then(|m| m.modified())
-        .map(|t| t.elapsed().map_or(true, |age| age < MARKER_FRESH))
-        .unwrap_or(false);
+    let fresh = uninstalling(run);
     if p.exists() {
         let _ = std::fs::remove_file(&p);
     }
@@ -225,11 +230,19 @@ impl Daemon {
     }
 
     /// A verified daemon, started (once, across concurrent callers) if there
-    /// is none. spawned is true when this call started it.
+    /// is none. spawned is true when this call started it. None is started
+    /// while an uninstall marker is fresh: the uninstaller writes it before
+    /// it stops the daemon, so a UI that comes here after that (one still
+    /// starting up, or the page's Start button) would otherwise leave a new
+    /// daemon running from the files being removed. The marker stays for
+    /// watch, which exits the app.
     pub fn ensure(&self) -> Result<(Conn, bool), Value> {
         let _one = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = self.current() {
             return Ok((c, false));
+        }
+        if uninstalling(&self.run) {
+            return Err(not_running());
         }
         (self.spawn)().map_err(|_| not_running())?;
         let end = Instant::now() + self.start_wait;
@@ -594,6 +607,39 @@ mod tests {
         h.join().unwrap(); // watch returns instead of reconnecting forever
         assert_eq!(rec.events.lock().unwrap().last().unwrap(), "exit");
         assert!(!run.join(UNINSTALL_MARKER).exists(), "the marker is the acknowledgement: it is removed");
+    }
+
+    #[test]
+    fn no_start_while_uninstalling() {
+        // The uninstaller wrote the marker and stopped the daemon before the
+        // UI (slow to start on a cold machine) got to ensure: starting one
+        // now would leave it running from the files being removed.
+        let run = tempdir("no-start-uninstalling");
+        std::fs::write(run.join(UNINSTALL_MARKER), b"").unwrap();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let sp = spawns.clone();
+        let mut d = Daemon::new(
+            run.clone(),
+            Box::new(move || {
+                sp.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        d.start_wait = Duration::from_millis(200);
+        assert_eq!(d.ensure().unwrap_err()["code"], api::DAEMON_NOT_RUNNING);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0, "a daemon was started during an uninstall");
+        assert!(run.join(UNINSTALL_MARKER).exists(), "the marker is left for watch, which exits the app");
+        // a stale marker (a failed uninstall long ago) does not block a start
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(run.join(UNINSTALL_MARKER)).unwrap().set_modified(old).unwrap();
+        assert!(d.ensure().is_err());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        // a daemon that is still running is used as before
+        std::fs::write(run.join(UNINSTALL_MARKER), b"").unwrap();
+        let f = ok_api();
+        write_discovery(&run, f.port, std::process::id());
+        assert!(!d.ensure().unwrap().1);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
     }
 
     #[test]
