@@ -189,7 +189,7 @@ jobs:
       - name: smoke test (the arm64 slice runs here)
         run: |
           d="dist/zatvor-macos-cli-$ZATVOR_VERSION"
-          lipo -archs "$d/zatvord" "$d/zatvor" "$d/xray"
+          for f in zatvord zatvor xray; do echo "$f: $(lipo -archs "$d/$f")"; done
           test "$("$d/zatvord" --version)" = "$ZATVOR_VERSION"
           test "$("$d/zatvord" --print-mode)" = "safe (build default)"
           "$d/xray" version | head -1
