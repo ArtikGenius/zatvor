@@ -169,7 +169,7 @@ Deferred minor review findings from 1b:
 ## Build modes and what is verified
 
 - MSI and macOS CLI: `live` builds; the portable zip: `safe-only` ([0004](decisions/0004-safe-mode-and-test-guard.md)). Off Windows `live` resolves to safe, so the Mac check changes nothing system-wide.
-- The live MSI needs no `ZATVOR_ALLOW_LIVE` (ADR 0004). A code change to that is pending the owner's decision. The live MSI is not yet verified on a real system.
+- **Release blocker:** the live MSI build still requires `ZATVOR_ALLOW_LIVE=1` (daemon `liveGate`), although ADR 0004 says it needs none. The owner approved the fix on 2026-12-03 (`safemode.LiveBuild()`, `Options.LiveBuild`, Windows only) and deferred it to before the first public release. Until then an MSI-installed daemon refuses live without the variable; the CI test sets it on the runner only. The live MSI is not yet verified on a real system.
 - Data: `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
 - Artur's main PC runs only the portable safe build; nothing of this stage is installed there.
 

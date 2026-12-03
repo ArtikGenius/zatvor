@@ -144,19 +144,41 @@ type lenient struct{ w io.Writer }
 
 func (l lenient) Write(p []byte) (int, error) { _, _ = l.w.Write(p); return len(p), nil }
 
+// exitLiveRefused is zatvord --revert-only's "the live gate refused live".
+const exitLiveRefused = 4
+
 // revertOnly runs the daemon's own one-shot revert and returns its exit
-// code (exitOK when it reverted or had nothing to revert). While a daemon
-// that was asked to quit still holds the instance lock it tries again.
+// code (exitOK when it reverted or had nothing to revert). It asks for live
+// with --live, which beats ZATVOR_SAFE in the user's environment, so the
+// live journal is reverted whatever that variable says. While a daemon that
+// was asked to quit still holds the instance lock it tries again. If the
+// live gate refuses live (a build that needs ZATVOR_ALLOW_LIVE, see ADR
+// 0006), live never ran, so no live journal can be pending: the revert runs
+// again without the flag, for the safe journal, and its result counts.
 func revertOnly(dirs appdir.Dirs, stdout, stderr io.Writer) int {
+	code := revertOnlyRun(dirs, stdout, stderr, true)
+	if code == exitLiveRefused {
+		fmt.Fprintln(stdout, "live mode is not allowed in this build: reverting the safe journal only")
+		code = revertOnlyRun(dirs, stdout, stderr, false)
+	}
+	return code
+}
+
+func revertOnlyRun(dirs appdir.Dirs, stdout, stderr io.Writer, live bool) int {
 	exe, err := zatvordPath()
 	if err != nil {
 		fmt.Fprintf(stderr, "zatvor: %v\n", err)
 		return exitError
 	}
+	args := []string{"--revert-only"}
+	if live {
+		args = append(args, "--live")
+	}
+	args = append(args, "--data-dir", dirs.Data)
 	deadline := time.Now().Add(revertWait)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		cmd := exec.CommandContext(ctx, exe, "--revert-only", "--data-dir", dirs.Data)
+		cmd := exec.CommandContext(ctx, exe, args...)
 		cmd.Stdout, cmd.Stderr = stdout, stderr
 		err := cmd.Run()
 		cancel()

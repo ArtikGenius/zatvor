@@ -46,8 +46,9 @@ the page anything secret. Stage 1c also has to decide how the UI starts at login
 
 Per [0004](0004-safe-mode-and-test-guard.md) "Release builds": the MSI and the macOS CLI are `live` builds, the
 portable zip is `safe-only`. Off Windows `live` resolves to safe, so on a Mac only Xray's local ports are used
-and no system setting changes. The live MSI build needs no `ZATVOR_ALLOW_LIVE`; the owner has not yet decided
-on a code change to that, and the live MSI is not verified on a real system. The developer's main PC runs only
+and no system setting changes. ADR 0004 says the live MSI build needs no `ZATVOR_ALLOW_LIVE`, but the daemon's `liveGate` still
+requires it; the owner approved the fix on 2026-12-03 and deferred it to before the first public release (STATUS
+"Release blocker"). The live MSI is not verified on a real system. The developer's main PC runs only
 the portable safe build.
 
 ## CI additions

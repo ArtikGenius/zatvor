@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -182,5 +184,92 @@ func TestUninstallCleanupLog(t *testing.T) {
 	code, _, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base, "--log", t.TempDir())
 	if code != 1 || strings.Count(errOut, "cannot write the log") != 1 {
 		t.Fatalf("exit %d, stderr %q; want one \"cannot write the log\" line", code, errOut)
+	}
+}
+
+// ---- the re-exec helper: a fake zatvord that records how it was called ----
+
+// TestMain turns this test binary into the fake zatvord when
+// ZATVOR_FAKE_ZATVORD names a file: it appends one line per call (its
+// arguments and the ZATVOR_SAFE it saw) and exits with the next code of
+// ZATVOR_FAKE_CODES (comma separated, one per call; 0 when used up).
+func TestMain(m *testing.M) {
+	if rec := os.Getenv("ZATVOR_FAKE_ZATVORD"); rec != "" {
+		f, _ := os.OpenFile(rec, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		fmt.Fprintf(f, "%s SAFE=%s\n", strings.Join(os.Args[1:], " "), os.Getenv("ZATVOR_SAFE"))
+		f.Close()
+		codes := strings.Split(os.Getenv("ZATVOR_FAKE_CODES"), ",")
+		b, _ := os.ReadFile(rec)
+		n := strings.Count(string(b), "\n") - 1
+		code := 0
+		if n < len(codes) {
+			code, _ = strconv.Atoi(codes[n])
+		}
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
+
+// fakeZatvord wires the helper in as the revert command and returns the
+// file that records its calls.
+func fakeZatvord(t *testing.T, codes string) string {
+	t.Helper()
+	rec := filepath.Join(t.TempDir(), "calls.txt")
+	t.Setenv("ZATVOR_FAKE_ZATVORD", rec)
+	t.Setenv("ZATVOR_FAKE_CODES", codes)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	useZatvord(t, func() (string, error) { return self, nil })
+	return rec
+}
+
+func calls(t *testing.T, rec string) []string {
+	t.Helper()
+	b, _ := os.ReadFile(rec)
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+// ZATVOR_SAFE=1 in the user's environment must not turn the uninstall's
+// revert into a safe one: --live beats it.
+func TestUninstallCleanupAsksForLiveDespiteZatvorSafe(t *testing.T) {
+	base, _ := setup(t)
+	rec := fakeZatvord(t, "0")
+	t.Setenv("ZATVOR_SAFE", "1")
+	code, _, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
+	got := calls(t, rec)
+	if code != 0 || len(got) != 1 || !strings.Contains(got[0], "--revert-only --live --data-dir "+base) {
+		t.Fatalf("exit %d (%s), calls %q; want one --revert-only --live call", code, errOut, got)
+	}
+}
+
+// When the live gate refuses live there is no live journal: the safe revert
+// runs and its clean result is success.
+func TestUninstallCleanupFallsBackToSafeRevert(t *testing.T) {
+	base, _ := setup(t)
+	rec := fakeZatvord(t, "4,0")
+	code, out, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
+	got := calls(t, rec)
+	if code != 0 || len(got) != 2 || !strings.Contains(got[0], "--live") || strings.Contains(got[1], "--live") || !strings.Contains(got[1], "--revert-only") {
+		t.Fatalf("exit %d (%s %s), calls %q; want --live, then the same without it", code, out, errOut, got)
+	}
+}
+
+func TestUninstallCleanupFallbackFailureFails(t *testing.T) {
+	base, _ := setup(t)
+	rec := fakeZatvord(t, "4,1")
+	code, _, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
+	if code != 1 || len(calls(t, rec)) != 2 || !strings.Contains(errOut, "zatvord --revert-only") {
+		t.Fatalf("exit %d, calls %q, stderr %q; want 1 after a failed fallback", code, calls(t, rec), errOut)
+	}
+}
+
+func TestUninstallCleanupFailedLiveRevertFailsWithoutFallback(t *testing.T) {
+	base, _ := setup(t)
+	rec := fakeZatvord(t, "1")
+	code, _, _ := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
+	if code != 1 || len(calls(t, rec)) != 1 {
+		t.Fatalf("exit %d, calls %q; want 1 and no fallback for a failed revert", code, calls(t, rec))
 	}
 }

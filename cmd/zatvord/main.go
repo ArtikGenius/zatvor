@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -171,6 +172,10 @@ func openSupervisorJournal(opts daemon.Options, name string) (*daemon.RevertSet,
 // that failed.
 const exitDaemonRunning = 3
 
+// exitLiveRefused: the mode is live and the live gate refused it, so
+// nothing was opened or reverted.
+const exitLiveRefused = 4
+
 // runRevertOnly is the supervisor's revert (the journal of opts.Mode, its
 // reverters, then the dev-tool cleanup) run once, for the uninstaller when
 // no daemon runs. It takes the instance lock like the supervisor and
@@ -178,6 +183,10 @@ const exitDaemonRunning = 3
 func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
 	name := instance.Name(opts.Dirs)
 	rv, already, err := openSupervisorJournal(opts, name)
+	if errors.Is(err, daemon.ErrLiveRefused) {
+		fmt.Fprintf(stderr, "zatvord: %v\n", err)
+		return exitLiveRefused
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "zatvord: %v\n", err)
 		return 1

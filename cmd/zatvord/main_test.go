@@ -418,3 +418,17 @@ func pending(t *testing.T, dir string) []journal.Entry {
 	}
 	return p
 }
+
+// A live revert that the live gate refuses opens nothing and says so with
+// its own exit code (the uninstaller then falls back to the safe revert).
+func TestRevertOnlyLiveRefusedExitCode(t *testing.T) {
+	dirs, err := appdir.Resolve(filepath.Join(t.TempDir(), "zatvor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := daemon.Options{Dirs: dirs, Mode: safemode.Live, Env: func(string) string { return "" }}
+	var out, errOut bytes.Buffer
+	if code := runRevertOnly(opts, &out, &errOut); code != exitLiveRefused {
+		t.Fatalf("exit %d (%s), want %d", code, errOut.String(), exitLiveRefused)
+	}
+}

@@ -98,6 +98,14 @@ The service part is an argument from the formats' design. Stage 0c did not build
 - The Inno-specific branch (`/VERYSILENT` for `.exe`) in `install.ps1` and `proto/installer/inno` were removed
   in stage 1c (Task 10). The release MSI is `installer/zatvor.wxs`, built by `installer/build.ps1` and tested by
   `installer/test-msi.ps1` on CI runners only.
+- Live gate and the uninstall revert (stage 1c, Task 10): `uninstall-cleanup` runs `zatvord --revert-only --live`
+  (the flag beats `ZATVOR_SAFE` in the user's environment). While `liveGate` still demands `ZATVOR_ALLOW_LIVE=1`
+  (deferred to before the first public release, STATUS "Release blocker"), a build without it exits 4 and the
+  cleanup falls back to `zatvord --revert-only` for the safe journal; a clean result is success, because without
+  the gate live never ran and no live journal can be pending. Edge: a user who once ran live with
+  `ZATVOR_ALLOW_LIVE=1` set and later removed it can have a live journal that the uninstall does not revert. Recovery:
+  set `ZATVOR_ALLOW_LIVE=1` for one command, run `"%ProgramFiles%\Zatvor\zatvord.exe" --revert-only --live`, then
+  uninstall. The edge disappears when the gate fix lands.
 - Uninstall and upgrade (stage 1c, Task 10): the MSI runs `zatvor uninstall-cleanup` before InstallValidate. It
   writes a marker file in the run directory (a running UI exits when its daemon is gone and removes the marker),
   quits the daemon, then always runs `zatvord --revert-only`. The action is `Return="check"`: if the system could

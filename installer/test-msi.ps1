@@ -49,6 +49,18 @@ if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') {
 # The live-mode gate of the system tests (ADR 0004, internal/systest): this
 # is a CI runner, so live may be allowed. The MSI build is live by itself.
 $env:ZATVOR_ALLOW_LIVE = '1'
+# The MSI's uninstall action runs in the Windows Installer service, which does
+# not see this process's environment, and the live build is still gated by
+# ZATVOR_ALLOW_LIVE (daemon liveGate; the fix is deferred to before the first
+# public release, docs/STATUS.md). So, on this disposable runner only, the
+# variable is also set machine-wide here and removed again in the finally
+# block. Nothing shipped (MSI, build.ps1, the binaries) sets it.
+function Set-RunnerLiveGate([bool]$On) {
+    if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'machine-level gate only on CI runners' }
+    [Environment]::SetEnvironmentVariable('ZATVOR_ALLOW_LIVE', $(if ($On) { '1' } else { $null }), 'Machine')
+    # a stopped service starts again with the current machine environment
+    Stop-Service -Name msiserver -Force -ErrorAction SilentlyContinue
+}
 Remove-Item Env:ZATVOR_SAFE -ErrorAction SilentlyContinue
 
 $Msi = (Resolve-Path $Msi).Path
@@ -186,6 +198,7 @@ function Connect-ThroughTestServer($ts) {
 $ts = $null
 $ui = $null
 try {
+    Set-RunnerLiveGate $true
     $before = Get-ProxySnapshot
     "system proxy before install: $(Format-Snapshot $before)"
     if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name Zatvor -ErrorAction SilentlyContinue) -or @(Get-Arp).Count -gt 0 -or (Test-Path $InstallDir)) {
@@ -280,6 +293,7 @@ try {
     Write-Host "exception: $($_.Exception.Message)"
     Write-Host $_.ScriptStackTrace
 } finally {
+    try { Set-RunnerLiveGate $false } catch { Write-Host "could not remove the machine-level ZATVOR_ALLOW_LIVE: $($_.Exception.Message)" }
     if ($ui -and -not $ui.HasExited) { Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue }
     if ($ts) { Stop-Process -Id $ts.Process.Id -Force -ErrorAction SilentlyContinue }
     if ($failures.Count -gt 0) { Show-Logs }
