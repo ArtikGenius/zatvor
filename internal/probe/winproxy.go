@@ -46,7 +46,7 @@ func systemProxyPath(w winHTTP) Path {
 		},
 		// With a proxy the family's route is the proxy's business; when the
 		// system setting resolves to direct, ask the OS routing table.
-		routes: func(family int) bool {
+		routes: func(ctx context.Context, family int) bool {
 			u := IPv4Services[0]
 			if family == 6 {
 				u = IPv6Services[0]
@@ -55,8 +55,6 @@ func systemProxyPath(w winHTTP) Path {
 			if err != nil {
 				return true
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), window)
-			defer cancel()
 			cfg, err := w.IEConfig()
 			if err != nil {
 				return true

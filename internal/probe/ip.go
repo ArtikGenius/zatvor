@@ -47,13 +47,16 @@ func IPFirstAgree(ctx context.Context, p Path, family int, services []string, ge
 	return ask(ctx, p, family, services, gen, true)
 }
 
+// routeCheckLimit bounds the route check made after the answers are in.
+const routeCheckLimit = 2 * time.Second
+
 type reply struct {
 	addr netip.Addr
 	err  error
 }
 
-func ask(ctx context.Context, p Path, family int, services []string, gen uint64, early bool) Result {
-	ctx, cancel := context.WithTimeout(ctx, window)
+func ask(parent context.Context, p Path, family int, services []string, gen uint64, early bool) Result {
+	ctx, cancel := context.WithTimeout(parent, window)
 	defer cancel()
 	type item struct {
 		svc string
@@ -93,9 +96,14 @@ collect:
 	if len(answers) >= 2 {
 		res.Status = StatusOK
 	}
-	if family == 6 && len(answers) == 0 && len(services) > 0 &&
-		((failed > 0 && unreach == failed) || !p.hasRoute(6)) && p.hasRoute(4) {
-		res.Status = StatusNone
+	if family == 6 && len(answers) == 0 && len(services) > 0 {
+		// The route check runs under the caller's context (the probe window
+		// is spent by now) with its own short bound.
+		rctx, rcancel := context.WithTimeout(parent, routeCheckLimit)
+		defer rcancel()
+		if ((failed > 0 && unreach == failed) || !p.hasRoute(rctx, 6)) && p.hasRoute(rctx, 4) {
+			res.Status = StatusNone
+		}
 	}
 	return res
 }

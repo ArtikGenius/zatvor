@@ -163,7 +163,7 @@ func TestIPv6None(t *testing.T) {
 	}
 	// A path that says it has no route of the family is none as well.
 	p := flaky
-	p.routes = func(f int) bool { return f != 6 }
+	p.routes = func(_ context.Context, f int) bool { return f != 6 }
 	if got := IP(context.Background(), p, 6, IPv6Services, 1).Status; got != StatusNone {
 		t.Fatalf("no-route status = %s, want none", got)
 	}
@@ -287,7 +287,7 @@ func TestNoneOnlyForIPv6(t *testing.T) {
 	}
 	// IPv6 with IPv4 also down is an outage, not "no IPv6".
 	p := down
-	p.routes = func(int) bool { return false }
+	p.routes = func(context.Context, int) bool { return false }
 	if got := IP(context.Background(), p, 6, IPv6Services, 1).Status; got != StatusUnknown {
 		t.Fatalf("both down = %s, want unknown", got)
 	}
@@ -348,5 +348,33 @@ func TestZeroPathIsDirect(t *testing.T) {
 	var p Path
 	if !p.isDirect() {
 		t.Fatal("zero Path is not direct")
+	}
+}
+
+func TestNonePositiveENETUNREACH(t *testing.T) {
+	down := FromDialer(func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Err: syscall.ENETUNREACH}
+	})
+	down.routes = func(context.Context, int) bool { return true } // IPv4 route present
+	if got := IP(context.Background(), down, 6, IPv6Services, 1).Status; got != StatusNone {
+		t.Fatalf("status = %s, want none", got)
+	}
+}
+
+// Family 6 through a system proxy whose lookup hangs: the whole probe,
+// route check included, stays within the caller's context.
+func TestIPv6SlowProxyLookupBounded(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	p := systemProxyPath(&slowWinHTTP{block: block})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := IP(ctx, p, 6, IPv6Services, 1)
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("took %v, want within the caller's 300 ms plus slack", d)
+	}
+	if res.Status != StatusUnknown {
+		t.Fatalf("status = %s, want unknown", res.Status)
 	}
 }

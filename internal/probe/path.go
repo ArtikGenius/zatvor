@@ -47,7 +47,7 @@ type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 type Path struct {
 	dial   Dialer
 	proxy  func(*http.Request) (*url.URL, error)
-	routes func(family int) bool // nil: Direct asks the OS, others assume a route
+	routes func(ctx context.Context, family int) bool // nil: Direct asks the OS, others assume a route
 }
 
 // isDirect reports a path with neither dialer nor proxy.
@@ -108,9 +108,9 @@ func (p Path) ProxyFor(rawURL string) (*url.URL, error) {
 }
 
 // hasRoute reports whether the path says it can reach family (4 or 6).
-func (p Path) hasRoute(family int) bool {
+func (p Path) hasRoute(ctx context.Context, family int) bool {
 	if p.routes != nil {
-		return p.routes(family)
+		return p.routes(ctx, family)
 	}
 	return !p.isDirect() || directRoute(family)
 }
