@@ -203,3 +203,28 @@ func formatMAC(b []byte) string {
 	}
 	return string(out)
 }
+
+// Fanout copies every event of in to n new channels, each buffered like the
+// channel of Start (8) and never blocking the producer: a full channel
+// merges its pending events as hub.deliver does, so the latest event is
+// never lost and a slow consumer never delays the others. The channels are
+// closed when in is closed.
+func Fanout(in <-chan Event, n int) []<-chan Event {
+	hubs := make([]*hub, n)
+	outs := make([]<-chan Event, n)
+	for i := range hubs {
+		hubs[i] = newHub()
+		outs[i] = hubs[i].out
+	}
+	go func() {
+		for ev := range in {
+			for _, h := range hubs {
+				h.deliver(ev)
+			}
+		}
+		for _, h := range hubs {
+			h.close()
+		}
+	}()
+	return outs
+}

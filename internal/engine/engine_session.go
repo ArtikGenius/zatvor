@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/gen"
+	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/sysproxy"
 	"github.com/ArtikGenius/zatvor/internal/xrayrun"
 )
@@ -16,7 +17,8 @@ import (
 func (e *Engine) loop(s *session) {
 	defer close(s.done)
 	drift := e.d.Clock.After(driftInterval)
-	var recheck, switchAgain <-chan time.Time
+	var recheck, switchAgain, failT <-chan time.Time
+	health := e.d.Clock.After(healthInterval)
 	var fetched chan error
 	if s.bootstrap {
 		fetched = make(chan error, 1)
@@ -42,9 +44,27 @@ func (e *Engine) loop(s *session) {
 		}
 	}
 	for {
+		// Failover: asked after 30 s in Degraded, and again every 30 s.
+		switch {
+		case e.d.Failover == nil || e.phaseOf(s) != Degraded:
+			failT = nil
+		case failT == nil:
+			failT = e.d.Clock.After(failoverAfter)
+		}
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-health:
+			arm(e.onHealth(s))
+			health = e.d.Clock.After(healthInterval)
+		case <-s.netKick:
+			arm(e.onNetKick(s))
+		case <-failT:
+			failT = nil
+			if p, ok := e.askFailover(s); ok {
+				// Connect tears this session down, so the loop ends.
+				_ = e.Connect(context.Background(), p)
+			}
 		case ev := <-s.events: // nil (blocks) while no runner is adopted
 			arm(e.onRunnerEvent(s, ev))
 		case <-drift:
@@ -77,6 +97,71 @@ func (e *Engine) recheckState(s *session) (revertPending, connected bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return s.revertPending, e.sess == s && e.st.Phase == Connected
+}
+
+// phaseOf is the phase while s is the current session, else "".
+func (e *Engine) phaseOf(s *session) Phase {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sess != s {
+		return ""
+	}
+	return e.st.Phase
+}
+
+// askFailover asks Deps.Failover for the profile to switch to; ok only
+// while s is still Degraded.
+func (e *Engine) askFailover(s *session) (profile.Profile, bool) {
+	if e.d.Failover == nil || s.ctx.Err() != nil || e.phaseOf(s) != Degraded {
+		return profile.Profile{}, false
+	}
+	p, ok := e.d.Failover()
+	if !ok || s.ctx.Err() != nil || e.phaseOf(s) != Degraded {
+		return profile.Profile{}, false
+	}
+	return p, true
+}
+
+// onHealth is the 60 s tunnel check. It reports whether a re-check should
+// be scheduled.
+func (e *Engine) onHealth(s *session) bool {
+	if !e.lock(s) {
+		return false
+	}
+	defer e.opMu.Unlock()
+	return e.healthLocked(s)
+}
+
+// onNetKick re-checks at once after a network event: the tunnel check while
+// Connected, a recovery attempt while Degraded.
+func (e *Engine) onNetKick(s *session) bool {
+	if !e.lock(s) {
+		return false
+	}
+	defer e.opMu.Unlock()
+	if e.phaseOf(s) == Degraded {
+		return e.recheckLocked(s)
+	}
+	return e.healthLocked(s)
+}
+
+// healthLocked checks the tunnel of a Connected session (with the K18
+// retry); a failed or unknown check degrades it like a lost Xray. Results
+// of an older network generation never reach the state.
+func (e *Engine) healthLocked(s *session) bool {
+	if e.phaseOf(s) != Connected || !s.xrayUp || !s.applied {
+		return false
+	}
+	res := e.checkRetry(s.work, s.in)
+	if s.work.Err() != nil {
+		return false
+	}
+	e.update(func(st *State) { st.Check = res })
+	if res.Status != OK {
+		e.degradeLocked(s, checkError(res))
+		return true
+	}
+	return false
 }
 
 func (e *Engine) setRevertPending(s *session, v bool) {
@@ -199,13 +284,20 @@ func (e *Engine) recoverLocked(s *session) bool {
 	if err := e.d.Ready(s.in)(s.work); err != nil {
 		return true
 	}
-	res := e.check(s.work, s.in)
+	res := e.checkFresh(s.work, s.in)
 	if s.work.Err() != nil {
 		return true
 	}
 	e.update(func(st *State) { st.Check = res })
 	if res.Status != OK {
 		e.degradeLocked(s, checkError(res))
+		return true
+	}
+	if err := e.d.Volume(s.work, socksDialer(s.in.Ports.Probe, s.in.ProbeUser, s.in.ProbePass)); err != nil {
+		if s.work.Err() != nil {
+			return true
+		}
+		e.degradeLocked(s, volumeError(err))
 		return true
 	}
 	if err := e.d.Proxy.Apply(sysproxy.Ours(s.in.Ports.Mixed), false); err != nil {
@@ -233,6 +325,10 @@ func (e *Engine) onRecheck(s *session) bool {
 		return false
 	}
 	defer e.opMu.Unlock()
+	return e.recheckLocked(s)
+}
+
+func (e *Engine) recheckLocked(s *session) bool {
 	if s.revertPending {
 		warns := e.retryRevertLocked(s)
 		for _, w := range warns {
@@ -321,7 +417,7 @@ func (e *Engine) switchGeo(s *session, fetchErr error) (retry, again bool) {
 	r := e.newRunner(dir)
 	if err := r.Start(s.ctx, cfg, e.d.Ready(s.in)); err != nil {
 		cause = err
-	} else if res := e.check(s.ctx, s.in); res.Status != OK {
+	} else if res := e.checkFresh(s.ctx, s.in); res.Status != OK {
 		_ = r.Stop(stopTimeout)
 		cause = errors.New("tunnel check after the switch: " + string(res.Status))
 	} else {
@@ -343,7 +439,7 @@ func (e *Engine) switchGeo(s *session, fetchErr error) (retry, again bool) {
 	}
 	s.adopt(r)
 	e.warn(newError(WarnGeoSwitchFailed, "the profile's geo set did not work; back on the bundled set", cause, cfg))
-	res := e.check(s.ctx, s.in)
+	res := e.checkFresh(s.ctx, s.in)
 	e.update(func(st *State) { st.Check = res })
 	if res.Status != OK {
 		e.degradeLocked(s, checkError(res))

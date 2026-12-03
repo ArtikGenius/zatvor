@@ -28,6 +28,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/geo/merge"
 	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/netwatch"
 	"github.com/ArtikGenius/zatvor/internal/ports"
 	"github.com/ArtikGenius/zatvor/internal/probe"
 	"github.com/ArtikGenius/zatvor/internal/profile"
@@ -44,6 +45,15 @@ const (
 	recheckInterval = 10 * time.Second // first re-check after a failed recovery
 	recheckMax      = 5 * time.Minute  // the re-check backoff doubles up to this
 	switchRetry     = time.Second      // an interrupted geo switch runs again
+	// healthInterval is the tunnel check period while Connected (60 s, our
+	// modes).
+	healthInterval = 60 * time.Second
+	// failoverAfter is how long the engine stays Degraded before it asks
+	// Deps.Failover, and the period it asks again.
+	failoverAfter = 30 * time.Second
+	// maxStale is how often a check is run again because the network
+	// generation changed under it.
+	maxStale = 3
 )
 
 // Runner supervises one Xray process; *xrayrun.Runner implements it. After
@@ -68,6 +78,11 @@ type Geo interface {
 	NeedsBootstrap(cfg []byte, pg assets.ProfileGeo) bool
 	Fetch(ctx context.Context, pg assets.ProfileGeo, dial subfetch.Dialer) error
 }
+
+// Volume is the volume probe (D6): it moves a small amount of data through
+// dial (the probe inbound) and returns an error when the tunnel answers but
+// does not carry it.
+type Volume func(ctx context.Context, dial subfetch.Dialer) error
 
 // Checker runs a tunnel check through dial (the probe inbound).
 type Checker func(ctx context.Context, dial subfetch.Dialer) CheckResult
@@ -131,6 +146,20 @@ type Deps struct {
 	// returns the state is derived again, so the country appears without
 	// anything else changing.
 	LoadCountry func()
+	// NetEvents delivers network and power events (netwatch). net and wake
+	// bump the network generation and re-check the tunnel at once; sleep
+	// does nothing here (protection handles it). nil: no events. The engine
+	// reads the channel until it is closed.
+	NetEvents <-chan netwatch.Event
+	// Volume is the volume probe run after every connect and recovery
+	// (default DefaultVolume: GET VolumeURL through the probe inbound, read
+	// VolumeBytes within VolumeTimeout).
+	Volume Volume
+	// Failover is asked after 30 s in Degraded (and every 30 s while that
+	// lasts) and returns the profile to connect instead. Choosing it (listed
+	// profiles, allowed exit country) is the caller's job; ok=false keeps
+	// the engine Degraded. nil disables failover (the default, D7).
+	Failover func() (next profile.Profile, ok bool)
 }
 
 func (d *Deps) defaults() {
@@ -176,6 +205,9 @@ func (d *Deps) defaults() {
 		d.Checker = func(ctx context.Context, dial subfetch.Dialer) CheckResult {
 			return tunnelCheckBoth(ctx, dial, svcs4, svcs6)
 		}
+	}
+	if d.Volume == nil {
+		d.Volume = DefaultVolume
 	}
 	if d.Options == nil {
 		d.Options = func() BuildOptions { return BuildOptions{} }
@@ -240,16 +272,43 @@ type session struct {
 	// revertPending: a revert failed; the re-check timer retries it at the
 	// base interval. Also written under mu (the loop reads it to arm).
 	revertPending bool
+	// netKick asks the loop for a re-check after a network event.
+	netKick chan struct{}
 }
 
 // New returns an Engine in phase Disconnected.
 func New(d Deps) *Engine {
 	d.defaults()
-	return &Engine{
+	e := &Engine{
 		d:      d,
 		events: make(chan State, eventBuf),
 		ports:  d.InitialPorts,
 		st:     State{Phase: Disconnected, Ports: d.InitialPorts, Safe: d.Safe},
+	}
+	if d.NetEvents != nil {
+		go e.watchNet(d.NetEvents)
+	}
+	return e
+}
+
+// watchNet turns network events into a generation bump and a re-check of
+// the current session. It never takes opMu, so a check in flight sees the
+// new generation at once and its result is dropped as stale.
+func (e *Engine) watchNet(ch <-chan netwatch.Event) {
+	for ev := range ch {
+		if ev.Kind != netwatch.KindNet && ev.Kind != netwatch.KindWake {
+			continue // sleep: protection handles it
+		}
+		e.bumpGen()
+		e.mu.Lock()
+		s := e.sess
+		e.mu.Unlock()
+		if s != nil {
+			select {
+			case s.netKick <- struct{}{}:
+			default: // one re-check is already pending
+			}
+		}
 	}
 }
 
@@ -361,10 +420,12 @@ func (e *Engine) setProxyTags(s *session, tags []string) {
 func (e *Engine) bumpGen() {
 	e.mu.Lock()
 	e.netGen++
+	e.st.NetGen = e.netGen
 	e.mu.Unlock()
 }
 
-// check runs the tunnel check through the probe inbound of in.
+// check runs the tunnel check through the probe inbound of in. The result
+// is tagged with the network generation it started in.
 func (e *Engine) check(ctx context.Context, in gen.Input) CheckResult {
 	e.mu.Lock()
 	g := e.netGen
@@ -374,11 +435,48 @@ func (e *Engine) check(ctx context.Context, in gen.Input) CheckResult {
 	return res
 }
 
+// checkFresh is check, but a result whose generation is older than the
+// current one is dropped and the check runs again (at most maxStale times;
+// then the answer is Unknown, never a stale OK).
+func (e *Engine) checkFresh(ctx context.Context, in gen.Input) CheckResult {
+	for range maxStale {
+		res := e.check(ctx, in)
+		e.mu.Lock()
+		cur := e.netGen
+		e.mu.Unlock()
+		if res.Gen == cur || ctx.Err() != nil {
+			return res
+		}
+	}
+	e.mu.Lock()
+	cur := e.netGen
+	e.mu.Unlock()
+	return CheckResult{Status: Unknown, At: e.d.Clock.Now(), Gen: cur}
+}
+
+// checkRetry is checkFresh with the K18 retry: an unknown answer is asked
+// once more after 2 s (probe.WithRetry).
+func (e *Engine) checkRetry(ctx context.Context, in gen.Input) CheckResult {
+	var res CheckResult
+	probe.WithRetry(ctx, func() probe.Result {
+		res = e.checkFresh(ctx, in)
+		if res.Status == Unknown {
+			return probe.Result{Status: probe.StatusUnknown}
+		}
+		return probe.Result{Status: probe.StatusOK}
+	})
+	return res
+}
+
 func checkError(res CheckResult) *Error {
 	if res.Status == Bad {
 		return &Error{Code: CodeCheckBad, Message: "IP-check services disagree on the tunnel's exit address"}
 	}
 	return &Error{Code: CodeCheckUnknown, Message: "fewer than two IP-check services answered through the tunnel"}
+}
+
+func volumeError(err error) *Error {
+	return newError(CodeCheckVolume, "the tunnel answers but does not carry data", err, nil)
 }
 
 // profileGeo returns the geo URLs of the Happ routing profile the build
@@ -556,11 +654,18 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 		return nil, newError(CodeXrayStartFailed, "Xray did not start", err, cfg)
 	}
 	e.bumpGen()
-	res := e.check(ctx, in)
+	res := e.checkFresh(ctx, in)
 	e.update(func(s *State) { s.Check = res })
 	if res.Status != OK {
 		_ = r.Stop(stopTimeout)
 		return nil, checkError(res)
+	}
+	if err := e.d.Volume(ctx, socksDialer(in.Ports.Probe, in.ProbeUser, in.ProbePass)); err != nil {
+		_ = r.Stop(stopTimeout)
+		if ctx.Err() != nil {
+			return nil, abortError(ctx)
+		}
+		return nil, volumeError(err)
 	}
 	if ctx.Err() != nil {
 		_ = r.Stop(stopTimeout)
@@ -587,7 +692,7 @@ func (e *Engine) establish(ctx context.Context, p profile.Profile, force bool) (
 	s := &session{ctx: sctx, cancel: scancel, done: make(chan struct{}),
 		work: work, workCancel: workCancel,
 		prof: p, in: in, pg: pg, cfg: cfg, dir: dir, proxyTags: rep.ProxyOutbounds,
-		bootstrap: boot, xrayUp: true, applied: true}
+		bootstrap: boot, xrayUp: true, applied: true, netKick: make(chan struct{}, 1)}
 	s.adopt(r)
 	return s, nil
 }
@@ -735,7 +840,7 @@ func (e *Engine) Recheck(ctx context.Context) (CheckResult, error) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.work, cancel)()
-	res := e.check(cctx, s.in)
+	res := e.checkFresh(cctx, s.in)
 	if cctx.Err() != nil {
 		return CheckResult{}, &Error{Code: CodeCanceled, Message: "tunnel check canceled"}
 	}

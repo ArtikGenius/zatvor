@@ -45,6 +45,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/netwatch"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/proc/freeze"
 	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
@@ -211,6 +212,14 @@ type daemon struct {
 
 	quit     chan struct{} // closed by POST /v1/quit
 	quitOnce sync.Once
+
+	// protNetEvents is the second netwatch channel (Ruling P2): the daemon
+	// starts netwatch once and fans its events out to the engine and to the
+	// protection manager. Task 9 reads this channel (nil when netwatch is
+	// unavailable); it must not start netwatch again. Written by run before
+	// anything reads it.
+	protNetEvents <-chan netwatch.Event
+	stopNetwatch  context.CancelFunc
 }
 
 // requestQuit asks run to shut down and return nil, as when its ctx ends.
@@ -270,6 +279,16 @@ func (d *daemon) run(ctx context.Context) error {
 	}
 	if len(o.CheckServices) > 0 {
 		ed.CheckServices = append([]string(nil), o.CheckServices...)
+		// Local echo services only: the volume probe has no local peer.
+		ed.Volume = func(context.Context, subfetch.Dialer) error { return nil }
+	}
+	nwCtx, stopNW := context.WithCancel(context.Background())
+	d.stopNetwatch = stopNW
+	if evs, nerr := netwatch.Start(nwCtx); nerr != nil {
+		d.logf("netwatch: unavailable (%v)", nerr)
+	} else {
+		outs := netwatch.Fanout(evs, 2)
+		ed.NetEvents, d.protNetEvents = outs[0], outs[1]
 	}
 	if o.hooks.engine != nil {
 		o.hooks.engine(&ed)
@@ -382,6 +401,9 @@ func (d *daemon) shutdown(b *backend, srv *api.Server, stopSvc context.CancelFun
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	b.close(ctx)
+	if d.stopNetwatch != nil {
+		d.stopNetwatch()
+	}
 	// No subscription flight may save once the store is closed.
 	stopSvc()
 	<-svcDone

@@ -144,3 +144,68 @@ func TestStartClosesOnCancel(t *testing.T) {
 		t.Fatal("channel not closed after cancel")
 	}
 }
+
+func TestFanoutDeliversToAll(t *testing.T) {
+	in := make(chan Event, 8)
+	outs := Fanout(in, 2)
+	if len(outs) != 2 {
+		t.Fatalf("%d channels", len(outs))
+	}
+	in <- Event{Kind: KindWake}
+	in <- Event{Kind: KindNet}
+	for i, o := range outs {
+		for _, want := range []Kind{KindWake, KindNet} {
+			select {
+			case ev := <-o:
+				if ev.Kind != want {
+					t.Fatalf("out %d: %s, want %s", i, ev.Kind, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("out %d: no %s", i, want)
+			}
+		}
+	}
+	close(in)
+	for i, o := range outs {
+		select {
+		case _, ok := <-o:
+			if ok {
+				t.Fatalf("out %d: event after close", i)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("out %d not closed", i)
+		}
+	}
+}
+
+// A consumer that never reads must not block the producer or the other
+// consumer, and its channel keeps the latest event.
+func TestFanoutSlowConsumerKeepsLatest(t *testing.T) {
+	in := make(chan Event)
+	outs := Fanout(in, 2)
+	const n = 100
+	for i := 0; i < n; i++ {
+		k := KindNet
+		if i == n-1 {
+			k = KindSleep
+		}
+		select {
+		case in <- Event{Kind: k, At: time.Unix(int64(i), 0)}:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the producer blocked")
+		}
+		select { // the second consumer keeps up
+		case <-outs[1]:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no event on the fast consumer")
+		}
+	}
+	var last Event
+	for len(outs[0]) > 0 {
+		last = <-outs[0]
+	}
+	if last.Kind != KindSleep || !last.At.Equal(time.Unix(n-1, 0)) {
+		t.Fatalf("slow consumer's last event = %+v, want the latest", last)
+	}
+	close(in)
+}

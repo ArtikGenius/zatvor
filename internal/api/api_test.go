@@ -807,10 +807,10 @@ func TestRoutesReachBackend(t *testing.T) {
 			t.Errorf("%s %s: %d %s, want %s", method, path, code, got, want)
 		}
 	}
-	check("POST", "/v1/connect", `{"profile":"p1"}`, `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
-	check("GET", "/v1/status", "", `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
-	check("POST", "/v1/disconnect", "", `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
-	check("POST", "/v1/proxy/resolve-conflict", `{"force":false}`, `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
+	check("POST", "/v1/connect", `{"profile":"p1"}`, `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
+	check("GET", "/v1/status", "", `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
+	check("POST", "/v1/disconnect", "", `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
+	check("POST", "/v1/proxy/resolve-conflict", `{"force":false}`, `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
 	check("POST", "/v1/subscriptions/s7/update", "", `{"diff":{"added":[],"removed":[],"changed":["p1"],"warnings":[]}}`)
 	check("DELETE", "/v1/subscriptions/s8", "", `{"ok":true}`)
 	check("GET", "/v1/devtools", "", `{"on":false,"targets":[{"name":"claude","path":"/x/settings.json","state":"off"}]}`)

@@ -45,6 +45,7 @@ const (
 	CodeXrayStartFailed   = "xray_start_failed"
 	CodeCheckUnknown      = "tunnel_check_unknown"
 	CodeCheckBad          = "tunnel_check_bad"
+	CodeCheckVolume       = "tunnel_check_volume" // the tunnel answers but the volume probe fails
 	CodeProxyConflict     = "proxy_conflict"
 	CodeProxyApplyFailed  = "proxy_apply_failed"
 	CodeProxyRevertFailed = "proxy_revert_failed"
@@ -139,6 +140,9 @@ type State struct {
 	Profile string      `json:"profile,omitempty"`
 	Ports   gen.Ports   `json:"ports"`
 	Check   CheckResult `json:"check"`
+	// NetGen is the network generation: it grows on every network change
+	// and wake, and a check of an older one is dropped.
+	NetGen uint64 `json:"netGen"`
 	// Country is the exit country (ISO 3166, upper case) of Check.IPv4, else
 	// of Check.IPv6; empty when unknown.
 	Country string `json:"country,omitempty"`

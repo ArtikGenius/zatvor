@@ -186,6 +186,7 @@ func newRig(t *testing.T) *rig {
 				d.Checker = func(context.Context, subfetch.Dialer) engine.CheckResult {
 					return engine.CheckResult{Status: engine.OK, IPv4: "203.0.113.9"}
 				}
+				d.Volume = func(context.Context, subfetch.Dialer) error { return nil }
 			},
 			started: func(addr string) { r.addr <- addr },
 			onShow:  func() { r.shows <- struct{}{} },

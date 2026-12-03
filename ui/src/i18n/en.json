@@ -187,6 +187,8 @@
   "error.tunnel_check_bad.hint": "Disconnect and connect again, or pick another server.",
   "error.tunnel_check_unknown": "Could not confirm that traffic goes through Zatvor",
   "error.tunnel_check_unknown.hint": "Check your internet connection and run the check again.",
+  "error.tunnel_check_volume": "The tunnel answers but does not pass data",
+  "error.tunnel_check_volume.hint": "Disconnect and connect again, or pick another server.",
   "error.unrecognized": "Could not tell what this text is",
   "error.unrecognized.hint": "Paste a subscription link, a server link or a whole config.",
   "error.xray_exited": "The connection engine stopped unexpectedly",

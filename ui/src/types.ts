@@ -30,6 +30,7 @@ export interface EngineState {
   error?: ApiError;
   warnings?: ApiError[];
   geoBootstrap?: boolean;
+  netGen?: number;
   safe: boolean;
 }
 

@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
 	"net/netip"
 	"slices"
 	"sync"
@@ -103,4 +106,46 @@ func toCheck(r probe.Result, family int) CheckResult {
 		res.Status = Bad
 	}
 	return res
+}
+
+// Volume probe (D6): a tunnel that answers small requests may still stall
+// under real traffic, so after every connect and recovery 128 KiB are
+// fetched through the probe inbound.
+const (
+	// VolumeURL serves exactly VolumeBytes bytes.
+	VolumeURL     = "https://speed.cloudflare.com/__down?bytes=131072"
+	VolumeBytes   = 131072
+	VolumeTimeout = 15 * time.Second
+)
+
+// DefaultVolume is the default Deps.Volume: GET VolumeURL through dial and
+// read VolumeBytes bytes within VolumeTimeout.
+func DefaultVolume(ctx context.Context, dial subfetch.Dialer) error {
+	return volumeProbe(ctx, dial, VolumeURL, VolumeBytes, VolumeTimeout)
+}
+
+// volumeProbe fetches want bytes of url through dial within timeout, on a
+// fresh client without keep-alive. A short or slow body is an error.
+func volumeProbe(ctx context.Context, dial subfetch.Dialer, url string, want int64, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tr := &http.Transport{DialContext: dial, DisableKeepAlives: true, Proxy: nil}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("volume probe: HTTP status %d", resp.StatusCode)
+	}
+	n, err := io.CopyN(io.Discard, resp.Body, want)
+	if err != nil {
+		return fmt.Errorf("volume probe: %d of %d bytes: %w", n, want, err)
+	}
+	return nil
 }

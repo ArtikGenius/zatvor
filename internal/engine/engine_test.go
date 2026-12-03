@@ -64,7 +64,20 @@ type world struct {
 	fetch     func(ctx context.Context, pg assets.ProfileGeo, dial subfetch.Dialer) error
 	testErr   func(cfg []byte) error
 	saved     []gen.Ports
-	kept      bool // LastRevert reports a connection changed by someone else
+	kept      bool         // LastRevert reports a connection changed by someone else
+	volume    func() error // the volume probe; nil: passes
+	volumes   int          // volume probes run
+}
+
+func (w *world) volumeProbe(context.Context, subfetch.Dialer) error {
+	w.mu.Lock()
+	w.volumes++
+	f := w.volume
+	w.mu.Unlock()
+	if f != nil {
+		return f()
+	}
+	return nil
 }
 
 func (w *world) record(s string) {
@@ -304,6 +317,7 @@ func newRig(t *testing.T, edit func(*engine.Deps)) *rig {
 		},
 		Clock:   clk,
 		Checker: w.check,
+		Volume:  w.volumeProbe,
 		Ready:   func(gen.Input) xrayrun.ReadyCheck { return func(context.Context) error { return nil } },
 	}
 	if edit != nil {

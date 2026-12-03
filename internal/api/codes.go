@@ -46,7 +46,7 @@ func Codes() []string {
 
 		engine.CodeCanceled, engine.CodeSuperseded, engine.CodePortsUnavailable, engine.CodeBuildFailed,
 		engine.CodeGeoPrepareFailed, engine.CodeGeoMissingTag, engine.CodeConfigInvalid,
-		engine.CodeXrayTestFailed, engine.CodeXrayStartFailed, engine.CodeCheckUnknown, engine.CodeCheckBad,
+		engine.CodeXrayTestFailed, engine.CodeXrayStartFailed, engine.CodeCheckUnknown, engine.CodeCheckBad, engine.CodeCheckVolume,
 		engine.CodeProxyConflict, engine.CodeProxyApplyFailed, engine.CodeProxyRevertFailed,
 		engine.CodeXrayExited, engine.CodeXrayGaveUp, engine.CodeNoConflict, engine.CodeNotConnected,
 		engine.WarnProxyDrift, engine.WarnProxyKeptForeign, engine.WarnPortsNotSaved,

@@ -9,3 +9,6 @@ func ConnSeq(e *Engine) uint64 {
 
 // SetBeforeOpLock installs the hook connect runs before it takes opMu.
 func SetBeforeOpLock(e *Engine, f func(seq uint64)) { e.beforeOpLock = f }
+
+// VolumeProbe exposes volumeProbe to the tests.
+var VolumeProbe = volumeProbe
