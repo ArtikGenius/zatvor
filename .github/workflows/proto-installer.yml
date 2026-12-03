@@ -1,6 +1,6 @@
 name: proto-installer
 
-# Stage 0c, task 10: installer format (Inno Setup 6 vs WiX v5) and the
+# Stage 0c, task 10: installer format (WiX v5 was chosen, ADR 0006) and the
 # one-line install scripts with Ed25519-signed SHA256SUMS (spec §11, R3.2).
 # Installers are installed and removed only on disposable windows-latest
 # runners; scripts that change the system refuse unless CI=true.
@@ -96,7 +96,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      INNO_VERSION: "6.7.1"
       WIX_VERSION: "5.0.2"
       DOTNET_ROLL_FORWARD: Major # wix 5 targets net6; the runner has newer runtimes
     steps:
@@ -113,19 +112,6 @@ jobs:
             printf '%s\n' "$v" > out/src-$v/VERSION.txt
           done
           ls -l out/src-0.0.1
-      - name: Inno Setup ${{ env.INNO_VERSION }}
-        shell: pwsh
-        run: |
-          # ISCC.exe has no version resource (it reads 0.0.0.0), so pin through
-          # choco (a no-op when the runner image already has this version)
-          # and print the compiler banner.
-          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-          choco install innosetup --version $env:INNO_VERSION -y --no-progress
-          if ($LASTEXITCODE) { throw "choco $LASTEXITCODE" }
-          choco list innosetup --exact
-          (& $iscc 2>&1 | Select-Object -First 1) -join ''
-          $global:LASTEXITCODE = 0
-          "ISCC=$iscc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: WiX ${{ env.WIX_VERSION }}
         shell: pwsh
         run: |
@@ -135,19 +121,15 @@ jobs:
       - name: build installers
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out/inno, out/wix, out/results | Out-Null
+          New-Item -ItemType Directory -Force out/wix, out/results | Out-Null
           $t = [ordered]@{}
           foreach ($v in '0.0.1', '0.0.2') {
             $src = (Resolve-Path "out/src-$v").Path
-            $t["inno $v"] = (Measure-Command { & $env:ISCC /Q "/DAppVersion=$v" "/DSrcDir=$src" "/O$PWD\out\inno" proto\installer\inno\zatvor.iss; if ($LASTEXITCODE) { throw "ISCC $LASTEXITCODE" } }).TotalSeconds
             $t["wix $v"] = (Measure-Command { wix build proto\installer\wix\Package.wxs -arch x64 -d "Version=$v" -d "SrcDir=$src" -o "out\wix\zatvor-$v.msi"; if ($LASTEXITCODE) { throw "wix $LASTEXITCODE" } }).TotalSeconds
           }
           $t.GetEnumerator() | ForEach-Object { "build {0}: {1:N1} s" -f $_.Key, $_.Value }
           $t | ConvertTo-Json | Set-Content out/results/build-seconds.json
-          Get-ChildItem out/inno, out/wix -File | Format-Table Name, Length
-      - name: measure Inno (install, upgrade, uninstall)
-        shell: powershell
-        run: proto\installer\Measure.ps1 -Format inno -V1 out\inno\zatvor-setup-0.0.1.exe -V2 out\inno\zatvor-setup-0.0.2.exe -Out out\results\inno.json
+          Get-ChildItem out/wix -File | Format-Table Name, Length
       - name: measure WiX (install, upgrade, uninstall)
         shell: powershell
         run: proto\installer\Measure.ps1 -Format wix -V1 out\wix\zatvor-0.0.1.msi -V2 out\wix\zatvor-0.0.2.msi -Out out\results\wix.json
@@ -159,8 +141,8 @@ jobs:
           openssl genpkey -algorithm ed25519 -out "$k"
           openssl pkey -in "$k" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n' > out/test-pubkey.hex
           mkdir -p out/release
-          cp out/inno/zatvor-setup-0.0.1.exe out/wix/zatvor-0.0.1.msi out/release/
-          (cd out/release && sha256sum zatvor-setup-0.0.1.exe zatvor-0.0.1.msi > SHA256SUMS)
+          cp out/wix/zatvor-0.0.1.msi out/release/
+          (cd out/release && sha256sum zatvor-0.0.1.msi > SHA256SUMS)
           openssl pkeyutl -sign -inkey "$k" -rawin -in out/release/SHA256SUMS -out out/release/SHA256SUMS.sig
           rm -f "$k"
           cat out/release/SHA256SUMS; echo "test public key: $(cat out/test-pubkey.hex)"
@@ -168,13 +150,12 @@ jobs:
         shell: powershell
         run: |
           $key = (Get-Content out\test-pubkey.hex -Raw).Trim()
-          scripts\install\tests\E2E.ps1 -Release out\release -Installer zatvor-setup-0.0.1.exe -PublicKeyHex $key -Out out\results\e2e-inno-ps51.json
           scripts\install\tests\E2E.ps1 -Release out\release -Installer zatvor-0.0.1.msi -PublicKeyHex $key -Out out\results\e2e-wix-ps51.json
       - name: install.ps1 end to end (PowerShell 7)
         shell: pwsh
         run: |
           $key = (Get-Content out\test-pubkey.hex -Raw).Trim()
-          scripts\install\tests\E2E.ps1 -Release out\release -Installer zatvor-setup-0.0.1.exe -PublicKeyHex $key -Out out\results\e2e-inno-pwsh.json -Shell pwsh.exe
+          scripts\install\tests\E2E.ps1 -Release out\release -Installer zatvor-0.0.1.msi -PublicKeyHex $key -Out out\results\e2e-wix-pwsh.json -Shell pwsh.exe
       - name: results
         if: always()
         shell: pwsh
@@ -185,5 +166,4 @@ jobs:
           name: installer-results
           path: |
             out/results/
-            out/inno/*.exe
             out/wix/*.msi

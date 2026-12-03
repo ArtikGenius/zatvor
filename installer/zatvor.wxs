@@ -1,0 +1,116 @@
+<!--
+  Zatvor installer, WiX Toolset 5.0.2 (stage 1c, task 10). Built by
+  installer/build.ps1:
+    wix build installer/zatvor.wxs -arch x64 -d Version=<x.y.z[.w]> -d SrcDir=<staged payload> -o zatvor-<ver>.msi
+
+  Per-machine, into [ProgramFiles64Folder]Zatvor. The UpgradeCode never
+  changes. The user's data (%LOCALAPPDATA%\Zatvor) is never touched.
+  Nothing here is installed on a developer PC: test-msi.ps1 runs only on
+  GitHub's disposable windows-latest runners.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Zatvor"
+           Manufacturer="Zatvor project"
+           Version="$(var.Version)"
+           UpgradeCode="F1EE344A-8F54-414D-96AD-5D33B283DC37"
+           Scope="perMachine"
+           Compressed="yes">
+    <!-- A newer version replaces the older one in one transaction (one
+         "Apps and features" entry); an older one is refused. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Zatvor is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Zatvor">
+        <Component Id="UiExe" Bitness="always64">
+          <File Id="UiExeFile" Source="$(var.SrcDir)\zatvor-ui.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="DaemonExe" Bitness="always64">
+          <File Id="DaemonExeFile" Source="$(var.SrcDir)\zatvord.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="CliExe" Bitness="always64">
+          <File Id="CliExeFile" Source="$(var.SrcDir)\zatvor.exe" KeyPath="yes" />
+        </Component>
+        <!-- Xray and the geo files sit next to zatvord.exe: it looks for
+             xray.exe and geo\ in its own directory. -->
+        <Component Id="XrayExe" Bitness="always64">
+          <File Id="XrayExeFile" Source="$(var.SrcDir)\xray.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="XrayPin" Bitness="always64">
+          <File Id="XrayPinFile" Source="$(var.SrcDir)\xray-pin.json" KeyPath="yes" />
+        </Component>
+        <Component Id="Notice" Bitness="always64">
+          <File Id="NoticeFile" Source="$(var.SrcDir)\NOTICE" KeyPath="yes" />
+        </Component>
+        <Component Id="License" Bitness="always64">
+          <File Id="LicenseFile" Source="$(var.SrcDir)\LICENSE" KeyPath="yes" />
+        </Component>
+        <Directory Id="GEODIR" Name="geo">
+          <Component Id="GeoRoscomIp" Bitness="always64">
+            <File Id="GeoRoscomIpFile" Source="$(var.SrcDir)\geo\roscomvpn-geoip.dat" KeyPath="yes" />
+          </Component>
+          <Component Id="GeoRoscomSite" Bitness="always64">
+            <File Id="GeoRoscomSiteFile" Source="$(var.SrcDir)\geo\roscomvpn-geosite.dat" KeyPath="yes" />
+          </Component>
+          <Component Id="GeoV2flyIp" Bitness="always64">
+            <File Id="GeoV2flyIpFile" Source="$(var.SrcDir)\geo\v2fly-geoip.dat" KeyPath="yes" />
+          </Component>
+          <Component Id="GeoV2flySite" Bitness="always64">
+            <File Id="GeoV2flySiteFile" Source="$(var.SrcDir)\geo\v2fly-geosite.dat" KeyPath="yes" />
+          </Component>
+          <Component Id="GeoPin" Bitness="always64">
+            <File Id="GeoPinFile" Source="$(var.SrcDir)\geo\sources.json" KeyPath="yes" />
+          </Component>
+        </Directory>
+
+        <!-- INSTALLFOLDER on the machine PATH, for the zatvor and zatvord
+             command lines. Removed again on uninstall. -->
+        <Component Id="MachinePath" Bitness="always64" Guid="*">
+          <Environment Id="ZatvorPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+          <RegistryValue Root="HKLM" Key="Software\Zatvor" Name="PathEntry" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <!-- Start the UI at login (it starts the daemon). -->
+        <Component Id="AutostartRun" Bitness="always64" Guid="*">
+          <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Zatvor" Type="string" Value="&quot;[INSTALLFOLDER]zatvor-ui.exe&quot; --autostart" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="*">
+        <Shortcut Id="ZatvorShortcut" Name="Zatvor" Target="[INSTALLFOLDER]zatvor-ui.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Zatvor" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <!-- Before the files go: stop a running daemon (it restores the system
+         proxy on its way out) or, with none running, revert its journal
+         (zatvord --revert-only). Immediate and impersonated: it runs as the
+         installing user, whose %LOCALAPPDATA%\Zatvor it reads. A failure
+         never blocks the uninstall. Other users' journals: stage 3. -->
+    <CustomAction Id="ZatvorUninstallCleanup" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]zatvor.exe&quot; uninstall-cleanup"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ZatvorUninstallCleanup" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Main">
+      <ComponentRef Id="UiExe" />
+      <ComponentRef Id="DaemonExe" />
+      <ComponentRef Id="CliExe" />
+      <ComponentRef Id="XrayExe" />
+      <ComponentRef Id="XrayPin" />
+      <ComponentRef Id="Notice" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="GeoRoscomIp" />
+      <ComponentRef Id="GeoRoscomSite" />
+      <ComponentRef Id="GeoV2flyIp" />
+      <ComponentRef Id="GeoV2flySite" />
+      <ComponentRef Id="GeoPin" />
+      <ComponentRef Id="MachinePath" />
+      <ComponentRef Id="AutostartRun" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

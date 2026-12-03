@@ -4,10 +4,10 @@ Installs, upgrades and uninstalls one installer prototype and records the
 task 10 measurements as JSON. CI only (it changes the system).
 
 .EXAMPLE
-powershell -File proto\installer\Measure.ps1 -Format inno -V1 out\inno\zatvor-setup-0.0.1.exe -V2 out\inno\zatvor-setup-0.0.2.exe -Out out\results\inno.json
+powershell -File proto\installer\Measure.ps1 -Format wix -V1 out\wix\zatvor-0.0.1.msi -V2 out\wix\zatvor-0.0.2.msi -Out out\results\wix.json
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('inno', 'wix')][string]$Format,
+    [Parameter(Mandatory)][ValidateSet('wix')][string]$Format,
     [Parameter(Mandatory)][string]$V1,
     [Parameter(Mandatory)][string]$V2,
     [Parameter(Mandatory)][string]$Out
@@ -18,17 +18,11 @@ Assert-ZatvorCI
 
 $V1 = (Resolve-Path $V1).Path
 $V2 = (Resolve-Path $V2).Path
-# Absolute: the Inno uninstaller re-launches itself from %TEMP%, where a
-# relative /LOG= path does not resolve.
+# Absolute, so a log path never depends on the working directory.
 $logDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path (Split-Path -Parent $Out) "logs-$Format"))
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 function Get-ElevationEvidence([string]$Path) {
-    if ($Format -eq 'inno') {
-        $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
-        $levels = @([regex]::Matches($text, 'requestedExecutionLevel\s+level="(\w+)"') | ForEach-Object { $_.Groups[1].Value })
-        return [ordered]@{ manifestRequestedExecutionLevel = $levels }
-    }
     $wi = New-Object -ComObject WindowsInstaller.Installer
     $t = $wi.GetType()
     $si = $t.InvokeMember('SummaryInformation', 'GetProperty', $null, $wi, @($Path, 0))

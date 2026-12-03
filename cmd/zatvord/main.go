@@ -28,12 +28,15 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/appdir"
 	"github.com/ArtikGenius/zatvor/internal/daemon"
 	"github.com/ArtikGenius/zatvor/internal/instance"
+	"github.com/ArtikGenius/zatvor/internal/journal"
 	"github.com/ArtikGenius/zatvor/internal/rotlog"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
 	"github.com/ArtikGenius/zatvor/internal/supervisor"
 )
 
-const version = "0.0.0-dev"
+// version is set at link time for releases:
+// -ldflags "-X main.version=<v>".
+var version = "0.0.0-dev"
 
 func main() { os.Exit(run(os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)) }
 
@@ -44,6 +47,7 @@ func run(args []string, env func(string) string, stdin io.Reader, stdout, stderr
 	fs.Bool("safe", false, "safe mode: change nothing on the system (the default)")
 	fs.Bool("live", false, "live mode: change the system; dev builds also need ZATVOR_ALLOW_LIVE=1; Windows only")
 	printMode := fs.Bool("print-mode", false, "print the resolved mode and its source, then exit")
+	revertOnly := fs.Bool("revert-only", false, "revert the change journal and the dev-tool state of this mode once, then exit (used by the uninstaller); refuses while a daemon runs")
 	supervised := fs.Bool("supervised", false, "run the daemon itself (the supervisor's child) until stdin closes")
 	dataDir := fs.String("data-dir", "", "the data directory (default: the per-user directory of this OS)")
 	if err := fs.Parse(args); err != nil {
@@ -117,6 +121,9 @@ func run(args []string, env func(string) string, stdin io.Reader, stdout, stderr
 		Log:        logw,
 	}
 
+	if *revertOnly {
+		return runRevertOnly(opts, stdout, stderr)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *supervised {
@@ -157,6 +164,49 @@ func openSupervisorJournal(opts daemon.Options, name string) (*daemon.RevertSet,
 		return nil, false, err
 	}
 	return rv, false, nil
+}
+
+// runRevertOnly is the supervisor's revert (the journal of opts.Mode, its
+// reverters, then the dev-tool cleanup) run once, for the uninstaller when
+// no daemon runs. It takes the instance lock like the supervisor and
+// refuses, changing nothing, while another daemon holds it.
+func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
+	name := instance.Name(opts.Dirs)
+	rv, already, err := openSupervisorJournal(opts, name)
+	if err != nil {
+		fmt.Fprintf(stderr, "zatvord: %v\n", err)
+		return 1
+	}
+	if already {
+		fmt.Fprintln(stderr, "zatvord: a daemon is running; not reverting its journal")
+		return 1
+	}
+	release, held, err := instance.Acquire(name)
+	if err != nil || held {
+		fmt.Fprintln(stderr, "zatvord: a daemon is running; not reverting its journal")
+		return 1
+	}
+	defer release()
+	var restored, skipped, failed int
+	for _, r := range rv.Journal.RevertAll(rv.Reverters) {
+		switch r.Outcome {
+		case journal.Restored:
+			restored++
+		case journal.SkippedChangedByOther:
+			skipped++
+		default:
+			failed++
+		}
+	}
+	if err := rv.Cleanup(); err != nil {
+		fmt.Fprintln(stderr, "zatvord: the dev-tool cleanup after the revert failed")
+		failed++
+	}
+	fmt.Fprintf(stdout, "reverted: %d restored, %d left (changed by other), %d failed\n", restored, skipped, failed)
+	if failed > 0 {
+		return 1
+	}
+	return 0
 }
 
 // runChild runs the daemon until a signal or until stdin closes.

@@ -60,6 +60,9 @@ Commands:
   connect <id>                 connect the profile with this id (see profiles)
   disconnect                   disconnect and restore the system proxy
   quit                         stop the daemon: disconnect, restore, exit
+  uninstall-cleanup            for the uninstaller: stop the daemon and wait until it is gone
+                               (it restores the system proxy), or, with no daemon running,
+                               run "zatvord --revert-only" from this directory
 
 Every command takes --data-dir DIR: the daemon's data directory (default:
 the per-user data directory of this OS, as for zatvord).
@@ -109,6 +112,8 @@ func runWith(args []string, env func(string) string, stdin io.Reader, stdout, st
 		return cmdDisconnect(args[1:], env, stdout, stderr)
 	case "quit":
 		return cmdQuit(args[1:], env, stdout, stderr)
+	case "uninstall-cleanup":
+		return cmdUninstallCleanup(args[1:], env, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "zatvor: unknown command %q\n\n%s", args[0], usage)
 	return exitUnknown

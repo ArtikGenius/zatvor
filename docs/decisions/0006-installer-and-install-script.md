@@ -95,7 +95,8 @@ The service part is an argument from the formats' design. Stage 0c did not build
   - The one-liner form is `& ([scriptblock]::Create((irm <url>))) <args>`, because `irm | iex` cannot pass
     parameters.
   - `Ed25519.ps1` stays the source. CI checks that the copy inside `install.ps1` is identical.
-- The Inno-specific branch (`/VERYSILENT` for `.exe`) in `install.ps1` can be removed in stage 1, along
-  with `proto/installer/inno`.
+- The Inno-specific branch (`/VERYSILENT` for `.exe`) in `install.ps1` and `proto/installer/inno` were removed
+  in stage 1c (Task 10). The release MSI is `installer/zatvor.wxs`, built by `installer/build.ps1` and tested by
+  `installer/test-msi.ps1` on CI runners only.
 - macOS/Linux: `install.sh` needs OpenSSL 3 or newer. Stock macOS (LibreSSL) is refused with brew
   instructions, by design. There is no macOS/Linux package yet; `install.sh` stops after verification.

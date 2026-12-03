@@ -4,6 +4,10 @@ All notable changes to Zatvor are recorded here.
 
 ## Unreleased
 
+### Stage 1c (UI and delivery)
+
+- `installer`: per-machine MSI (WiX 5.0.2, live build), portable safe-only zip and macOS CLI tarball (universal `zatvord`, `zatvor`, Xray). The uninstaller runs `zatvor uninstall-cleanup` (quit the daemon, or `zatvord --revert-only`) before removing files. Inno prototype removed. `tools/testserver` (tag `systemtest`) is the CI-only local test server.
+
 ### Stage 1b (zatvord on Windows)
 
 - `appdir`, `settings`: per-user data, run, log and journal directories with a single full-control ACE on Windows; versioned settings that refuse a newer file and never save an empty one; `LocalAPIPort` kept apart from the Xray ports.

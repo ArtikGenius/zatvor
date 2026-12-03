@@ -342,3 +342,79 @@ func TestSupervisorJournalNotOpenedWhileLocked(t *testing.T) {
 		t.Fatal("the journal of a running daemon was opened")
 	}
 }
+
+// TestRevertOnlyRevertsJournal: --revert-only is the supervisor's revert
+// (same journal, reverters and cleanup), run once without a daemon. It
+// uses the safe mode's recorder, so nothing on this host changes.
+func TestRevertOnlyRevertsJournal(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "zatvor")
+	dirs, err := appdir.Resolve(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin(t, filepath.Join(dirs.Journal, "safe"), "ras:safe-entry")
+	begin(t, filepath.Join(dirs.Journal, "live"), "ras:live-entry")
+	state := filepath.Join(dirs.Run, daemon.StateFileName)
+	if err := os.WriteFile(state, []byte("routes to a dead port"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(k string) string {
+		if k == "HOME" || k == "USERPROFILE" {
+			return t.TempDir()
+		}
+		return ""
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--revert-only", "--safe", "--data-dir", base}, env, nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if p := pending(t, filepath.Join(dirs.Journal, "safe")); len(p) != 0 {
+		t.Fatalf("safe journal still has %d pending entries", len(p))
+	}
+	if p := pending(t, filepath.Join(dirs.Journal, "live")); len(p) != 1 {
+		t.Fatalf("live journal has %d pending entries, want its 1 (R16: only the mode's journal)", len(p))
+	}
+	if b, _ := os.ReadFile(state); len(b) != 0 {
+		t.Fatalf("dev-tool state file not emptied: %q", b)
+	}
+	if !strings.Contains(out.String(), "reverted") {
+		t.Fatalf("stdout = %q, want a summary", out.String())
+	}
+}
+
+// TestRevertOnlyLeavesRunningDaemonAlone: while a daemon holds the instance
+// lock its journal is not opened or reverted.
+func TestRevertOnlyLeavesRunningDaemonAlone(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "zatvor")
+	dirs, err := appdir.Resolve(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin(t, filepath.Join(dirs.Journal, "safe"), "ras:safe-entry")
+	release, held, err := instance.Acquire(instance.Name(dirs))
+	if err != nil || held {
+		t.Fatalf("acquire: held=%v err=%v", held, err)
+	}
+	defer release()
+	var out, errOut bytes.Buffer
+	code := run([]string{"--revert-only", "--safe", "--data-dir", base}, func(string) string { return "" }, nil, &out, &errOut)
+	if code != 1 || !strings.Contains(errOut.String(), "running") {
+		t.Fatalf("exit %d, stderr %q; want 1 and a running-daemon message", code, errOut.String())
+	}
+	if p := pending(t, filepath.Join(dirs.Journal, "safe")); len(p) != 1 {
+		t.Fatalf("a running daemon's journal was reverted (%d pending)", len(p))
+	}
+}
+
+func pending(t *testing.T, dir string) []journal.Entry {
+	t.Helper()
+	j, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := j.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}

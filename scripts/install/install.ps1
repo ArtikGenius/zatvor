@@ -19,12 +19,12 @@ Exit codes: 0 installed; 1 verification failed (nothing was run);
 2 refused or bad usage; 3 the installer failed.
 
 .EXAMPLE
-powershell -ExecutionPolicy Bypass -File install.ps1 -Source C:\release -Installer zatvor-setup-0.0.1.exe -Silent
+powershell -ExecutionPolicy Bypass -File install.ps1 -Source C:\release -Installer zatvor-0.1.0.msi -Silent
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Source,
-    [string]$Installer = 'zatvor-setup.exe',
+    [string]$Installer = 'zatvor.msi',
     [switch]$Silent
 )
 
@@ -255,17 +255,11 @@ try {
     Write-Host "$Installer SHA-256: matches"
 
     # 3. Run the installer elevated (one UAC prompt when not elevated yet).
-    if ($Installer -like '*.msi') {
-        $file = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-        $argList = @('/i', "`"$path`"")
-        if ($Silent) { $argList += @('/qn', '/norestart') }
-        $okCodes = @(0, 3010)
-    } else {
-        $file = $path
-        $argList = @()
-        if ($Silent) { $argList += @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') }
-        $okCodes = @(0)
-    }
+    if ($Installer -notlike '*.msi') { Write-InstallError "$Installer is not an .msi; nothing was installed"; exit 1 }
+    $file = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+    $argList = @('/i', "`"$path`"")
+    if ($Silent) { $argList += @('/qn', '/norestart') }
+    $okCodes = @(0, 3010)
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $start = @{ FilePath = $file; Wait = $true; PassThru = $true }
     if ($argList.Count -gt 0) { $start.ArgumentList = $argList }
