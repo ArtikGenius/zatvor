@@ -105,7 +105,7 @@ Design constraints from ADRs:
 - Xray process-path rules must canonicalise path case (ADR 0003).
 - Fail-closed across an Xray crash needs helper-owned persistent WFP filters (ADR 0003).
 - Check the Wintun prebuilt-binary licence before the first release (ADR 0003).
-- Release-build default stays safe until releases ship (ADR 0004).
+- The MSI and the macOS CLI are live by default, the portable zip is safe-only (ADR 0004; "Build modes" below).
 
 Deferred minor review findings:
 - secretscan: `allow.txt` allows the whole placeholder host `panel.real-host.ru` (use example.net); `skipDirs` applies at any depth; private-key doc comment says 44 chars, regex 43+.
@@ -130,7 +130,7 @@ Deferred minor review findings from 1a:
 - geo/merge: duplicate load closures; no directory fsync after renames; only the first missing tag is reported; an `@attr`-only tag is skipped silently; no rename-failure test. The two-rename window can leave a mixed pair after a crash: 1b merges into a fresh directory and swaps it.
 - validate: output buffer is unbounded before the 4 KB cap; the real `xray -test` is covered only under the `xrayint` tag (its error paths have a fake-binary unit test); protocol maps need a drift check on every Xray pin bump (add to the pin-bump checklist); scrubbing also masks non-secret routing values such as `geosite:cn`; secrets shorter than 6 characters (REALITY shortId) are not masked; a message for invalid JSON is not scrubbed.
 - xrayrun: backoff steps 16 s and 30 s are unreachable; `TestBackoffWindowSlides` asserts nothing (the spawn-failure hang was fixed in 8528d14); duplicated test helpers; a Stop error is ignored in Latency; latency fails for all outbounds when one is invalid (1b falls back to one run per outbound).
-- Follow-ups promised by the README: 1b creates new subscriptions with `SendDevice=true` (ADR 0008; the code zero value is false, `internal/profile/profile.go:61`); 1c adds the "send device info" switch in subscription settings; 1b adds the connectivity check through the tunnel.
+- Follow-ups promised by the README: 1b creates new subscriptions with `SendDevice=true` (ADR 0008; the code zero value is false, `internal/profile/profile.go:61`); 1c added the "send device info" switch in subscription settings (done); 1b adds the connectivity check through the tunnel.
 - e2e: server rules are not strictly narrow (add a trailing block-all); one assertion depends on exact spacing; the log-ready check matches any " started"; port races; the access log is proof only on Windows and macOS.
 - secretscan fix: a mixed-case allow entry; `enable-hooks.sh` does not use `--local`; `TestRunStagedExitCode` does not cover the allow path.
 
@@ -148,6 +148,14 @@ Deferred minor review findings from 1b:
 - xrayrun: the `TestSocksReady` late-listener subtest rebinds a freed port.
 - daemon, e2e: `saveRunner` and the gate are duplicated across the live-test packages.
 - Refactor planned for 1c: the atomic temp-file, fsync and rename write is copied in `daemon`, `api`, `settings`, `store` and `devtools` (and similar code lives in `journal` and `geo/assets`); move it to one shared helper.
+
+Deferred minor review findings from 1c (final review triage, can wait):
+- subscriptions: a routing edit during an in-flight fetch is written back from the pre-fetch snapshot (add a test in stage 2); provider/happ routing on JSON-config profiles is applied by Edit and ignored by gen; no test for a vanished provider header; unparsable lines in a mixed paste are dropped silently.
+- engine/xraystats: `grpc.NewClient` without `WithNoProxy` (loopback is never proxied); the sampler reads state and tags separately and a balancer that matches nothing gives speed 0 (one bad sample); no quit or cancel test during a blocked latency run; dev-tools revert not pinned in `TestQuitRevertsAndExits`; a chunked empty body to `/v1/latency` gives `bad_request`; CLI `quit` returns before the revert ends.
+- api/catalog: some catalog wording ("в Windows", "диспетчер задач") and weak hints; the `TestCodesComplete` regex.
+- safemode: missing mode-matrix and exit-2 tests.
+- UI core: an empty fallback base reads `./run` (should fail closed); `verify` has no lock and a probe timeout blacklists a slow daemon for life; macOS pre-warm race, env mutation in `client_no_proxy`, `mem::forget`, a missing Authorization assertion, duplicated placement code, a displaced doc comment (`daemon.rs`); the fake bridge ships in the production bundle (unreachable without `?fake=` on the tauri origin); `readXrayVersion` untested.
+- installer: the proxy snapshot without `DefaultConnectionSettings`; dev tools not exercised at uninstall; `HKLM\Software\Zatvor` and `.lnk` assertions; a thin portable check; `install.ps1` default name and exit code; only zatvord is versioned; the `Impersonate` comment; no log upload; a later dev build is refused as a downgrade; a flat 12 s UI wait.
 
 ## Done in 1c
 
