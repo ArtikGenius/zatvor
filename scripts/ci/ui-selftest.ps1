@@ -315,7 +315,8 @@ try {
     $results.popupMaxMs = $sc.screenMsMax
     $results.popupMeasured = $measured
     $sc.samples | ForEach-Object { Write-Host ("  open {0,2}: {1}" -f $_.id, $_.screenMs) }
-    Check (($median -is [double] -or $median -is [int] -or $median -is [decimal]) -and $measured -ge ($Opens - 2) -and [double]$median -le $MaxPopupMedianMs) "popup open median $median ms <= $MaxPopupMedianMs ms ($measured of $Opens measured; min $($sc.screenMsMin), max $($sc.screenMsMax))"
+    # pwsh ConvertFrom-Json gives Int64 for a whole number (e.g. 40) and Double otherwise.
+    Check (($median -is [double] -or $median -is [int] -or $median -is [long] -or $median -is [decimal]) -and $measured -ge ($Opens - 2) -and [double]$median -le $MaxPopupMedianMs) "popup open median $median ms <= $MaxPopupMedianMs ms ($measured of $Opens measured; min $($sc.screenMsMin), max $($sc.screenMsMax))"
     $summary.Add("| popup open from hidden, median of $measured (min $($sc.screenMsMin), max $($sc.screenMsMax)) | $median ms | <= $MaxPopupMedianMs ms |")
 
     # ---- connect through the UI's API calls to the test server ----
