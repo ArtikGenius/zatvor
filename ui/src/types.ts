@@ -132,6 +132,14 @@ export interface Traffic {
   downTotal: number;
 }
 
+/** The daemon's "notify" event (internal/history Notice): a notification to show. */
+export interface Notice {
+  kind: "blink" | "paused" | "closed" | "leak" | "failover";
+  /** Quiet: no sound and no focus steal. */
+  quiet: boolean;
+  text: { ru: string; en: string };
+}
+
 /** One dev-tool target as POST devtools reports it. */
 export interface DevTarget {
   name: string;

@@ -78,7 +78,7 @@ pub type Spawn = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// What the event stream reports to the app.
 pub trait Sink: Send + Sync {
     /// daemon:state, daemon:subscription, daemon:warning, daemon:traffic,
-    /// daemon:down, daemon:up.
+    /// daemon:notify, daemon:down, daemon:up.
     fn emit(&self, event: &str, data: Value);
     /// The daemon's "show" event: someone asked for the window.
     fn show(&self);
@@ -339,12 +339,12 @@ fn not_running() -> Value {
     api::error(api::DAEMON_NOT_RUNNING, "the daemon is not running")
 }
 
-/// Forwards one SSE event: state, subscription, warning and traffic go to the
+/// Forwards one SSE event: state, subscription, warning, traffic and notify go to the
 /// page as daemon:<name>; show asks for the window; others are ignored.
 fn dispatch(sink: &dyn Sink, name: &str, data: &str) {
     match name {
         "show" => sink.show(),
-        "state" | "subscription" | "warning" | "traffic" => {
+        "state" | "subscription" | "warning" | "traffic" | "notify" => {
             sink.emit(&format!("daemon:{name}"), serde_json::from_str(data).unwrap_or(Value::Null))
         }
         _ => {}

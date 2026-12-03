@@ -22,6 +22,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/happ"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/link"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -65,6 +66,7 @@ type fakeBackend struct {
 	checkRes   engine.CheckResult
 	checks     int
 	diagBody   []byte // what Diag writes, also before it fails with err
+	hist       []history.Event
 }
 
 func newFake() *fakeBackend {
@@ -272,6 +274,24 @@ func (f *fakeBackend) Diag(_ context.Context, w io.Writer) error {
 		return err
 	}
 	return f.err
+}
+
+func (f *fakeBackend) History(since time.Time) []history.Event {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []history.Event
+	for _, e := range f.hist {
+		if !e.At.Before(since) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (f *fakeBackend) Stats() history.Stats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return history.ComputeStats(f.hist, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
 }
 
 func (f *fakeBackend) setErr(err error) { f.mu.Lock(); f.err = err; f.mu.Unlock() }
@@ -1241,5 +1261,36 @@ func TestInfo(t *testing.T) {
 	}
 	if code, _ := e.req("GET", "/v1/info", "", func(r *http.Request) { r.Header.Set("Authorization", "Bearer bad") }); code == 200 {
 		t.Error("info answered without a valid token")
+	}
+}
+
+func TestHistoryAndStatsRoutes(t *testing.T) {
+	f := newFake()
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.hist = []history.Event{
+		{At: base, Kind: history.KindTunnelDown},
+		{At: base.Add(8 * time.Second), Kind: history.KindTunnelUp, Dur: 8 * time.Second},
+		{At: base.Add(time.Hour), Kind: history.KindClosed, Apps: []string{"a.exe"}},
+	}
+	e := startServer(t, f)
+	code, body := e.req("GET", "/v1/history", "", nil)
+	if code != 200 || !strings.Contains(body, `"kind":"tunnel_up"`) || !strings.Contains(body, `"durMs":8000`) || strings.Count(body, `"kind"`) != 3 {
+		t.Errorf("history: %d %s", code, body)
+	}
+	code, body = e.req("GET", "/v1/history?since="+base.Add(time.Minute).Format(time.RFC3339), "", nil)
+	if code != 200 || strings.Count(body, `"kind"`) != 1 || !strings.Contains(body, `"apps":["a.exe"]`) {
+		t.Errorf("history since: %d %s", code, body)
+	}
+	if code, body = e.req("GET", "/v1/history?since=yesterday", "", nil); code != 400 || !strings.Contains(body, `"bad_request"`) {
+		t.Errorf("bad since: %d %s", code, body)
+	}
+	code, body = e.req("GET", "/v1/stats", "", nil)
+	if code != 200 || !strings.Contains(body, `"drops":1`) || !strings.Contains(body, `"closed":1`) || !strings.Contains(body, `"avgPauseMs":8000`) {
+		t.Errorf("stats: %d %s", code, body)
+	}
+	f2 := newFake()
+	e2 := startServer(t, f2)
+	if _, body = e2.req("GET", "/v1/history", "", nil); !strings.Contains(body, `"events":[]`) {
+		t.Errorf("empty history: %s", body)
 	}
 }

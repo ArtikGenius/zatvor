@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"runtime"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -35,10 +37,14 @@ var Files = []string{
 	"xray.log",           // Sources.XrayOutput
 	"state.json",         // Sources.State
 	"subscriptions.json", // the subscriptions' hosts only
+	"history.jsonl",      // the last HistoryEvents history events, every IP masked
 }
 
 // LogLines is how many of the daemon log's last lines the bundle keeps.
 const LogLines = 200
+
+// HistoryEvents is how many of the newest history events the bundle keeps.
+const HistoryEvents = 200
 
 // Versions are the versions the bundle reports.
 type Versions struct {
@@ -74,7 +80,11 @@ type Sources struct {
 	// and query, profile IDs, credentials, keys, short IDs, server names)
 	// is redacted from every file.
 	Subscriptions []profile.Subscription
-	Now           time.Time // the files' time in the zip
+	// History is the local event history, oldest first; the bundle keeps
+	// the last HistoryEvents events with every IPv4 and IPv6 address in
+	// any string field replaced by ***.
+	History []history.Event
+	Now     time.Time // the files' time in the zip
 }
 
 // Bundle writes the zip of src to w. Before that:
@@ -127,6 +137,7 @@ func render(src Sources) (map[string][]byte, error) {
 		"journal.jsonl": redactJournal(src.Journal),
 		"zatvord.log":   tail(src.DaemonLog, LogLines),
 		"xray.log":      []byte(src.XrayOutput),
+		"history.jsonl": renderHistory(src.History),
 	}
 	for name, v := range map[string]any{
 		"versions.json": src.Versions,
@@ -347,4 +358,49 @@ func urlSecrets(raw string) []string {
 		}
 	}
 	return out
+}
+
+// renderHistory is the last HistoryEvents events as JSON lines, with every
+// IP address of every string field masked.
+func renderHistory(events []history.Event) []byte {
+	if len(events) > HistoryEvents {
+		events = events[len(events)-HistoryEvents:]
+	}
+	var out []byte
+	for _, e := range events {
+		e.Kind, e.Group, e.Reason, e.Exit = maskIPs(e.Kind), maskIPs(e.Group), maskIPs(e.Reason), maskIPs(e.Exit)
+		if e.Apps != nil {
+			apps := make([]string, len(e.Apps))
+			for i, a := range e.Apps {
+				apps[i] = maskIPs(a)
+			}
+			e.Apps = apps
+		}
+		b, err := json.Marshal(e)
+		if err != nil {
+			b = []byte(`"***"`)
+		}
+		out = append(append(out, b...), '\n')
+	}
+	return out
+}
+
+var (
+	ipv4Re = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`)
+	// ipv6Re finds runs that can hold an IPv6 address (also with an
+	// embedded IPv4 tail or a zone); maskIPs checks each with netip.
+	ipv6Re = regexp.MustCompile(`[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,}(?:\.\d{1,3}){0,3}(?:%[0-9A-Za-z_.-]+)?`)
+)
+
+// maskIPs replaces every IPv6 and IPv4 address in s with ***.
+func maskIPs(s string) string {
+	s = ipv6Re.ReplaceAllStringFunc(s, func(m string) string {
+		for n := len(m); n > 0; n-- { // a trailing . or : may be punctuation
+			if a, err := netip.ParseAddr(m[:n]); err == nil && a.Is6() {
+				return "***" + m[n:]
+			}
+		}
+		return m
+	})
+	return ipv4Re.ReplaceAllString(s, "***")
 }

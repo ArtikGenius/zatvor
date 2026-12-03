@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
@@ -22,6 +23,9 @@ const (
 	// EventShow: someone asked the UI to show its window. It has no data
 	// of its own; the stream carries {}, as an SSE event needs a data line.
 	EventShow EventKind = "show"
+	// EventNotify carries a history.Notice: a quiet or loud notification
+	// the UI shows.
+	EventNotify EventKind = "notify"
 )
 
 // Event is one entry of GET /v1/events. Only the field of its Kind is used.
@@ -31,6 +35,7 @@ type Event struct {
 	Subscription subsvc.Event
 	Warning      engine.Error
 	Traffic      Traffic
+	Notice       history.Notice
 }
 
 // Traffic is one sample of the tunnel's traffic: the speed in bytes per
@@ -39,6 +44,9 @@ type Traffic struct {
 	Up, Down           int64 // B/s
 	UpTotal, DownTotal int64 // bytes
 }
+
+// NotifyEvent reports a notification decided by the history's Notifier.
+func NotifyEvent(n history.Notice) Event { return Event{Kind: EventNotify, Notice: n} }
 
 // ShowEvent asks the subscribers (the UI) to show their window.
 func ShowEvent() Event { return Event{Kind: EventShow} }
@@ -86,6 +94,8 @@ func (e Event) data() any {
 	case EventTraffic:
 		t := e.Traffic
 		return trafficJSON{t.Up, t.Down, t.UpTotal, t.DownTotal}
+	case EventNotify:
+		return e.Notice
 	case EventShow:
 		return struct{}{}
 	case EventWarning:

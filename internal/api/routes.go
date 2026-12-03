@@ -15,6 +15,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
@@ -217,6 +218,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/quit", s.quit)
 	mux.HandleFunc("POST /v1/check", s.check)
 	mux.HandleFunc("GET /v1/diag", s.diag)
+	mux.HandleFunc("GET /v1/history", s.history)
+	mux.HandleFunc("GET /v1/stats", s.stats)
 }
 
 var okJSON = struct {
@@ -572,6 +575,31 @@ func (s *Server) diag(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	w.Write(buf.Bytes())
+}
+
+// history answers with the events since the RFC 3339 time in ?since= (all
+// of them without it).
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	var since time.Time
+	if v := r.URL.Query().Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeError(w, badRequest("since is not an RFC 3339 time"))
+			return
+		}
+		since = t
+	}
+	ev := s.b.History(since)
+	if ev == nil {
+		ev = []history.Event{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Events []history.Event `json:"events"`
+	}{ev})
+}
+
+func (s *Server) stats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Stats())
 }
 
 // ProfileInfo is a profile as the API lists it: no server address, no

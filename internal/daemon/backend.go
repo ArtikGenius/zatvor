@@ -24,6 +24,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/diag"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/gen"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/journal"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/ports"
@@ -57,6 +58,8 @@ type backend struct {
 	store        *guardedStore // read by Diag only: the redaction needs the full URLs
 	dev          *devtools.Manager
 	fan          *fanout
+	hist         *history.Log // nil when it could not be opened (every method then does nothing)
+	notifier     history.Notifier
 	onShow       func()
 	onQuit       func() // asks Run to shut down
 	xrayPath     string // the Xray binary of the latency tests
@@ -552,6 +555,7 @@ func (b *backend) Diag(ctx context.Context, w io.Writer) error {
 		XrayOutput:    b.eng.XrayOutput(),
 		State:         b.eng.State(),
 		Subscriptions: subs,
+		History:       b.hist.Last(diag.HistoryEvents),
 		Now:           b.clock.Now(),
 	})
 }
@@ -618,6 +622,7 @@ func (b *backend) pump(ctx context.Context) {
 		last, retry = want, nil
 	}
 	seen := map[string]bool{}
+	var tun tunnelTracker
 	for {
 		select {
 		case <-ctx.Done():
@@ -629,6 +634,9 @@ func (b *backend) pump(ctx context.Context) {
 			b.fan.publish(api.SubscriptionEvent(e))
 		case s := <-states:
 			b.fan.publish(api.StateEvent(s))
+			for _, e := range tun.observe(s, b.clock.Now()) {
+				b.record(e)
+			}
 			cur := map[string]bool{}
 			for _, w := range s.Warnings {
 				cur[w.Code] = true

@@ -29,6 +29,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
@@ -107,6 +108,11 @@ type Backend interface {
 	Check(ctx context.Context) (engine.CheckResult, error)
 	// Diag writes the diagnostics zip (diag.Bundle) to w.
 	Diag(ctx context.Context, w io.Writer) error
+	// History is the local event history from since on (the zero time:
+	// all of it), oldest first.
+	History(since time.Time) []history.Event
+	// Stats is the VPN health of the last week.
+	Stats() history.Stats
 }
 
 // Discovery is the content of DiscoveryFile.

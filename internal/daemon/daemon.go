@@ -42,6 +42,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/geo/assets"
 	"github.com/ArtikGenius/zatvor/internal/geo/ipcountry"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
@@ -261,6 +262,14 @@ func (d *daemon) run(ctx context.Context) error {
 	}
 
 	b := newBackend(d, settingsPath, st, stateFile, sys, gs)
+	// The local event history (Task 10). A file that cannot be opened is
+	// logged and the daemon runs without it.
+	if hl, err := history.Open(filepath.Join(o.Dirs.Data, history.File)); err != nil {
+		d.logf("history: cannot open the history file")
+	} else {
+		b.hist = hl
+		defer hl.Close()
+	}
 	b.ensurePorts()
 
 	country, loadCountry := ipcountry.Deferred(filepath.Join(o.BundledGeo, assets.V2flyGeoIP))

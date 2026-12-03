@@ -14,6 +14,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/diag"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/link"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/profile"
@@ -233,7 +234,7 @@ func TestDiagShortSecretTradeoff(t *testing.T) {
 }
 
 func TestDiagNoFilesOutsideList(t *testing.T) {
-	want := []string{"versions.json", "settings.json", "journal.jsonl", "zatvord.log", "xray.log", "state.json", "subscriptions.json"}
+	want := []string{"versions.json", "settings.json", "journal.jsonl", "zatvord.log", "xray.log", "state.json", "subscriptions.json", "history.jsonl"}
 	if fmt.Sprint(diag.Files) != fmt.Sprint(want) {
 		t.Fatalf("diag.Files = %q, want %q", diag.Files, want)
 	}
@@ -291,6 +292,34 @@ func TestDiagMasksPACQuery(t *testing.T) {
 		`"server":"127.0.0.1:31001"`, `"bypass":["\u003clocal\u003e"]`} {
 		if !bytes.Contains(got, []byte(want)) {
 			t.Errorf("journal.jsonl lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestDiagMasksHistoryIPs(t *testing.T) {
+	src := leakySources(t)
+	for i := 0; i < diag.HistoryEvents+50; i++ {
+		src.History = append(src.History, history.Event{At: src.Now.Add(time.Duration(i) * time.Second), Kind: history.KindTunnelDown})
+	}
+	src.History = append(src.History, history.Event{
+		At: src.Now, Kind: history.KindLeak, Group: "work 198.51.100.7", Apps: []string{"a-203.0.113.9.exe", "plain.exe"},
+		Reason: "direct to 2001:db8:1::beef:cafe, and [fe80::1%eth0]:443 via ::ffff:192.0.2.33.", Exit: "10.1.2.3:8443",
+	})
+	_, files := unzip(t, bundle(t, src))
+	h := files["history.jsonl"]
+	for _, ip := range []string{"198.51.100.7", "203.0.113.9", "2001:db8:1", "beef:cafe", "fe80::1", "192.0.2.33", "10.1.2.3"} {
+		if bytes.Contains(h, []byte(ip)) {
+			t.Errorf("history.jsonl holds %q:\n%s", ip, h)
+		}
+	}
+	lines := bytes.Split(bytes.TrimRight(h, "\n"), []byte("\n"))
+	if len(lines) != diag.HistoryEvents {
+		t.Fatalf("%d lines, want %d", len(lines), diag.HistoryEvents)
+	}
+	last := string(lines[len(lines)-1])
+	for _, keep := range []string{"plain.exe", `"kind":"leak"`, "direct to ***, and [***]:443 via ***.", "***:8443"} {
+		if !strings.Contains(last, keep) {
+			t.Errorf("last line lacks %q:\n%s", keep, last)
 		}
 	}
 }
