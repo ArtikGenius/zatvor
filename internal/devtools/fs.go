@@ -11,9 +11,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 )
 
 // Version identifies the content of a file as read: a missing file has
@@ -192,46 +193,24 @@ func (o *osFS) WriteFile(path string, data []byte, w WriteOpts) error {
 			}
 		}
 	}
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".zatvor-*.tmp")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	fail := func(err error) error {
-		tmp.Close()
-		os.Remove(name)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Chmod(mode); err != nil && runtime.GOOS != "windows" {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return err
-	}
-	if o.beforeRename != nil {
-		o.beforeRename(path)
-	}
-	if _, again, err := readVersion(target); err != nil || !again.equal(w.Expect) {
-		os.Remove(name)
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("%s: %w", path, ErrChanged)
-	}
-	if err := os.Rename(name, target); err != nil { // MoveFileEx(REPLACE_EXISTING) on Windows
-		os.Remove(name)
-		return err
-	}
-	syncDir(dir) // best effort: the rename happened, so the write did
-	return nil
+	return atomicfile.Replace(target, data, atomicfile.Options{
+		Perm:    mode,
+		Pattern: "." + filepath.Base(target) + ".zatvor-*.tmp",
+		// The last check before the rename: anything that changed the file
+		// since it was read aborts the write.
+		BeforeRename: func() error {
+			if o.beforeRename != nil {
+				o.beforeRename(path)
+			}
+			if _, again, err := readVersion(target); err != nil || !again.equal(w.Expect) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%s: %w", path, ErrChanged)
+			}
+			return nil
+		},
+	})
 }
 
 // backup writes <target>.zatvor.bak once: an existing backup is the
@@ -253,16 +232,6 @@ func backup(target string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	return f.Close()
-}
-
-func syncDir(dir string) {
-	if runtime.GOOS == "windows" {
-		return // directories cannot be fsynced there
-	}
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
-	}
 }
 
 // Recorder is the safe-mode FS. It reads the real files but never writes:

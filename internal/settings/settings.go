@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/gen"
 )
 
@@ -153,34 +154,9 @@ func Save(path string, s Settings) error {
 // writeAtomic writes data to a temp file in dir, fsyncs it and renames it over
 // dest. The hook fires only for the main file's write.
 func writeAtomic(dir, dest string, data []byte) error {
-	tmp, err := os.CreateTemp(dir, "settings.json.tmp-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	fail := func(err error) error { tmp.Close(); os.Remove(name); return err }
-	if err := tmp.Chmod(0o600); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		return fail(err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return err
-	}
+	o := atomicfile.Options{Perm: 0o600, Pattern: "settings.json.tmp-*"}
 	if afterTemp != nil && filepath.Ext(dest) != ".bak" {
-		if err := afterTemp(); err != nil {
-			os.Remove(name)
-			return err
-		}
+		o.BeforeRename = afterTemp
 	}
-	if err := os.Rename(name, dest); err != nil {
-		os.Remove(name)
-		return err
-	}
-	return nil
+	return atomicfile.Replace(dest, data, o)
 }

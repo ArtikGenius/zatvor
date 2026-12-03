@@ -37,6 +37,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/api"
 	"github.com/ArtikGenius/zatvor/internal/appdir"
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/geo/assets"
@@ -587,26 +588,7 @@ func shortHash(s string) string {
 
 // writeAtomic replaces path with data: a temp file in the same directory,
 // fsynced, renamed over path.
-func writeAtomic(path string, data []byte) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+func writeAtomic(path string, data []byte) error {
+	// Replace, not Write: an empty state value over a non-empty file is legal.
+	return atomicfile.Replace(path, data, atomicfile.Options{})
 }

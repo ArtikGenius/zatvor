@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/appdir"
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/profile"
@@ -329,35 +330,17 @@ func listen(ctx context.Context, port int) (net.Listener, error) {
 
 // writeUserOnly writes path atomically (temp file in the same directory,
 // fsync, rename) and restricts it to the current user before the rename.
-func writeUserOnly(path string, data []byte) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = appdir.RestrictToUser(tmp); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		// RestrictToUser sets 0700 (made for directories); a file needs no x bit.
-		if err = os.Chmod(tmp, 0o600); err != nil {
-			return err
-		}
-	}
-	return os.Rename(tmp, path)
+func writeUserOnly(path string, data []byte) error {
+	return atomicfile.Replace(path, data, atomicfile.Options{
+		Perm: 0o600, // RestrictToUser sets 0700 (made for directories); a file needs no x bit
+		Prepare: func(tmp string) error {
+			if err := appdir.RestrictToUser(tmp); err != nil {
+				return err
+			}
+			if runtime.GOOS != "windows" {
+				return os.Chmod(tmp, 0o600)
+			}
+			return nil
+		},
+	})
 }

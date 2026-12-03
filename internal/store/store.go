@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 )
@@ -273,28 +274,5 @@ func (s *Store) opens(data []byte) bool {
 // writeAtomic writes data to a temp file in dir, fsyncs it and renames it over
 // dest.
 func (s *Store) writeAtomic(dest string, data []byte) error {
-	tmp, err := os.CreateTemp(s.dir, tmpPrefix+"*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	fail := func(err error) error { tmp.Close(); os.Remove(name); return err }
-	if err := tmp.Chmod(0o600); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		return fail(err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return err
-	}
-	if err := os.Rename(name, dest); err != nil {
-		os.Remove(name)
-		return err
-	}
-	return nil
+	return atomicfile.Replace(dest, data, atomicfile.Options{Perm: 0o600, Pattern: tmpPrefix + "*"})
 }

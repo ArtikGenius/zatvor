@@ -939,3 +939,57 @@ func TestEditUAClearsHappHint(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// gateFetcher parks a fetch, once armed, until release is closed.
+type gateFetcher struct {
+	Fetcher
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gateFetcher) Fetch(ctx context.Context, req subfetch.Request) (subfetch.Result, error) {
+	if g.armed.Load() {
+		g.entered <- struct{}{}
+		<-g.release
+	}
+	return g.Fetcher.Fetch(ctx, req)
+}
+
+// A routing edit made while a fetch is in flight must not be undone when the
+// fetch saves its result (STATUS, deferred 1c finding).
+func TestRoutingEditDuringFetchSurvives(t *testing.T) {
+	p := newProvider(t, nodeA+nodeB)
+	g := &gateFetcher{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	e := newEnv(t, func(d *Deps) { g.Fetcher = d.Fetcher; d.Fetcher = g })
+	sub := e.seed(t, p.URL+"/s", 0)
+	p.body.Store(nodeA + nodeB + nodeC) // the update adds a profile
+	g.armed.Store(true)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.svc.Update(context.Background(), sub.ID, User)
+		done <- err
+	}()
+	<-g.entered // the fetch is parked; the update holds its pre-fetch snapshot
+	src := profile.Source{Kind: profile.SourcePreset, Preset: profile.PresetAllExceptRU}
+	if _, err := e.svc.Edit(sub.ID, EditRequest{Routing: &src}); err != nil {
+		t.Fatal(err)
+	}
+	close(g.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	subs, _ := e.st.Load()
+	if subs[0].Routing == nil || *subs[0].Routing != src {
+		t.Fatalf("subscription routing = %+v", subs[0].Routing)
+	}
+	if len(subs[0].Profiles) != 3 {
+		t.Fatalf("profiles = %d, want 3", len(subs[0].Profiles))
+	}
+	for _, pr := range subs[0].Profiles {
+		if pr.RoutingSource != src {
+			t.Fatalf("profile %s source = %+v, want the edit", pr.ID, pr.RoutingSource)
+		}
+	}
+}
