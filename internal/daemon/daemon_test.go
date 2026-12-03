@@ -1110,6 +1110,51 @@ func TestRevertSetCleanupEmptiesStateFile(t *testing.T) {
 	}
 }
 
+// In safe mode the supervisor's give-up settles frozen apps through the
+// safe-mode Recorder and the safe freeze journal, never the live ones; the
+// "keep frozen" setting is read from the settings file at give-up time.
+func TestRevertSetFreezesSafeMode(t *testing.T) {
+	r := newRig(t)
+	rv, err := Reverters(r.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rv.Procs.(*sysapi.Recorder); !ok {
+		t.Fatalf("safe-mode process control = %T, want *sysapi.Recorder", rv.Procs)
+	}
+	if want := filepath.Join(r.dirs.Data, "safe-freezes.json"); rv.FreezeJournal != want {
+		t.Fatalf("freeze journal = %s, want %s", rv.FreezeJournal, want)
+	}
+	if live := FreezeJournal(r.dirs, safemode.Live); live != filepath.Join(r.dirs.Data, "freezes.json") {
+		t.Fatalf("live freeze journal = %s", live)
+	}
+	if want := filepath.Join(r.dirs.Data, "giveup.json"); rv.GiveUpMarker != want {
+		t.Fatalf("give-up marker = %s, want %s", rv.GiveUpMarker, want)
+	}
+	settingsPath := filepath.Join(r.dirs.Data, SettingsFile)
+	st := settings.Defaults()
+	st.Protection.KeepFrozen = true
+	if err := settings.Save(settingsPath, st); err != nil {
+		t.Fatal(err)
+	}
+	if !rv.KeepFrozen() {
+		t.Fatal("KeepFrozen() = false with keepFrozen set")
+	}
+	st.Protection.KeepFrozen = false
+	if err := settings.Save(settingsPath, st); err != nil {
+		t.Fatal(err)
+	}
+	if rv.KeepFrozen() {
+		t.Fatal("KeepFrozen() = true with keepFrozen unset")
+	}
+	if err := os.WriteFile(settingsPath, []byte(`{"version":99}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !rv.KeepFrozen() {
+		t.Fatal("KeepFrozen() = false for settings it cannot read; want keep (destroys nothing)")
+	}
+}
+
 // blockingRunner holds Start until release is closed.
 type blockingRunner struct {
 	*fakeRunner

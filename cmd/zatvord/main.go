@@ -270,10 +270,13 @@ func runSupervisor(ctx context.Context, opts daemon.Options, exe string, stdout,
 		}
 		return rel, true
 	}
-	// A give-up (*supervisor.GaveUpError) has already reverted the journal
+	// A give-up (*supervisor.GaveUpError) has already settled the frozen
+	// apps (closed, or kept frozen with the marker), reverted the journal
 	// and emptied the dev-tool state file.
+	freezes := supervisor.Freezes{Journal: rv.FreezeJournal, Marker: rv.GiveUpMarker,
+		Control: rv.Procs, KeepFrozen: rv.KeepFrozen}
 	if err := supervisor.Run(ctx, child, rv.Journal, rv.Reverters, nil, supervisor.WithRevertLock(lock),
-		supervisor.WithLogf(logf), supervisor.WithAfterRevert(rv.Cleanup)); err != nil {
+		supervisor.WithLogf(logf), supervisor.WithAfterRevert(rv.Cleanup), supervisor.WithFreezes(freezes)); err != nil {
 		fmt.Fprintf(stderr, "zatvord: %v\n", err)
 		return 1
 	}

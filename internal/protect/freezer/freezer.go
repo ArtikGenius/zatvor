@@ -1,0 +1,387 @@
+// Package freezer freezes, resumes and closes the process trees of protected
+// groups, and keeps a journal of what it froze so a crash never leaves a
+// frozen process nobody knows about.
+//
+// Every action goes through sysapi.ProcessControl (the Recorder in safe
+// mode), which re-checks the ProcID's creation time on the handle it acts
+// through. The freezer acts only on processes it is given (a matched rule's
+// tree) and, for Resume and Close, only on the ProcIDs its own journal
+// holds: the processes it suspended itself.
+//
+// The journal (JournalFile, written with atomicfile) holds one entry per
+// frozen process: its group, ProcID, the number of suspends applied (always
+// one) and the time. An entry is written before its Suspend call and
+// removed only after its Resume or Terminate succeeded or the process is
+// gone. At start-up Adopt drops the entries whose process is gone and keeps
+// the rest frozen; it resumes nothing.
+package freezer
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+// JournalFile is the freeze journal's name in the data directory.
+const JournalFile = "freezes.json"
+
+// GiveUpFile is the marker the supervisor writes in the data directory when
+// it gave up on the daemon and processes stay frozen; the UI shows it.
+const GiveUpFile = "giveup.json"
+
+// journalVersion is the format version of JournalFile.
+const journalVersion = 1
+
+// Reasons a process could not be protected (NotProtected.Why).
+const (
+	WhyElevated = "elevated" // access denied: elevated or protected process
+	WhyGone     = "gone"     // exited, or its PID names another process now
+	WhyError    = "error"    // any other failure
+)
+
+// Entry is one frozen process in the journal.
+type Entry struct {
+	Group string        `json:"group"`
+	ID    sysapi.ProcID `json:"id"`
+	// Suspends is how many suspends the freezer applied: always 1.
+	Suspends int       `json:"suspends"`
+	At       time.Time `json:"at"`
+}
+
+// NotProtected is a process Freeze could not freeze.
+type NotProtected struct {
+	ID  sysapi.ProcID
+	Why string // WhyElevated, WhyGone or WhyError
+}
+
+type journalDoc struct {
+	Version int     `json:"version"`
+	Entries []Entry `json:"entries"`
+}
+
+// Freezer acts on the process trees of protected groups. It is safe for
+// concurrent use.
+type Freezer struct {
+	mu      sync.Mutex
+	pc      sysapi.ProcessControl
+	path    string
+	entries []Entry // in suspend order
+	now     func() time.Time
+}
+
+// New returns a freezer that acts through pc and keeps its journal at path.
+// An existing journal is loaded as it is (see Adopt); a missing one is an
+// empty journal, and nothing is written until the first Freeze. A journal
+// that cannot be read is an error, never a fresh start.
+func New(pc sysapi.ProcessControl, path string) (*Freezer, error) {
+	es, err := Load(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Freezer{pc: pc, path: path, entries: es, now: time.Now}, nil
+}
+
+// Load reads the journal at path. A missing file is an empty journal.
+func Load(path string) ([]Entry, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("freezer: read the journal: %w", err)
+	}
+	var d journalDoc
+	if err := json.Unmarshal(b, &d); err != nil {
+		return nil, fmt.Errorf("freezer: the journal is not valid JSON: %w", err)
+	}
+	if d.Version != journalVersion {
+		return nil, fmt.Errorf("freezer: journal version %d, want %d", d.Version, journalVersion)
+	}
+	return d.Entries, nil
+}
+
+// save writes the journal; f.mu must be held.
+func (f *Freezer) save() error {
+	d := journalDoc{Version: journalVersion, Entries: f.entries}
+	if d.Entries == nil {
+		d.Entries = []Entry{}
+	}
+	b, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.Write(f.path, b, 0o600); err != nil {
+		return fmt.Errorf("freezer: write the journal: %w", err)
+	}
+	return nil
+}
+
+// has reports whether the journal holds id in any group; f.mu must be held.
+func (f *Freezer) has(id sysapi.ProcID) bool {
+	return slices.ContainsFunc(f.entries, func(e Entry) bool { return sameProc(e.ID, id) })
+}
+
+func sameProc(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equal(b.Created) }
+
+// Freeze suspends every process of procs that the journal does not hold
+// yet, root first, and returns the ones it froze now. A process already
+// frozen (in any group) is never suspended a second time. Each entry is
+// written to the journal before its Suspend call; a failed Suspend removes
+// it again and reports the process in notProtected. A process the table
+// marks Elevated is reported without an attempt.
+func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.ProcID, notProtected []NotProtected) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var todo []sysapi.ProcID
+	for _, p := range rootFirst(procs) {
+		switch {
+		case f.has(p.ID) || slices.ContainsFunc(todo, func(id sysapi.ProcID) bool { return sameProc(id, p.ID) }):
+		case p.Elevated:
+			notProtected = append(notProtected, NotProtected{ID: p.ID, Why: WhyElevated})
+		default:
+			todo = append(todo, p.ID)
+		}
+	}
+	if len(todo) == 0 {
+		return nil, notProtected
+	}
+
+	// Journal first: every entry of this batch is on disk before the first
+	// Suspend. If the write fails nothing is suspended.
+	at := f.now().UTC()
+	keep := len(f.entries)
+	for _, id := range todo {
+		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at})
+	}
+	if err := f.save(); err != nil {
+		f.entries = f.entries[:keep]
+		for _, id := range todo {
+			notProtected = append(notProtected, NotProtected{ID: id, Why: WhyError})
+		}
+		return nil, notProtected
+	}
+
+	var failed []sysapi.ProcID
+	for _, id := range todo {
+		if err := f.pc.Suspend(id); err != nil {
+			failed = append(failed, id)
+			notProtected = append(notProtected, NotProtected{ID: id, Why: why(err)})
+			continue
+		}
+		frozen = append(frozen, id)
+	}
+	if len(failed) > 0 {
+		f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool {
+			return e.Group == group && slices.ContainsFunc(failed, func(id sysapi.ProcID) bool { return sameProc(id, e.ID) })
+		})
+		// If this write fails, the failed entries stay on disk only; the next
+		// successful write drops them, and Resume of one that is not
+		// suspended changes nothing.
+		_ = f.save()
+	}
+	return frozen, notProtected
+}
+
+func why(err error) string {
+	switch {
+	case errors.Is(err, sysapi.ErrAccessDenied):
+		return WhyElevated
+	case errors.Is(err, sysapi.ErrGone):
+		return WhyGone
+	}
+	return WhyError
+}
+
+// rootFirst orders procs so that a parent in procs comes before its
+// children; among unrelated processes the given order stays.
+func rootFirst(procs []ptable.Proc) []ptable.Proc {
+	byPID := make(map[int]int, len(procs))
+	for i, p := range procs {
+		byPID[p.ID.PID] = i
+	}
+	depth := make([]int, len(procs))
+	for i, p := range procs {
+		d, ppid := 0, p.PPID
+		for d < len(procs) { // a cycle cannot loop forever
+			j, ok := byPID[ppid]
+			if !ok || j == i {
+				break
+			}
+			d++
+			ppid = procs[j].PPID
+		}
+		depth[i] = d
+	}
+	idx := make([]int, len(procs))
+	for i := range idx {
+		idx[i] = i
+	}
+	slices.SortStableFunc(idx, func(a, b int) int { return depth[a] - depth[b] })
+	out := make([]ptable.Proc, len(procs))
+	for i, j := range idx {
+		out[i] = procs[j]
+	}
+	return out
+}
+
+// Resume resumes every process the journal holds for group, once each, and
+// removes the entries that were resumed or whose process is gone (a
+// mismatched creation time is gone: it is dropped, never acted on again).
+// An entry whose Resume failed otherwise stays, and the error is returned.
+// A group with no entries is a no-op.
+func (f *Freezer) Resume(group string) error {
+	_, err := f.act(group, "resume", f.pc.Resume)
+	return err
+}
+
+// Close terminates every process the journal holds for group while it is
+// still frozen: never Resume first. It returns how many it terminated.
+// Entries are removed like in Resume.
+func (f *Freezer) Close(group string) (closed int, err error) {
+	return f.act(group, "terminate", f.pc.Terminate)
+}
+
+func (f *Freezer) act(group, what string, do func(sysapi.ProcID) error) (done int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var errs []error
+	changed := false
+	kept := f.entries[:0:0]
+	for _, e := range f.entries {
+		if e.Group != group {
+			kept = append(kept, e)
+			continue
+		}
+		switch aerr := do(e.ID); {
+		case aerr == nil:
+			done++
+			changed = true
+		case errors.Is(aerr, sysapi.ErrGone):
+			changed = true
+		default:
+			kept = append(kept, e)
+			errs = append(errs, aerr)
+		}
+	}
+	if changed {
+		f.entries = kept
+		if serr := f.save(); serr != nil {
+			errs = append(errs, serr)
+		}
+	}
+	if len(errs) > 0 {
+		return done, fmt.Errorf("freezer: %s group %q: %w", what, group, errors.Join(errs...))
+	}
+	return done, nil
+}
+
+// Adopt takes over the journal of a previous run: entries whose process
+// alive reports gone (alive must verify the creation time) are dropped,
+// the rest stay frozen and are returned per group. Nothing is resumed or
+// suspended.
+func (f *Freezer) Adopt(alive func(sysapi.ProcID) bool) map[string][]sysapi.ProcID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := len(f.entries)
+	f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool { return !alive(e.ID) })
+	if len(f.entries) != n {
+		// If this write fails the dropped entries come back next start, where
+		// Adopt drops them again.
+		_ = f.save()
+	}
+	return byGroup(f.entries)
+}
+
+// Frozen returns the frozen processes per group.
+func (f *Freezer) Frozen() map[string][]sysapi.ProcID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return byGroup(f.entries)
+}
+
+func byGroup(es []Entry) map[string][]sysapi.ProcID {
+	out := map[string][]sysapi.ProcID{}
+	for _, e := range es {
+		out[e.Group] = append(out[e.Group], e.ID)
+	}
+	return out
+}
+
+// GiveUpMarker is the content of GiveUpFile: when the supervisor gave up and
+// which processes stay frozen, per group.
+type GiveUpMarker struct {
+	At     time.Time                  `json:"at"`
+	Groups map[string][]sysapi.ProcID `json:"groups"`
+}
+
+// GiveUpResult counts what GiveUp did.
+type GiveUpResult struct {
+	Closed int // terminated while frozen
+	Kept   int // still frozen afterwards
+}
+
+// GiveUp applies the give-up policy to the journal at journalPath when the
+// daemon cannot come back: with keepFrozen false every journaled process is
+// terminated (on its verified handle, never resumed); with keepFrozen true
+// none is touched. Whatever stays frozen afterwards is written to
+// markerPath for the UI. Without journal entries nothing is done.
+func GiveUp(pc sysapi.ProcessControl, journalPath, markerPath string, keepFrozen bool, now time.Time) (GiveUpResult, error) {
+	f, err := New(pc, journalPath)
+	if err != nil {
+		return GiveUpResult{}, err
+	}
+	var res GiveUpResult
+	var errs []error
+	if !keepFrozen {
+		groups := f.Frozen()
+		names := make([]string, 0, len(groups))
+		for g := range groups {
+			names = append(names, g)
+		}
+		slices.Sort(names)
+		for _, g := range names {
+			n, err := f.Close(g)
+			res.Closed += n
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	left := f.Frozen()
+	for _, ids := range left {
+		res.Kept += len(ids)
+	}
+	if res.Kept > 0 {
+		b, err := json.MarshalIndent(GiveUpMarker{At: now.UTC(), Groups: left}, "", "  ")
+		if err == nil {
+			err = atomicfile.Write(markerPath, b, 0o600)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("freezer: write the give-up marker: %w", err))
+		}
+	}
+	return res, errors.Join(errs...)
+}
+
+// LoadGiveUp reads the give-up marker at path.
+func LoadGiveUp(path string) (GiveUpMarker, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return GiveUpMarker{}, err
+	}
+	var m GiveUpMarker
+	if err := json.Unmarshal(b, &m); err != nil {
+		return GiveUpMarker{}, fmt.Errorf("freezer: the give-up marker is not valid JSON: %w", err)
+	}
+	return m, nil
+}

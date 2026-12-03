@@ -46,6 +46,8 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
+	"github.com/ArtikGenius/zatvor/internal/proc/freeze"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
 	"github.com/ArtikGenius/zatvor/internal/rotlog"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -467,6 +469,9 @@ type system struct {
 	journal *journal.Journal
 	proxy   *sysproxy.Manager
 	dev     *devtools.Manager
+	// procs freezes, resumes and closes processes: freeze.Control live,
+	// the safe-mode Recorder otherwise.
+	procs sysapi.ProcessControl
 }
 
 // openSystem opens the journal of the mode (R16: Journal/safe or
@@ -478,22 +483,24 @@ func openSystem(o Options) (*system, error) {
 		return nil, err
 	}
 	var (
-		sp   sysapi.SystemProxy
-		fsys devtools.FS
+		sp    sysapi.SystemProxy
+		fsys  devtools.FS
+		procs sysapi.ProcessControl
 	)
 	if o.Mode == safemode.Live {
 		p, err := liveSystemProxy()
 		if err != nil {
 			return nil, err
 		}
-		sp, fsys = p, devtools.OSFS()
+		sp, fsys, procs = p, devtools.OSFS(), freeze.Control{}
 	} else {
 		// It rotates like zatvord.log (R44); the supervisor writes it too.
 		w := rotlog.New(filepath.Join(o.Dirs.Logs, SafeModeLog), rotlog.Max)
 		if _, err := w.Write(nil); err != nil {
 			return nil, fmt.Errorf("daemon: open the safe-mode log: %w", err)
 		}
-		sp, fsys = sysapi.NewRecorder(w), devtools.NewRecorder(w)
+		rec := sysapi.NewRecorder(w)
+		sp, fsys, procs = rec, devtools.NewRecorder(w), rec
 	}
 	if o.hooks != nil && o.hooks.sysProxy != nil {
 		sp = o.hooks.sysProxy
@@ -502,7 +509,7 @@ func openSystem(o Options) (*system, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daemon: open the journal: %w", err)
 	}
-	return &system{journal: j, proxy: sysproxy.New(sp, j), dev: devtools.New(devToolRoots(o), j, fsys)}, nil
+	return &system{journal: j, proxy: sysproxy.New(sp, j), dev: devtools.New(devToolRoots(o), j, fsys), procs: procs}, nil
 }
 
 func (s *system) reverters() map[string]journal.Reverter {
@@ -518,6 +525,40 @@ type RevertSet struct {
 	// Cleanup runs after the revert: it empties the dev-tool state file,
 	// so no shell or wrapper routes to the dead daemon's port (R23).
 	Cleanup func() error
+	// Procs, FreezeJournal, GiveUpMarker and KeepFrozen are what a
+	// give-up needs to settle the processes the daemon left frozen: the
+	// mode's process control, the mode's freeze journal, the marker the
+	// UI shows and the user's "keep frozen" setting.
+	Procs         sysapi.ProcessControl
+	FreezeJournal string
+	GiveUpMarker  string
+	KeepFrozen    func() bool
+}
+
+// FreezeJournal is the freeze journal of the mode in the data directory:
+// freezes.json live, safe-freezes.json in safe mode, so processes only
+// recorded as frozen in safe mode are never adopted or closed by a live
+// run (the R16 split of the change journal).
+func FreezeJournal(dirs appdir.Dirs, mode safemode.Mode) string {
+	if mode == safemode.Live {
+		return filepath.Join(dirs.Data, freezer.JournalFile)
+	}
+	return filepath.Join(dirs.Data, "safe-"+freezer.JournalFile)
+}
+
+// keepFrozen reads the "keep frozen" setting for a give-up. A damaged file
+// means the defaults, as for the daemon; a file that cannot be read at all
+// (or is of a newer version) keeps the apps frozen, the choice that
+// destroys nothing.
+func keepFrozen(path string) bool {
+	st, err := settings.Load(path)
+	switch {
+	case errors.Is(err, settings.ErrCorrupt):
+		return settings.Defaults().Protection.KeepFrozen
+	case err != nil:
+		return true
+	}
+	return st.Protection.KeepFrozen
 }
 
 // Reverters opens the journal of opts.Mode and returns it with the
@@ -529,9 +570,14 @@ func Reverters(opts Options) (*RevertSet, error) {
 		return nil, err
 	}
 	stateFile := filepath.Join(opts.Dirs.Run, StateFileName)
+	settingsPath := filepath.Join(opts.Dirs.Data, SettingsFile)
 	return &RevertSet{
 		Journal: sys.journal, Reverters: sys.reverters(),
-		Cleanup: func() error { return writeState(stateFile, "") },
+		Cleanup:       func() error { return writeState(stateFile, "") },
+		Procs:         sys.procs,
+		FreezeJournal: FreezeJournal(opts.Dirs, opts.Mode),
+		GiveUpMarker:  filepath.Join(opts.Dirs.Data, freezer.GiveUpFile),
+		KeepFrozen:    func() bool { return keepFrozen(settingsPath) },
 	}, nil
 }
 

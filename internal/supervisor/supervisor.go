@@ -1,6 +1,8 @@
 // Package supervisor runs the daemon as a child process and restarts it
 // after crashes (spec §8). When the daemon cannot come back it reverts the
 // change journal itself, so the user's system proxy is restored even then.
+// Before that revert a give-up also settles the processes the daemon left
+// frozen (WithFreezes): closed, or kept frozen with a marker for the UI.
 //
 // The journal has no file lock (R10): the supervisor touches it only while
 // no child runs, that is after the child's Wait has returned.
@@ -14,6 +16,8 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 	"github.com/ArtikGenius/zatvor/internal/xrayrun"
 )
 
@@ -48,14 +52,17 @@ type GaveUpError struct {
 	// Locked: another instance held the lock, so the journal was not ours
 	// to revert and nothing was reverted.
 	Locked bool
+	// Closed and KeptFrozen count the frozen processes of the freeze
+	// journal (WithFreezes): terminated, or left frozen.
+	Closed, KeptFrozen int
 }
 
 func (e *GaveUpError) Error() string {
 	if e.Locked {
 		return fmt.Sprintf("%v (%d crashes; another instance runs, nothing reverted)", ErrGaveUp, e.Crashes)
 	}
-	return fmt.Sprintf("%v (%d crashes; revert: %d restored, %d skipped, %d failed)",
-		ErrGaveUp, e.Crashes, e.Restored, e.Skipped, e.Failed)
+	return fmt.Sprintf("%v (%d crashes; frozen apps: %d closed, %d kept frozen; revert: %d restored, %d skipped, %d failed)",
+		ErrGaveUp, e.Crashes, e.Closed, e.KeptFrozen, e.Restored, e.Skipped, e.Failed)
 }
 
 func (e *GaveUpError) Unwrap() error { return ErrGaveUp }
@@ -67,6 +74,29 @@ type config struct {
 	lock        func() (release func(), ok bool)
 	logf        func(format string, args ...any)
 	afterRevert func() error
+	freezes     *Freezes
+}
+
+// Freezes is the daemon's freeze journal and the give-up policy for it.
+type Freezes struct {
+	// Journal is the freeze journal (freezer.JournalFile in the data
+	// directory of the mode); Marker is where the give-up marker goes
+	// (freezer.GiveUpFile).
+	Journal, Marker string
+	// Control acts on the frozen processes: the live control, or the
+	// Recorder in safe mode.
+	Control sysapi.ProcessControl
+	// KeepFrozen reports the user's "keep frozen" setting at give-up time.
+	KeepFrozen func() bool
+}
+
+// WithFreezes makes a give-up settle the frozen processes of the freeze
+// journal before the change journal is reverted: each verified entry is
+// terminated, or, with KeepFrozen, all stay frozen and the give-up marker
+// names them. Only a give-up does this; a stop leaves them to the next
+// start's adopt.
+func WithFreezes(f Freezes) Option {
+	return func(c *config) { c.freezes = &f }
 }
 
 // WithAfterRevert runs f after each revert of the supervisor's own, still
@@ -111,7 +141,7 @@ func Run(ctx context.Context, child func() *exec.Cmd, j *journal.Journal, rs map
 		if ctx.Err() != nil {
 			if len(crashes) > 0 {
 				// The last child crashed and did not revert.
-				c.revert(j, rs)
+				c.revert(j, rs, false)
 			}
 			return nil
 		}
@@ -123,7 +153,7 @@ func Run(ctx context.Context, child func() *exec.Cmd, j *journal.Journal, rs map
 		if stopped {
 			// Asked to stop, but the child was killed or failed on its
 			// way out: it did not revert.
-			c.revert(j, rs)
+			c.revert(j, rs, false)
 			return nil
 		}
 		now := clock.Now()
@@ -137,8 +167,8 @@ func Run(ctx context.Context, child func() *exec.Cmd, j *journal.Journal, rs map
 		}
 		if len(crashes) >= CrashLimit {
 			c.logf("supervisor: %d crashes within %s, giving up", len(crashes), CrashWindow)
-			gu := &GaveUpError{Crashes: len(crashes)}
-			gu.Restored, gu.Skipped, gu.Failed, gu.Locked = c.revert(j, rs)
+			gu := c.revert(j, rs, true)
+			gu.Crashes = len(crashes)
 			return gu
 		}
 		delay := backoff[min(inRow, len(backoff))-1]
@@ -189,24 +219,30 @@ func (c *config) runOnce(ctx context.Context, child func() *exec.Cmd) (clean, st
 	return false, true
 }
 
-// revert runs RevertAll; the caller guarantees that no child is alive.
-func (c *config) revert(j *journal.Journal, rs map[string]journal.Reverter) (restored, skipped, failed int, locked bool) {
+// revert runs RevertAll; the caller guarantees that no child is alive. On a
+// give-up the frozen processes are settled first, under the same lock.
+func (c *config) revert(j *journal.Journal, rs map[string]journal.Reverter, giveUp bool) *GaveUpError {
+	out := &GaveUpError{}
 	if c.lock != nil {
 		release, ok := c.lock()
 		if !ok {
 			c.logf("supervisor: another instance runs; not reverting its journal")
-			return 0, 0, 0, true
+			out.Locked = true
+			return out
 		}
 		defer release()
+	}
+	if giveUp && c.freezes != nil {
+		out.Closed, out.KeptFrozen = c.settleFreezes()
 	}
 	for _, r := range j.RevertAll(rs) {
 		switch r.Outcome {
 		case journal.Restored:
-			restored++
+			out.Restored++
 		case journal.SkippedChangedByOther:
-			skipped++
+			out.Skipped++
 		default:
-			failed++
+			out.Failed++
 		}
 		c.logf("supervisor: revert %s: %s", r.Kind, r.Outcome)
 	}
@@ -215,5 +251,19 @@ func (c *config) revert(j *journal.Journal, rs map[string]journal.Reverter) (res
 			c.logf("supervisor: the cleanup after the revert failed")
 		}
 	}
-	return restored, skipped, failed, false
+	return out
+}
+
+// settleFreezes applies the give-up policy to the freeze journal.
+func (c *config) settleFreezes() (closed, kept int) {
+	f := c.freezes
+	keep := f.KeepFrozen != nil && f.KeepFrozen()
+	res, err := freezer.GiveUp(f.Control, f.Journal, f.Marker, keep, time.Now())
+	if err != nil {
+		c.logf("supervisor: frozen apps: %v", err)
+	}
+	if res.Closed > 0 || res.Kept > 0 {
+		c.logf("supervisor: frozen apps: %d closed, %d kept frozen", res.Closed, res.Kept)
+	}
+	return res.Closed, res.Kept
 }
