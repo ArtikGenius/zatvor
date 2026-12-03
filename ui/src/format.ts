@@ -47,3 +47,46 @@ export function countryName(code: string, lang: Lang): string {
     return "";
   }
 }
+
+const BYTE_UNITS: Record<Lang, string[]> = {
+  ru: ["Б", "КБ", "МБ", "ГБ", "ТБ"],
+  en: ["B", "KB", "MB", "GB", "TB"],
+};
+
+/** A size in bytes as "38,4 ГБ" / "38.4 GB": 1024 steps, one decimal below 10 and for GB. */
+export function formatBytes(bytes: number, lang: Lang): string {
+  let v = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  let u = 0;
+  while (v >= 1000 && u < 4) {
+    v /= 1024;
+    u++;
+  }
+  const digits = u >= 3 || (u > 0 && v < 10) ? 1 : 0;
+  const n = new Intl.NumberFormat(lang, { maximumFractionDigits: digits, minimumFractionDigits: 0 }).format(v);
+  return `${n} ${BYTE_UNITS[lang][u]}`;
+}
+
+function parts(iso: string, now: number, lang: Lang, timeZone?: string) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return undefined;
+  const year = (x: Date) => new Intl.DateTimeFormat("en", { year: "numeric", timeZone }).format(x);
+  const day = (x: Date) => new Intl.DateTimeFormat("en", { dateStyle: "short", timeZone }).format(x);
+  const sameYear = year(d) === year(new Date(now));
+  const date = new Intl.DateTimeFormat(lang === "en" ? "en-GB" : lang, { day: "numeric", month: "long", year: sameYear ? undefined : "numeric", timeZone }).format(d);
+  const time = new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone }).format(d);
+  return { date, time, today: day(d) === day(new Date(now)) };
+}
+
+/** "14 января" (the year only when it is not this one); "" for a date nobody can read. */
+export function formatDate(iso: string, now: number, lang: Lang, timeZone?: string): string {
+  return parts(iso, now, lang, timeZone)?.date.replace(/\s?г\.$/, "") ?? "";
+}
+
+/** "сегодня в 15:02" / "30 ноября в 15:02"; "" for a date nobody can read. */
+export function formatWhen(iso: string, now: number, lang: Lang, timeZone?: string): string {
+  const p = parts(iso, now, lang, timeZone);
+  if (!p) return "";
+  const at = lang === "ru" ? "в" : "at";
+  const day = p.today ? (lang === "ru" ? "сегодня" : "today") : p.date.replace(/\s?г\.$/, "");
+  return `${day} ${at} ${p.time}`;
+}

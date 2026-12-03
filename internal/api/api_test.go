@@ -24,6 +24,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/link"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/subhdr"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
@@ -683,7 +684,7 @@ func TestSubscriptionsListRedacted(t *testing.T) {
 		RoutingSource: profile.Source{Kind: profile.SourcePreset, Preset: profile.PresetAllExceptRU}}
 	f.subs = []profile.Subscription{{
 		ID: "s1", URL: subURL, Title: "My provider", UA: "zatvor/1", SendDevice: true,
-		Profiles: []profile.Profile{p},
+		Profiles: []profile.Profile{p}, Info: subhdr.Info{SupportURL: "https://support.example.org/chat"},
 	}, {
 		ID: "s2", URL: "user:" + nodePass + "@sub2.example.org/" + subTok, Title: "Second",
 	}}
@@ -701,7 +702,8 @@ func TestSubscriptionsListRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got.Subscriptions) != 2 || got.Subscriptions[0].Host != "sub.example.org" || got.Subscriptions[0].Profiles != 1 ||
-		got.Subscriptions[0].Title != "My provider" || !got.Subscriptions[0].SendDevice || got.Subscriptions[1].Host != "sub2.example.org" {
+		got.Subscriptions[0].Title != "My provider" || !got.Subscriptions[0].SendDevice || got.Subscriptions[1].Host != "sub2.example.org" ||
+		got.Subscriptions[0].SupportURL != "https://support.example.org/chat" || got.Subscriptions[1].SupportURL != "" {
 		t.Errorf("subscriptions = %+v", got.Subscriptions)
 	}
 

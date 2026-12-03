@@ -584,6 +584,8 @@ type SubscriptionInfo struct {
 	HappHint         bool        `json:"happHint"`
 	Manual           bool        `json:"manual"`
 	Routing          RoutingInfo `json:"routing"`
+	// SupportURL is the provider's support-url header (a link, not a secret).
+	SupportURL string `json:"supportUrl,omitempty"`
 }
 
 // RoutingInfo is a subscription's routing choice. Preset is set for kind
@@ -599,7 +601,7 @@ func subscriptionInfo(s profile.Subscription) SubscriptionInfo {
 		Upload: s.Info.Upload, Download: s.Info.Download, Total: s.Info.Total,
 		UpdateInterval: int64(s.Info.UpdateInterval / time.Second), Announce: s.Info.Announce,
 		HWIDNotSupported: s.Info.HWIDNotSupported, HWIDLimitReached: s.Info.HWIDLimitReached,
-		Profiles: len(s.Profiles), HappHint: s.HappHint, Manual: s.Manual,
+		Profiles: len(s.Profiles), HappHint: s.HappHint, Manual: s.Manual, SupportURL: s.Info.SupportURL,
 	}
 	switch {
 	case s.Routing != nil:

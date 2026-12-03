@@ -43,12 +43,62 @@ export interface ProfileInfo {
   disabled: boolean;
 }
 
+/** The User-Agent strings of the three presets, as the daemon would send them. */
+export interface UaPresets {
+  zatvor: string;
+  happCompatible: string;
+  happ: string;
+}
+
+export interface RoutingInfo {
+  kind: "provider" | "preset" | "happ";
+  preset?: string;
+}
+
 export interface SubscriptionInfo {
   id: string;
   host: string;
   title: string;
+  /** "" is the default Zatvor UA. */
+  ua: string;
+  sendDevice: boolean;
+  upload: number;
+  download: number;
+  /** 0 is unlimited. */
+  total: number;
+  expire?: string;
+  updateIntervalSec: number;
+  announce?: string;
+  hwidNotSupported: boolean;
+  hwidLimitReached: boolean;
+  lastGood?: string;
   profiles: number;
+  happHint: boolean;
   manual: boolean;
+  routing: RoutingInfo;
+  supportUrl?: string;
+  /** Needs the daemon to send them (version and OS are the daemon's); without them the page cannot pick a Happ preset. */
+  uaPresets?: UaPresets;
+}
+
+export interface Diff {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  /** Short codes, "code: name" for a server. */
+  warnings: string[];
+}
+
+export interface ImportResult {
+  kind: string;
+  subscription: SubscriptionInfo;
+  diff: Diff;
+}
+
+export interface LatencyResult {
+  id: string;
+  ms?: number;
+  code?: string;
 }
 
 export interface Settings {

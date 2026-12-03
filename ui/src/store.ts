@@ -3,7 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, pickLang, setLang, t } from "./i18n";
-import type { EngineState, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
+import type { Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
 
 export interface Notice {
   id: number;
@@ -25,12 +25,56 @@ export interface Snapshot {
   notice?: Notice;
   /** Bumps on a language change so views re-render. */
   lang: string;
+  /** What each subscription's last import or update changed, until the user closes it. */
+  diffs: Record<string, Diff>;
+  /** Actions in flight ("import", "latency", "update:<id>", "remove:<id>", "edit:<id>"): their buttons are disabled. */
+  busy: Record<string, true>;
+  /** The last latency test, by profile id. */
+  latency: Record<string, LatencyResult>;
+  /** Subscriptions whose Happ hint the user closed. */
+  hintsClosed: string[];
+}
+
+const HINTS_KEY = "zatvor.happHintClosed";
+
+function loadHintsClosed(): string[] {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(HINTS_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHintsClosed(ids: string[]): void {
+  try {
+    localStorage.setItem(HINTS_KEY, JSON.stringify(ids));
+  } catch {
+    // A per-viewer convenience only: the hint reappears after a restart.
+  }
+}
+
+/** An error as the dialogs show it. */
+export interface Failure {
+  text: string;
+  hint: string;
 }
 
 const down = (c: string) => c === "daemon_unreachable" || c === "daemon_not_running";
 
 export class Store {
-  snap: Snapshot = { daemon: "unknown", profiles: [], subscriptions: [], picked: "", checking: false, lang: "en" };
+  snap: Snapshot = {
+    daemon: "unknown",
+    profiles: [],
+    subscriptions: [],
+    picked: "",
+    checking: false,
+    lang: "en",
+    diffs: {},
+    busy: {},
+    latency: {},
+    hintsClosed: [],
+  };
   private subs = new Set<() => void>();
   private bridge!: Bridge;
   private noticeSeq = 0;
@@ -48,6 +92,7 @@ export class Store {
   /** Listens to the daemon's events, then loads everything once. */
   async init(bridge: Bridge): Promise<void> {
     this.bridge = bridge;
+    this.set({ hintsClosed: loadHintsClosed() });
     this.applyPrefs(undefined);
     await Promise.all([
       bridge.on("daemon:up", () => void this.refresh()),
@@ -206,6 +251,121 @@ export class Store {
       this.set({ settings: saved });
       this.applyPrefs(saved);
     });
+  }
+
+  private setBusy(key: string, on: boolean): void {
+    const busy = { ...this.snap.busy };
+    if (on) busy[key] = true;
+    else delete busy[key];
+    this.set({ busy });
+  }
+
+  /** Runs one request unless the same action is already in flight; the error, if any, is returned. */
+  private async once<T>(key: string, fn: () => Promise<T>): Promise<{ ok: T } | { fail: Failure } | undefined> {
+    if (this.snap.busy[key]) return undefined;
+    this.setBusy(key, true);
+    try {
+      return { ok: await fn() };
+    } catch (e) {
+      const err = toApiError(e);
+      if (down(err.code)) this.fail(e);
+      return { fail: errorText(err.code) };
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  private async actionOrNotice<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
+    const r = await this.once(key, fn);
+    if (!r) return undefined;
+    if ("fail" in r) {
+      this.set({ notice: { id: ++this.noticeSeq, text: r.fail.text, hint: r.fail.hint } });
+      return undefined;
+    }
+    return r.ok;
+  }
+
+  /** Adds what the user pasted or dropped: one import request. "skipped" when one is already in flight. */
+  async importText(text: string): Promise<"done" | "skipped" | Failure> {
+    const r = await this.once("import", () => this.bridge.send<ImportResult>("POST", "import", { text }));
+    if (!r) return "skipped";
+    if ("fail" in r) return r.fail;
+    this.set({ diffs: { ...this.snap.diffs, [r.ok.subscription.id]: r.ok.diff } });
+    await this.refreshLists();
+    return "done";
+  }
+
+  /** "Обновить": one update request; its diff is shown on the subscription. */
+  async updateSubscription(id: string): Promise<boolean> {
+    const r = await this.actionOrNotice(`update:${id}`, () =>
+      this.bridge.send<{ diff: Diff }>("POST", `subscriptions/${encodeURIComponent(id)}/update`),
+    );
+    if (!r) return false;
+    this.set({ diffs: { ...this.snap.diffs, [id]: r.diff } });
+    await this.refreshLists();
+    return true;
+  }
+
+  async removeSubscription(id: string): Promise<boolean> {
+    const r = await this.actionOrNotice(`remove:${id}`, () =>
+      this.bridge.send("DELETE", `subscriptions/${encodeURIComponent(id)}`),
+    );
+    if (!r) return false;
+    const { [id]: _gone, ...diffs } = this.snap.diffs;
+    this.set({ diffs });
+    await this.refreshLists();
+    return true;
+  }
+
+  /** One PATCH with only the fields the user changed. */
+  async editSubscription(id: string, patch: { ua?: string; sendDevice?: boolean }): Promise<boolean> {
+    const r = await this.actionOrNotice(`edit:${id}`, () =>
+      this.bridge.send("PATCH", `subscriptions/${encodeURIComponent(id)}`, patch),
+    );
+    if (!r) return false;
+    await this.refreshLists();
+    return true;
+  }
+
+  /** The Happ hint's button: UA to happ-compatible, then one update. Never runs by itself. */
+  async fetchAsHapp(id: string): Promise<void> {
+    const ua = this.snap.subscriptions.find((s) => s.id === id)?.uaPresets?.happCompatible;
+    if (!ua) return;
+    if (await this.editSubscription(id, { ua })) await this.updateSubscription(id);
+  }
+
+  closeHint(id: string): void {
+    const hintsClosed = [...new Set([...this.snap.hintsClosed, id])];
+    saveHintsClosed(hintsClosed);
+    this.set({ hintsClosed });
+  }
+
+  closeDiff(id: string): void {
+    const { [id]: _gone, ...diffs } = this.snap.diffs;
+    this.set({ diffs });
+  }
+
+  /** Latency of every profile (the daemon runs them one request at a time; busy means a test is already running). */
+  async testLatency(): Promise<void> {
+    const r = await this.actionOrNotice("latency", () =>
+      this.bridge.send<{ results: LatencyResult[] }>("POST", "latency", {}),
+    );
+    if (!r) return;
+    this.set({ latency: Object.fromEntries(r.results.map((x) => [x.id, x])) });
+  }
+
+  openUrl(url: string): void {
+    void this.run(() => this.bridge.openUrl(url));
+  }
+
+  /** The text of a file the user picked, or undefined (cancelled, or the failure became a notice). */
+  async pickFile(): Promise<string | undefined> {
+    try {
+      return (await this.bridge.pickFile()) ?? undefined;
+    } catch (e) {
+      this.fail(e);
+      return undefined;
+    }
   }
 
   async startDaemon(): Promise<void> {

@@ -19,6 +19,13 @@
   --iris-bg: #0e1520;
   --knob: #0e1520;
   --shadow: rgba(0, 0, 0, 0.25);
+  --panel-bg: #0f1724;
+  --panel-line: #1f2c3d;
+  --panel-sel: #1a2738;
+  --text2: #b7c3d3;
+  --field: #0e1520;
+  --field-line: #3a4a63;
+  --btn-line: #33425a;
 }
 
 @media (prefers-color-scheme: light) {
@@ -41,6 +48,13 @@
     --iris-bg: #f1f5f3;
     --knob: #ffffff;
     --shadow: rgba(17, 26, 39, 0.15);
+  --panel-bg: #f4f6fa;
+  --panel-line: #e2e7ee;
+  --panel-sel: #e8ecf2;
+  --text2: #3f4c5f;
+  --field: #ffffff;
+  --field-line: #aab5c6;
+  --btn-line: #c3ccd9;
   }
 }
 
@@ -63,4 +77,11 @@
   --iris-bg: #f1f5f3;
   --knob: #ffffff;
   --shadow: rgba(17, 26, 39, 0.15);
+  --panel-bg: #f4f6fa;
+  --panel-line: #e2e7ee;
+  --panel-sel: #e8ecf2;
+  --text2: #3f4c5f;
+  --field: #ffffff;
+  --field-line: #aab5c6;
+  --btn-line: #c3ccd9;
 }

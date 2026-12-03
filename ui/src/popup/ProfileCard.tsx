@@ -1,18 +1,9 @@
-import { useEffect, useState } from "preact/hooks";
+import { useState } from "preact/hooks";
 import { formatDuration, formatSpeed } from "../format";
 import { getLang, t } from "../i18n";
 import { store, type Snapshot } from "../store";
+import { useNow } from "../useNow";
 import { Toggle } from "./Toggle";
-
-/** Re-renders every half minute so the connected time moves. */
-function useNow(): number {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(id);
-  }, []);
-  return now;
-}
 
 /** The server in use: name, time and speed, the picker and the tunnel switch. */
 export function ProfileCard({ snap }: { snap: Snapshot }) {

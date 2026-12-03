@@ -2,9 +2,24 @@
 // ?fake=<scenario>. It answers like the local API (same field names) and keeps
 // every request in window.__fakeCalls so a test can see what the page sent.
 import type { Bridge, Unlisten } from "../bridge";
-import type { ApiError, EngineState, ProfileInfo, Settings, Traffic } from "../types";
+import type { ApiError, Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "../types";
 
-export const SCENARIOS = ["connected", "connecting", "disconnected", "error", "conflict", "daemon-down", "dev-tools-down", "safe"] as const;
+export const SCENARIOS = [
+  "connected",
+  "connecting",
+  "disconnected",
+  "error",
+  "conflict",
+  "daemon-down",
+  "dev-tools-down",
+  "safe",
+  // Panel scenarios (connected unless said otherwise).
+  "happ-hint",
+  "notices",
+  "manual",
+  "empty",
+  "latency-busy",
+] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
 export interface FakeCall {
@@ -16,6 +31,8 @@ export interface FakeCall {
 declare global {
   interface Window {
     __fakeCalls?: FakeCall[];
+    /** What the fake file dialog "picks" (null cancels). */
+    __fakePick?: string | null;
   }
 }
 
@@ -55,6 +72,66 @@ function connected(extra: Partial<EngineState> = {}): EngineState {
   });
 }
 
+const GIB = 1024 ** 3;
+const PRESETS = {
+  zatvor: "Zatvor/0.1.0 (windows)",
+  happCompatible: "Zatvor/0.1.0 (windows; happ-compatible)",
+  happ: "Happ/4.7.2/Windows/zatvor",
+};
+
+function sub1(extra: Partial<SubscriptionInfo> = {}): SubscriptionInfo {
+  return {
+    id: "s1",
+    host: "example.test",
+    title: "Мой VPN",
+    ua: "",
+    sendDevice: true,
+    upload: Math.round(8.4 * GIB),
+    download: 30 * GIB,
+    total: 200 * GIB,
+    expire: new Date(Date.now() + 41 * 24 * 3600_000).toISOString(),
+    updateIntervalSec: 6 * 3600,
+    hwidNotSupported: false,
+    hwidLimitReached: false,
+    lastGood: new Date(Date.now() - 2 * 3600_000).toISOString(),
+    profiles: 2,
+    happHint: false,
+    manual: false,
+    routing: { kind: "provider" },
+    supportUrl: "https://support.example.test/chat?from=zatvor",
+    uaPresets: PRESETS,
+    ...extra,
+  };
+}
+
+const MANUAL_SUB: SubscriptionInfo = {
+  id: "manual",
+  host: "",
+  title: "",
+  ua: "",
+  sendDevice: true,
+  upload: 0,
+  download: 0,
+  total: 0,
+  updateIntervalSec: 0,
+  hwidNotSupported: false,
+  hwidLimitReached: false,
+  profiles: 1,
+  happHint: false,
+  manual: true,
+  routing: { kind: "preset", preset: "all-proxy" },
+};
+
+const MANUAL_PROFILE: ProfileInfo = {
+  id: "m1",
+  name: "Мой сервер, Хельсинки",
+  subscription: "manual",
+  kind: "link",
+  protocol: "trojan",
+  routing: "preset",
+  disabled: false,
+};
+
 const TRAFFIC: Traffic = { up: 410 * 1024, down: Math.round(3.2 * 1024 * 1024), upTotal: 90_000_000, downTotal: 1_200_000_000 };
 
 interface Script {
@@ -62,6 +139,9 @@ interface Script {
   devTools: boolean;
   down?: boolean;
   traffic?: boolean;
+  subs?: SubscriptionInfo[];
+  profiles?: ProfileInfo[];
+  latencyBusy?: boolean;
 }
 
 function script(s: Scenario): Script {
@@ -83,6 +163,27 @@ function script(s: Scenario): Script {
       return { state: base("failed", { profile: "p1", error: { code: "device_limit", message: "limit" } }), devTools: false };
     case "conflict":
       return { state: base("failed", { profile: "p1", error: proxyConflict }), devTools: false };
+    case "happ-hint":
+      return { state: connected(), devTools: false, traffic: true, subs: [sub1({ happHint: true })] };
+    case "notices":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        subs: [sub1({ hwidLimitReached: true, announce: "Профилактика сервера в ночь на пятницу." })],
+      };
+    case "manual":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        subs: [sub1(), MANUAL_SUB],
+        profiles: [...PROFILES, MANUAL_PROFILE],
+      };
+    case "empty":
+      return { state: base("disconnected"), devTools: false, subs: [], profiles: [] };
+    case "latency-busy":
+      return { state: connected(), devTools: false, traffic: true, latencyBusy: true };
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -96,6 +197,10 @@ export function fakeBridge(name: string): Bridge {
   let state = sp.state;
   let devTools = sp.devTools;
   let down = !!sp.down;
+  let subs = (sp.subs ?? [sub1()]).map((x) => ({ ...x }));
+  let profiles = (sp.profiles ?? PROFILES).map((x) => ({ ...x }));
+  let nextSub = 2;
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   let ui: Settings["ui"] = { lang: "", theme: "system" };
   const listeners = new Map<string, Set<(d: unknown) => void>>();
   const calls: FakeCall[] = (window.__fakeCalls = []);
@@ -116,9 +221,9 @@ export function fakeBridge(name: string): Bridge {
         case "status":
           return state as T;
         case "profiles":
-          return { profiles: PROFILES } as T;
+          return { profiles } as T;
         case "subscriptions":
-          return { subscriptions: [{ id: "s1", host: "example.test", title: "Example", profiles: 2, manual: false }] } as T;
+          return { subscriptions: subs } as T;
         case "settings":
           return settings(devTools, ui) as T;
       }
@@ -143,11 +248,62 @@ export function fakeBridge(name: string): Bridge {
         case "devtools":
           devTools = (body as { on: boolean }).on;
           return { targets: [] } as T;
-        case "check":
-          return { status: "ok", ipv4: "185.12.40.17", at: new Date().toISOString(), gen: 1 } as T;
+        case "check": {
+          const check = { status: "ok" as const, ipv4: "185.12.40.17", at: new Date().toISOString() };
+          setState({ ...state, check });
+          return { ...check, gen: 1 } as T;
+        }
+        case "import": {
+          await wait(150);
+          const text = (body as { text: string }).text;
+          if (text.includes("garbage")) throw { code: "unrecognized", message: "not a subscription" } satisfies ApiError;
+          const sub = sub1({ id: `s${nextSub++}`, host: "new.example.test", title: "Новая подписка", profiles: 1, happHint: false });
+          subs = [...subs, sub];
+          profiles = [...profiles, { ...PROFILES[0], id: `n${sub.id}`, name: "Новый сервер", subscription: sub.id }];
+          const diff: Diff = { added: ["Новый сервер"], removed: [], changed: [], warnings: [] };
+          return { kind: "subscription", subscription: sub, diff } satisfies ImportResult as T;
+        }
+        case "latency": {
+          await wait(50);
+          if (sp.latencyBusy) throw { code: "busy", message: "a test is running" } satisfies ApiError;
+          const results: LatencyResult[] = profiles.map((p, i) =>
+            i === 1 ? { id: p.id, code: "latency_timeout" } : { id: p.id, ms: 84 + i * 40 },
+          );
+          return { results } as T;
+        }
         case "settings":
           ui = (body as Settings).ui;
           return settings(devTools, ui) as T;
+      }
+      const m = /^subscriptions\/([^/]+)(\/update)?$/.exec(path);
+      if (m) {
+        const id = decodeURIComponent(m[1]);
+        const cur = subs.find((x) => x.id === id);
+        if (!cur) throw { code: "not_found", message: "no such subscription" } satisfies ApiError;
+        if (method === "DELETE") {
+          subs = subs.filter((x) => x.id !== id);
+          profiles = profiles.filter((p) => p.subscription !== id);
+          return { ok: true } as T;
+        }
+        if (method === "PATCH") {
+          const patch = body as { ua?: string; sendDevice?: boolean };
+          const next = { ...cur };
+          if (patch.ua !== undefined) next.ua = patch.ua;
+          if (patch.sendDevice !== undefined) next.sendDevice = patch.sendDevice;
+          subs = subs.map((x) => (x.id === id ? next : x));
+          return { subscription: next } as T;
+        }
+        if (m[2]) {
+          await wait(150);
+          subs = subs.map((x) => (x.id === id ? { ...x, happHint: false, lastGood: new Date().toISOString() } : x));
+          const diff: Diff = {
+            added: ["Новый сервер"],
+            removed: ["Старый сервер"],
+            changed: ["Hysteria2-DNS, Амстердам"],
+            warnings: ["plain_http", "profile_kept_old: VLESS Reality, Франкфурт"],
+          };
+          return { diff } as T;
+        }
       }
       throw { code: "bad_request", message: "unknown path" } satisfies ApiError;
     },
@@ -169,11 +325,15 @@ export function fakeBridge(name: string): Bridge {
       calls.push({ method: "CMD", path: "open_panel" });
     },
     async hidePopup() {},
+    async openUrl(url) {
+      calls.push({ method: "CMD", path: "open_url", body: { url } });
+    },
     async quit() {
       calls.push({ method: "CMD", path: "quit" });
     },
     async pickFile() {
-      return null;
+      calls.push({ method: "CMD", path: "pick_file" });
+      return window.__fakePick ?? null;
     },
     async saveDiag() {
       return null;

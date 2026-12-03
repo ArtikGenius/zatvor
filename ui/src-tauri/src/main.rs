@@ -151,6 +151,34 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
     .await
 }
 
+/// Whether url may be handed to the system browser: https only, one line,
+/// no spaces (a provider's support link is data from outside).
+fn is_https_url(url: &str) -> bool {
+    url.len() > "https://".len()
+        && url.len() <= 2048
+        && url.starts_with("https://")
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Opens an https link in the system browser (no shell, the URL is one argument).
+#[tauri::command]
+fn open_url(url: String) -> Result<(), Value> {
+    if !is_https_url(&url) {
+        return Err(error(BAD_REQUEST, "only https links can be opened"));
+    }
+    #[cfg(target_os = "windows")]
+    let opener = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| error(INTERNAL, "could not open the system browser"))
+}
+
 fn read_text(path: &std::path::Path) -> Result<String, Value> {
     let unreadable = || error(FILE_UNREADABLE, "could not read the file");
     let too_large = || error(FILE_TOO_LARGE, "the file does not fit in an import request");
@@ -201,6 +229,9 @@ pub fn show_panel(app: &AppHandle) {
         .title("Zatvor")
         .inner_size(1040.0, 720.0)
         .min_inner_size(960.0, 640.0)
+        // The page takes a dropped file itself (the import box); Tauri's own
+        // handler would swallow the drop on Windows.
+        .disable_drag_drop_handler()
         .build();
 }
 
@@ -267,6 +298,7 @@ fn main() {
             hide_popup,
             save_diag,
             pick_file,
+            open_url,
             quit
         ])
         .setup(move |app| {
@@ -304,6 +336,27 @@ mod tests {
             Args { safe: true, autostart: true, data_dir: Some("/d".into()) }
         );
         assert_eq!(args(&["--data-dir=/e", "--junk"]).data_dir, Some("/e".into()));
+    }
+
+    #[test]
+    fn only_https_links_open() {
+        assert!(is_https_url("https://support.example.test/chat?a=1&b=2"));
+        for bad in [
+            "",
+            "https://",
+            "http://example.test",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "HTTPS://example.test",
+            " https://example.test",
+            "https://exa mple.test",
+            "https://example.test/\nx",
+            "ms-msdt:https://example.test",
+            "-https://example.test",
+        ] {
+            assert!(!is_https_url(bad), "{bad:?}");
+        }
+        assert!(!is_https_url(&format!("https://{}", "a".repeat(2048))));
     }
 
     #[test]

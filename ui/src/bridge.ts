@@ -17,6 +17,8 @@ export interface Bridge {
   quit(): Promise<void>;
   /** The text of a file the user picked, or null when they cancelled. */
   pickFile(): Promise<string | null>;
+  /** Opens an https link in the system browser (the core refuses anything else). */
+  openUrl(url: string): Promise<void>;
   /** The path the diagnostics zip was saved to, or null when cancelled. */
   saveDiag(): Promise<string | null>;
 }
@@ -47,5 +49,6 @@ export const tauriBridge: Bridge = {
   hidePopup: () => call("hide_popup"),
   quit: () => call("quit"),
   pickFile: () => call("pick_file"),
+  openUrl: (url) => call("open_url", { url }),
   saveDiag: () => call("save_diag"),
 };
