@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Zatvor: окно у трея, светлая тема, только защита</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#E9EDF3}
+a{color:#3D5BD9}a:hover{color:#2B44AE}
+button:focus-visible,a:focus-visible{outline:2px solid #3D5BD9;outline-offset:2px}
+</style>
+</helmet>
+<div style="width: 360px; height: 560px; box-sizing: border-box; background: #FFFFFF; color: #111A27; font-family: Onest, system-ui, sans-serif; font-size: 13px; line-height: 1.45; border: 1px solid #D5DCE6; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column">
+
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 0 16px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="#3D5BD9" stroke-width="1.6"></circle><path d="M12.0 2.0L21.2 15.9M20.7 7.0L13.2 21.9M20.7 17.0L4.0 18.0M12.0 22.0L2.8 8.1M3.3 17.0L10.8 2.1M3.3 7.0L20.0 6.0" stroke="#3D5BD9" stroke-width="1.3" fill="none"></path></svg>
+<span style="font-weight: 600; font-size: 14px">Zatvor</span>
+</div>
+<button aria-label="Ещё" style="width: 32px; height: 32px; border: 0; background: transparent; color: #536176; border-radius: 8px; display: grid; place-items: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg></button>
+</div>
+
+<div style="display: flex; align-items: center; gap: 18px; padding: 18px 20px 16px 20px">
+<div style="position: relative; width: 112px; height: 112px; flex: none">
+<svg width="112" height="112" viewBox="0 0 128 128" role="img" aria-label="Затвор открыт: защита включена">
+<defs><clipPath id="ap3"><circle cx="64" cy="64" r="56"></circle></clipPath></defs>
+<circle cx="64" cy="64" r="56" fill="#F1F5F3"></circle>
+<g clip-path="url(#ap3)"><path d="M64.0 8.0L114.7 87.9M112.5 36.0L68.7 119.8M112.5 92.0L18.0 95.9M64.0 120.0L13.3 40.1M15.5 92.0L59.3 8.2M15.5 36.0L110.0 32.1" stroke="#B9D9C8" stroke-width="1.4" fill="none"></path></g>
+<circle cx="64" cy="64" r="56" fill="none" stroke="#1F8A5B" stroke-width="2.5"></circle>
+<circle cx="64" cy="64" r="61.5" fill="none" stroke="#1F8A5B" stroke-opacity="0.25" stroke-width="1"></circle>
+</svg>
+<div style="position: absolute; inset: 0; display: grid; place-items: center; font-weight: 700; font-size: 26px; letter-spacing: 0.04em">DE</div>
+</div>
+<div style="display: flex; flex-direction: column; gap: 4px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 6px; color: #1F8A5B; font-weight: 600"><svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="#1F8A5B"></circle></svg>Защита включена</div>
+<div style="font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.01em">91.64.1.18</div>
+<div style="color: #536176">Германия, Франкфурт</div>
+<div style="color: #536176">Маршрут до Claude подтверждён 40 с назад</div>
+</div>
+</div>
+
+<div style="margin: 0 16px; padding: 12px 14px; background: #F4F6FA; border: 1px solid #E2E7EE; border-radius: 10px">
+<div style="font-weight: 600">Только защита</div>
+<div style="color: #536176">Туннель держит другой клиент (Happ, системный прокси). Zatvor проверяет адрес тем же путём, что и ваши программы.</div>
+</div>
+
+<div style="padding: 16px 16px 0 16px; display: flex; flex-direction: column; flex: 1">
+<div style="color: #536176; padding: 0 4px 6px 4px">Под защитой: Германия, Нидерланды</div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #E8ECF2"><span>Claude</span><span style="color: #1F8A5B">работает</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 4px; border-top: 1px solid #E8ECF2"><span>ChatGPT</span><span style="color: #1F8A5B">работает</span></div>
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 4px; border-top: 1px solid #E8ECF2"><span>Codex в терминале</span><span style="color: #9A5A00; text-align: right">не защищён: идёт мимо прокси</span></div>
+<a href="#" style="padding: 6px 4px 0 4px; text-decoration: none">Как защитить программы, которые не видят прокси</a>
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid #E2E7EE">
+<button style="height: 48px; border: 0; background: transparent; color: #111A27; font: inherit; cursor: pointer">Пауза</button>
+<button style="height: 48px; border: 0; border-left: 1px solid #E2E7EE; background: transparent; color: #111A27; font: inherit; cursor: pointer">Проверить</button>
+<button style="height: 48px; border: 0; border-left: 1px solid #E2E7EE; background: transparent; color: #111A27; font: inherit; cursor: pointer">Панель</button>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":360,"height":560}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

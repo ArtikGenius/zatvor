@@ -1,10 +1,12 @@
 import { resolve } from "node:path";
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 
 // Three pages: index (a fallback that only names the app), the tray popup and
 // the panel. Tauri loads popup.html and panel.html into their own windows.
 export default defineConfig({
   clearScreen: false,
+  oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
+  test: { include: ["src/**/*.test.ts"] },
   server: { port: 5173, strictPort: true, host: "localhost" },
   build: {
     outDir: "dist",

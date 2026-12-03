@@ -1,2 +1,4 @@
 dist/
 src-tauri/gen/
+test-results/
+playwright-report/

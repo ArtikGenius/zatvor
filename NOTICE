@@ -64,7 +64,8 @@ Onest typeface (SIL Open Font License 1.1)
   https://github.com/simpals/onest
   Copyright 2021 The Onest Project Authors. Variable woff2 (cyrillic and
   latin subsets) taken from the npm package @fontsource-variable/onest 5.3.1;
-  bundled in proto/ui/shared/fonts with its licence (OFL.txt). Used by the UI.
+  bundled in proto/ui/shared/fonts and ui/src/fonts with its licence (OFL.txt).
+  Used by the UI.
 
 zatvor-ui (ui/src-tauri) Rust crates, compiled into zatvor-ui with their own
 dependencies (ui/src-tauri/Cargo.lock), among them the unmodified MPL-2.0
@@ -96,3 +97,8 @@ Tauri 2 (Apache-2.0 OR MIT)
 Wails v3 (MIT)
   https://github.com/wailsapp/wails  v3.1.0
   Go module, compiled into proto/ui/wails, with its dependencies (go.sum).
+
+zatvor-ui page (ui/, npm packages bundled into the page; the others in
+ui/package-lock.json are build and test tools only):
+  preact 11.2.0 (MIT)  https://github.com/preactjs/preact
+  @tauri-apps/api 2.12.5 (Apache-2.0 OR MIT)  https://github.com/tauri-apps/tauri

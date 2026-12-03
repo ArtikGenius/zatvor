@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.97.0"
+  NODE_VERSION: "22"
+
 jobs:
   test:
     strategy:
@@ -105,3 +109,65 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go run ./tools/secretscan .
+
+  ui:
+    # The Tauri core (Rust) and the page (Vitest, Playwright). The page makes
+    # no network request: every Playwright test fails on one.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+      - name: Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: npm ci
+        working-directory: ui
+        run: npm ci
+      - name: Build the page (the core embeds ui/dist)
+        working-directory: ui
+        run: npm run build
+      - name: cargo test
+        working-directory: ui/src-tauri
+        run: cargo test
+      - name: cargo clippy
+        working-directory: ui/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: no inline styles (CSP style-src 'self')
+        run: |
+          if grep -rnE 'style=|\.style\.' ui/src; then
+            echo "inline style or element.style write found in ui/src" >&2
+            exit 1
+          fi
+      - name: typecheck
+        working-directory: ui
+        run: npm run typecheck
+      - name: vitest
+        working-directory: ui
+        run: npm test
+      - name: playwright (chromium)
+        working-directory: ui
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ui-playwright-results
+          path: ui/test-results
+          if-no-files-found: ignore
