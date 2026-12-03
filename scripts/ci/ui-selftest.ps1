@@ -284,12 +284,12 @@ try {
     $pixels = Join-Path $OutDir 'pixels.jsonl'
     $pw = Start-Process -FilePath $Pixelwatch -ArgumentList @('-watch', '-title', 'Zatvor', '-out', "`"$pixels`"", '-max', '60s') -PassThru -WindowStyle Hidden
     Start-Sleep -Seconds 2
-    $samples = New-Object System.Collections.Generic.List[object]
+    $samples = New-Object System.Collections.Generic.List[string]
     $notVisible = 0
     for ($i = 1; $i -le $Opens; $i++) {
         $r = Send-Cmd 'popup-open'
         if ($null -eq $r -or -not $r.ok) { $failures.Add("popup open $i failed"); continue }
-        $samples.Add([ordered]@{ id = $i; t0UnixNs = [int64]$r.t0UnixNs })
+        $samples.Add(('{"id":' + $i + ',"t0UnixNs":' + [string]$r.t0UnixNs + '}'))
         Start-Sleep -Milliseconds 800
         $s = Send-Cmd 'state'
         if (-not $s.popupVisible) { $notVisible++ }
@@ -301,7 +301,7 @@ try {
         Test-PageReport ((Send-Cmd 'page').pages) 'popup'
     }
     $metrics = Join-Path $OutDir 'metrics.json'
-    $json = '{"samples":[' + ((@($samples) | ForEach-Object { '{"id":' + $_.id + ',"t0UnixNs":' + $_.t0UnixNs + '}' }) -join ',') + ']}'
+    $json = '{"samples":[' + ([string]::Join(',', $samples.ToArray())) + ']}'
     [IO.File]::WriteAllText($metrics, $json, (New-Object Text.UTF8Encoding $false))
     Check (Wait-For { $pw.HasExited } 90 'pixelwatch to finish') 'pixelwatch finished'
     $screen = Join-Path $OutDir 'screen.json'
