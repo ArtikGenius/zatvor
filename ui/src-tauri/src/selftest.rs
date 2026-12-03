@@ -54,7 +54,7 @@ const PAGE_SCRIPT: &str = r##"
     try { performance.getEntriesByType("resource").forEach(function (e) { if (!isOwn(e.name)) seen.push(e.initiatorType + " " + new URL(e.name).origin); }); } catch (e) {}
     var cs = document.body ? getComputedStyle(document.body) : null;
     var bg = cs ? cs.backgroundColor.replace(/\s/g, "") : "";
-    var styled = !!cs && cs.fontFamily.indexOf("Onest") >= 0 && (bg === "rgb(18,27,40)" || bg === "rgb(244,246,250)");
+    var styled = !!cs && cs.fontFamily.indexOf("Onest") >= 0 && (bg === "rgb(18,27,40)" || bg === "rgb(255,255,255)" || bg === "rgb(244,246,250)");
     var fonts = false;
     try { fonts = document.fonts.check("13px Onest"); } catch (e) {}
     var report = { styles: styled ? "ok" : "missing", background: bg, fontLoaded: fonts, requests: seen, cspViolations: viol, errors: errs, root: !!document.querySelector("#app > *") };

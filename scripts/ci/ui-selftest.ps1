@@ -180,6 +180,7 @@ function Test-NoConsole([int]$UiPid, [string]$When) {
     Remember-Tree $tree
     $ids = [uint32[]]@($tree | ForEach-Object { [uint32]$_.ProcessId })
     $conhost = @($tree | Where-Object { $_.Name -eq 'conhost.exe' })
+    if ($conhost.Count -gt 0) { $tree | ForEach-Object { Write-Host ("  tree {0,6} <- {1,6} {2} {3}" -f $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine) } }
     Check ($conhost.Count -eq 0) "${When}: no conhost.exe in the UI's process tree ($($tree.Count) processes)"
     $vis = @([WinProbe]::VisibleConsoles($ids))
     Check ($vis.Count -eq 0) "${When}: no visible console window of the UI's process tree ($($vis -join ','))"
@@ -296,7 +297,8 @@ try {
         Test-PageReport ((Send-Cmd 'page').pages) 'popup'
     }
     $metrics = Join-Path $OutDir 'metrics.json'
-    [ordered]@{ samples = @($samples) } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $metrics
+    $json = '{"samples":[' + ((@($samples) | ForEach-Object { '{"id":' + $_.id + ',"t0UnixNs":' + $_.t0UnixNs + '}' }) -join ',') + ']}'
+    [IO.File]::WriteAllText($metrics, $json, (New-Object Text.UTF8Encoding $false))
     Check ($pw.WaitForExit(90000)) 'pixelwatch finished'
     $screen = Join-Path $OutDir 'screen.json'
     & $Pixelwatch -analyze -metrics $metrics -pixels $pixels -out $screen | Out-Null
