@@ -27,6 +27,10 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 windows = { version = "=0.62.2" }
 webview2-com = "=0.39.1"
 
+[features]
+# The live UI self-test hooks (src/selftest.rs): only the CI self-test build has them.
+selftest = []
+
 [profile.release]
 codegen-units = 1
 lto = true

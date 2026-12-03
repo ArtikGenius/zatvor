@@ -12,6 +12,8 @@ mod api;
 mod daemon;
 mod icon;
 mod place;
+#[cfg(feature = "selftest")]
+mod selftest;
 mod tray;
 
 use std::io::Read;
@@ -225,14 +227,16 @@ pub fn show_panel(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    let _ = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
+    let b = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
         .title("Zatvor")
         .inner_size(1040.0, 720.0)
         .min_inner_size(960.0, 640.0)
         // The page takes a dropped file itself (the import box); Tauri's own
         // handler would swallow the drop on Windows.
-        .disable_drag_drop_handler()
-        .build();
+        .disable_drag_drop_handler();
+    #[cfg(feature = "selftest")]
+    let b = selftest::decorate(b);
+    let _ = b.build();
 }
 
 /// Forwards the daemon's events to the page and the tray.
@@ -289,28 +293,45 @@ fn main() {
         .unwrap_or_default();
     let core: Core = Arc::new(Daemon::new(daemon::run_dir(&base), daemon::spawner(args.safe, args.data_dir.clone())));
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_panel(app)))
         .plugin(tauri_plugin_dialog::init())
         .manage(core.clone())
-        .manage(tray::Tray::default())
-        .invoke_handler(tauri::generate_handler![
-            api_get,
-            api_send,
-            start_daemon,
-            open_panel,
-            hide_popup,
-            save_diag,
-            pick_file,
-            open_url,
-            quit
-        ])
+        .manage(tray::Tray::default());
+    #[cfg(not(feature = "selftest"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        api_get,
+        api_send,
+        start_daemon,
+        open_panel,
+        hide_popup,
+        save_diag,
+        pick_file,
+        open_url,
+        quit
+    ]);
+    #[cfg(feature = "selftest")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        api_get,
+        api_send,
+        start_daemon,
+        open_panel,
+        hide_popup,
+        save_diag,
+        pick_file,
+        open_url,
+        quit,
+        selftest::selftest_page_report
+    ]);
+    let app = builder
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             tray::create_popup(app.handle())?;
             tray::build(app.handle())?;
             let h = app.handle().clone();
+            #[cfg(feature = "selftest")]
+            selftest::start(h.clone());
             std::thread::spawn(move || run_core(h, core, args));
             Ok(())
         })

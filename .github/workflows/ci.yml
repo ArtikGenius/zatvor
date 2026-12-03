@@ -166,6 +166,78 @@ jobs:
           -Version $env:ZATVOR_VERSION
           -Zip "dist\zatvor-portable-safe-$env:ZATVOR_VERSION.zip"
 
+  ui-selftest-windows:
+    # The live UI check (stage 1c, task 11): the MSI built with the cargo
+    # feature `selftest` (this job only; releases never carry it) is installed
+    # on the runner and scripts/ci/ui-selftest.ps1 drives the real UI: working
+    # set while hidden, popup open time measured from outside (pixelwatch),
+    # page styles and network, a connect to the local test server, quit.
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      WIX_VERSION: "5.0.2"
+      DOTNET_ROLL_FORWARD: Major
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v4
+        with:
+          path: third_party/geo/files
+          key: geo-${{ hashFiles('third_party/geo/pin.json') }}
+      - name: version
+        shell: bash
+        run: echo "ZATVOR_VERSION=0.1.0-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+      - run: go run ./tools/geofetch -dest third_party/geo/files
+      - run: go run ./tools/xrayfetch -platform windows-amd64 -dest third_party/xray/bin/windows-amd64
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri
+          key: selftest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: WiX ${{ env.WIX_VERSION }}
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: build the selftest MSI (cargo feature selftest)
+        shell: pwsh
+        run: installer\build.ps1 -Version $env:ZATVOR_VERSION -SelfTest
+      - name: test server and pixelwatch (CI-only tools)
+        shell: pwsh
+        run: |
+          go build -tags systemtest -o testserver.exe ./tools/testserver
+          Push-Location proto/ui
+          go build -o ..\..\pixelwatch.exe ./pixelwatch
+          Pop-Location
+      - name: live UI self-test
+        shell: pwsh
+        timeout-minutes: 20
+        run: >-
+          scripts\ci\ui-selftest.ps1
+          -Msi "dist\zatvor-$env:ZATVOR_VERSION.msi"
+          -Testserver .\testserver.exe
+          -Xray third_party\xray\bin\windows-amd64\xray.exe
+          -Pixelwatch .\pixelwatch.exe
+          -Version $env:ZATVOR_VERSION
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-selftest
+          path: ui-selftest-out
+          if-no-files-found: ignore
+
   build-macos-cli:
     # Universal zatvord, zatvor and Xray for the home-internet acceptance on
     # a Mac. The build is live by default, which off Windows resolves to safe.

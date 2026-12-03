@@ -117,6 +117,16 @@ pub fn show_state(app: &AppHandle, state: Option<(Phase, &str)>) {
     refresh(app);
 }
 
+/// The state last pushed to the tray, as its English text, and the tooltip
+/// shown with it (the self-test reads what the tray was told).
+#[cfg(feature = "selftest")]
+pub fn shown_text(app: &AppHandle) -> (String, String) {
+    let shown = app.state::<Tray>().shown.lock().unwrap().clone();
+    let phase = shown.as_ref().map_or("down", |(p, _)| phase_text("en", *p));
+    let country = shown.as_ref().map_or("", |s| s.1.as_str());
+    (phase.to_string(), tooltip("en", shown.as_ref().map(|s| s.0), country))
+}
+
 /// Switches the menu and tooltip to the user's language ("" = system).
 pub fn set_lang(app: &AppHandle, pref: &str) {
     let t = app.state::<Tray>();
@@ -158,8 +168,10 @@ pub fn create_popup(app: &AppHandle) -> tauri::Result<()> {
         .visible(false)
         .focused(false)
         .skip_taskbar(true)
-        .always_on_top(true)
-        .build()?;
+        .always_on_top(true);
+    #[cfg(feature = "selftest")]
+    let w = crate::selftest::decorate(w);
+    let w = w.build()?;
     let h = app.clone();
     w.on_window_event(move |ev| {
         if let WindowEvent::Focused(false) = ev {

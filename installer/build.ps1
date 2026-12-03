@@ -21,6 +21,11 @@ Directory with the geo files (tools/geofetch output).
 Extra MSI versions (MSI form x.y.z, lower than the release) built from the same live payload into <Out>\test (for
 the upgrade test; never released).
 
+.PARAMETER SelfTest
+Builds zatvor-ui with the cargo feature `selftest` (hooks for
+scripts/ci/ui-selftest.ps1). Only for the CI self-test job: it refuses a
+release version (a tag), so a released build never carries the feature.
+
 .EXAMPLE
 installer\build.ps1 -Version 0.1.0-dev.7 -TestMsiVersions 0.0.1,0.0.2
 #>
@@ -29,7 +34,8 @@ param(
     [string]$Out = 'dist',
     [string]$XrayDir = 'third_party/xray/bin/windows-amd64',
     [string]$GeoDir = 'third_party/geo/files',
-    [string[]]$TestMsiVersions = @()
+    [string[]]$TestMsiVersions = @(),
+    [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -45,6 +51,7 @@ function Invoke-Native([string]$What, [scriptblock]$Block) {
 # the 3rd: dev builds upgrade each other in place, and every release (>= 0.1.0)
 # is newer than any dev build (the run number stays below 65536).
 $Version = $Version.TrimStart('v')
+if ($SelfTest -and $Version -notmatch '-dev\.\d+$') { throw '-SelfTest builds are dev builds only (x.y.z-dev.N), never a release' }
 if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?$') { throw "bad version '$Version' (want x.y.z or x.y.z-dev.N)" }
 $msiVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
 if ($Matches[4]) {
@@ -62,7 +69,8 @@ foreach ($f in @($xray, (Join-Path $GeoDir 'sources.json'))) { if (-not (Test-Pa
 Push-Location ui
 try {
     Invoke-Native 'npm ci' { npm ci }
-    Invoke-Native 'tauri build' { npm run tauri -- build --no-bundle }
+    if ($SelfTest) { Invoke-Native 'tauri build (selftest)' { npm run tauri -- build --no-bundle --features selftest } }
+    else { Invoke-Native 'tauri build' { npm run tauri -- build --no-bundle } }
 } finally { Pop-Location }
 $uiExe = Join-Path $root 'ui/src-tauri/target/release/zatvor-ui.exe'
 if (-not (Test-Path -LiteralPath $uiExe)) { throw "tauri build did not produce $uiExe" }
