@@ -21,7 +21,11 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/daemon"
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
+	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 func TestZatvordPrintsSafeMode(t *testing.T) {
@@ -430,5 +434,112 @@ func TestRevertOnlyLiveRefusedExitCode(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := runRevertOnly(opts, &out, &errOut); code != exitLiveRefused {
 		t.Fatalf("exit %d (%s), want %d", code, errOut.String(), exitLiveRefused)
+	}
+}
+
+// procCalls records process control calls; it touches no process.
+type procCalls struct {
+	calls  []string
+	reused map[int]bool
+}
+
+func (p *procCalls) do(op string, id sysapi.ProcID) error {
+	p.calls = append(p.calls, fmt.Sprintf("%s %d", op, id.PID))
+	if p.reused[id.PID] {
+		return fmt.Errorf("creation time differs: %w", sysapi.ErrGone)
+	}
+	return nil
+}
+func (p *procCalls) Suspend(id sysapi.ProcID) error   { return p.do("suspend", id) }
+func (p *procCalls) Resume(id sysapi.ProcID) error    { return p.do("resume", id) }
+func (p *procCalls) Terminate(id sysapi.ProcID) error { return p.do("terminate", id) }
+
+// writeFreezes leaves a freeze journal as a crashed daemon would.
+func writeFreezes(t *testing.T, path string, pids ...int) {
+	t.Helper()
+	f, err := freezer.New(&procCalls{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var procs []ptable.Proc
+	for _, pid := range pids {
+		procs = append(procs, ptable.Proc{ID: sysapi.ProcID{PID: pid, Created: time.Unix(1_800_000_000, int64(pid))}})
+	}
+	if frozen, _ := f.Freeze("g", procs); len(frozen) != len(pids) {
+		t.Fatalf("setup Freeze = %v", frozen)
+	}
+}
+
+func exists(path string) bool { _, err := os.Stat(path); return err == nil }
+
+// I1: the uninstaller's revert closes what a dead daemon left frozen (live
+// mode), whatever KeepFrozen says, drops gone/reused entries, never
+// resumes, clears the journal and removes the give-up marker. Safe-mode
+// entries are records only and are just removed.
+func TestRevertOnlySettlesFreezes(t *testing.T) {
+	dirs, err := appdir.Resolve(filepath.Join(t.TempDir(), "zatvor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, safe := daemon.FreezeJournal(dirs, safemode.Live), daemon.FreezeJournal(dirs, safemode.Safe)
+	liveMarker, safeMarker := daemon.GiveUpMarker(dirs, safemode.Live), daemon.GiveUpMarker(dirs, safemode.Safe)
+	writeFreezes(t, live, 100, 101)
+	writeFreezes(t, safe, 300)
+	for _, m := range []string{liveMarker, safeMarker} {
+		if err := os.WriteFile(m, []byte(`{"at":"2026-12-03T12:00:00Z","groups":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := settings.Defaults()
+	st.Protection.KeepFrozen = true // irrelevant when Zatvor is removed
+	if err := settings.Save(filepath.Join(dirs.Data, daemon.SettingsFile), st); err != nil {
+		t.Fatal(err)
+	}
+
+	pc := &procCalls{reused: map[int]bool{101: true}}
+	closed, err := settleFreezesForRemoval(dirs, safemode.Live, pc)
+	if err != nil || closed != 1 {
+		t.Fatalf("settle = %d, %v; want 1 closed (101 reused, dropped)", closed, err)
+	}
+	if got := strings.Join(pc.calls, ", "); got != "terminate 100, terminate 101" {
+		t.Fatalf("calls = %s; want terminate only, the safe records never acted on", got)
+	}
+	for _, p := range []string{live, safe, liveMarker, safeMarker} {
+		if exists(p) {
+			t.Fatalf("%s still exists", filepath.Base(p))
+		}
+	}
+}
+
+// In safe mode the revert only removes the safe records: the live journal
+// and marker (a live install may still own them) stay untouched.
+func TestRevertOnlySafeRemovesRecordsOnly(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "zatvor")
+	dirs, err := appdir.Resolve(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, safe := daemon.FreezeJournal(dirs, safemode.Live), daemon.FreezeJournal(dirs, safemode.Safe)
+	writeFreezes(t, live, 100)
+	writeFreezes(t, safe, 300)
+	safeMarker := daemon.GiveUpMarker(dirs, safemode.Safe)
+	if err := os.WriteFile(safeMarker, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(k string) string {
+		if k == "HOME" || k == "USERPROFILE" {
+			return t.TempDir()
+		}
+		return ""
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--revert-only", "--safe", "--data-dir", base}, env, nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if exists(safe) || exists(safeMarker) {
+		t.Fatal("safe records not removed")
+	}
+	if es, err := freezer.Load(live); err != nil || len(es) != 1 {
+		t.Fatalf("live journal = %+v, %v; want untouched", es, err)
 	}
 }

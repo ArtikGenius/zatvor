@@ -1128,7 +1128,10 @@ func TestRevertSetFreezesSafeMode(t *testing.T) {
 	if live := FreezeJournal(r.dirs, safemode.Live); live != filepath.Join(r.dirs.Data, "freezes.json") {
 		t.Fatalf("live freeze journal = %s", live)
 	}
-	if want := filepath.Join(r.dirs.Data, "giveup.json"); rv.GiveUpMarker != want {
+	if live := GiveUpMarker(r.dirs, safemode.Live); live != filepath.Join(r.dirs.Data, "giveup.json") {
+		t.Fatalf("live give-up marker = %s", live)
+	}
+	if want := filepath.Join(r.dirs.Data, "safe-giveup.json"); rv.GiveUpMarker != want {
 		t.Fatalf("give-up marker = %s, want %s", rv.GiveUpMarker, want)
 	}
 	settingsPath := filepath.Join(r.dirs.Data, SettingsFile)

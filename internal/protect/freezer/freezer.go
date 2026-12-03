@@ -76,6 +76,7 @@ type Freezer struct {
 	path    string
 	entries []Entry // in suspend order
 	now     func() time.Time
+	logf    func(format string, args ...any)
 }
 
 // New returns a freezer that acts through pc and keeps its journal at path.
@@ -87,7 +88,19 @@ func New(pc sysapi.ProcessControl, path string) (*Freezer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Freezer{pc: pc, path: path, entries: es, now: time.Now}, nil
+	return &Freezer{pc: pc, path: path, entries: es, now: time.Now, logf: func(string, ...any) {}}, nil
+}
+
+// SetLogf sets the logger for failures that have no caller to return to (a
+// journal write after a failed Suspend, or in Adopt). Nothing secret is
+// passed to it. The default discards.
+func (f *Freezer) SetLogf(logf func(format string, args ...any)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	f.logf = logf
 }
 
 // Load reads the journal at path. A missing file is an empty journal.
@@ -164,6 +177,7 @@ func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.Pro
 		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at})
 	}
 	if err := f.save(); err != nil {
+		f.logf("freezer: group %q: nothing frozen: %v", group, err)
 		f.entries = f.entries[:keep]
 		for _, id := range todo {
 			notProtected = append(notProtected, NotProtected{ID: id, Why: WhyError})
@@ -184,10 +198,12 @@ func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.Pro
 		f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool {
 			return e.Group == group && slices.ContainsFunc(failed, func(id sysapi.ProcID) bool { return sameProc(id, e.ID) })
 		})
-		// If this write fails, the failed entries stay on disk only; the next
-		// successful write drops them, and Resume of one that is not
-		// suspended changes nothing.
-		_ = f.save()
+		// If this write fails, the failed entries stay on disk only until
+		// the next successful write (the next Freeze batch writes before
+		// suspending), which drops them.
+		if err := f.save(); err != nil {
+			f.logf("freezer: group %q: drop the entries of failed suspends: %v", group, err)
+		}
 	}
 	return frozen, notProtected
 }
@@ -288,16 +304,21 @@ func (f *Freezer) act(group, what string, do func(sysapi.ProcID) error) (done in
 // Adopt takes over the journal of a previous run: entries whose process
 // alive reports gone (alive must verify the creation time) are dropped,
 // the rest stay frozen and are returned per group. Nothing is resumed or
-// suspended.
+// suspended. A nil alive verifies nothing, so every entry is kept.
 func (f *Freezer) Adopt(alive func(sysapi.ProcID) bool) map[string][]sysapi.ProcID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if alive == nil {
+		return byGroup(f.entries)
+	}
 	n := len(f.entries)
 	f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool { return !alive(e.ID) })
 	if len(f.entries) != n {
 		// If this write fails the dropped entries come back next start, where
 		// Adopt drops them again.
-		_ = f.save()
+		if err := f.save(); err != nil {
+			f.logf("freezer: adopt: drop the entries of gone processes: %v", err)
+		}
 	}
 	return byGroup(f.entries)
 }
@@ -343,19 +364,7 @@ func GiveUp(pc sysapi.ProcessControl, journalPath, markerPath string, keepFrozen
 	var res GiveUpResult
 	var errs []error
 	if !keepFrozen {
-		groups := f.Frozen()
-		names := make([]string, 0, len(groups))
-		for g := range groups {
-			names = append(names, g)
-		}
-		slices.Sort(names)
-		for _, g := range names {
-			n, err := f.Close(g)
-			res.Closed += n
-			if err != nil {
-				errs = append(errs, err)
-			}
-		}
+		res.Closed, errs = f.closeEvery()
 	}
 	left := f.Frozen()
 	for _, ids := range left {
@@ -371,6 +380,48 @@ func GiveUp(pc sysapi.ProcessControl, journalPath, markerPath string, keepFrozen
 		}
 	}
 	return res, errors.Join(errs...)
+}
+
+// closeEvery closes every group of the journal, in name order.
+func (f *Freezer) closeEvery() (closed int, errs []error) {
+	groups := f.Frozen()
+	names := make([]string, 0, len(groups))
+	for g := range groups {
+		names = append(names, g)
+	}
+	slices.Sort(names)
+	for _, g := range names {
+		n, err := f.Close(g)
+		closed += n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return closed, errs
+}
+
+// CloseAll is the settle for removing Zatvor (the uninstaller's revert):
+// every journaled process is terminated while frozen (on its verified
+// handle, never resumed), gone or reused ones are dropped without action,
+// and then the journal file is removed whatever the outcome, since nothing
+// will adopt it any more. It returns how many processes it terminated and
+// the failures. Without a journal nothing is done.
+func CloseAll(pc sysapi.ProcessControl, journalPath string) (closed int, err error) {
+	f, err := New(pc, journalPath)
+	if err != nil {
+		return 0, err
+	}
+	if len(f.entries) == 0 {
+		if err := os.Remove(journalPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return 0, err
+		}
+		return 0, nil
+	}
+	closed, errs := f.closeEvery()
+	if err := os.Remove(journalPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("freezer: remove the journal: %w", err))
+	}
+	return closed, errors.Join(errs...)
 }
 
 // LoadGiveUp reads the give-up marker at path.

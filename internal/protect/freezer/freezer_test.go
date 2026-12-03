@@ -476,3 +476,128 @@ func TestGiveUpPolicy(t *testing.T) {
 		}
 	})
 }
+
+// logs collects what the freezer logs.
+type logs struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logs) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logs) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+// When the journal cannot be written nothing is suspended (journal first),
+// and a failed write after a failed Suspend is logged, not swallowed.
+func TestJournalWriteFailure(t *testing.T) {
+	t.Run("before suspend", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "data")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pc := newFake()
+		f, err := freezer.New(pc, filepath.Join(dir, freezer.JournalFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l logs
+		f.SetLogf(l.logf)
+		if err := os.RemoveAll(dir); err != nil { // every write now fails
+			t.Fatal(err)
+		}
+		frozen, np := f.Freeze("g", []ptable.Proc{proc(100, 4), proc(101, 100)})
+		if len(frozen) != 0 || len(pc.Calls()) != 0 {
+			t.Fatalf("Freeze without a writable journal = %v, calls %s; want nothing suspended", frozen, pc.callsString())
+		}
+		if len(np) != 2 || np[0].Why != "error" || np[1].Why != "error" {
+			t.Fatalf("notProtected = %+v, want both error", np)
+		}
+		if len(f.Frozen()) != 0 {
+			t.Fatalf("Frozen() = %v, want empty", f.Frozen())
+		}
+		if !strings.Contains(l.String(), "journal") {
+			t.Fatalf("log = %q, want the journal write failure", l.String())
+		}
+	})
+	t.Run("after a failed suspend", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "data")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pc := newFake()
+		f, err := freezer.New(pc, filepath.Join(dir, freezer.JournalFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l logs
+		f.SetLogf(l.logf)
+		pc.failOn("suspend", 101, errors.New("boom"))
+		pc.before = func(op string, i sysapi.ProcID) {
+			if i.PID == 101 {
+				_ = os.RemoveAll(dir) // the removal write will fail
+			}
+		}
+		frozen, np := f.Freeze("g", []ptable.Proc{proc(100, 4), proc(101, 100)})
+		if !slices.Equal(pids(frozen), []int{100}) || len(np) != 1 {
+			t.Fatalf("Freeze = %v, %+v", pids(frozen), np)
+		}
+		if got := pids(f.Frozen()["g"]); !slices.Equal(got, []int{100}) {
+			t.Fatalf("Frozen()[g] = %v, want 100 (the failed one dropped in memory)", got)
+		}
+		if !strings.Contains(l.String(), "journal") {
+			t.Fatalf("log = %q, want the failed journal write logged", l.String())
+		}
+	})
+}
+
+// Adopt(nil) verifies nothing, so it changes nothing: every entry is kept
+// and returned, no process is acted on.
+func TestAdoptNilKeepsAll(t *testing.T) {
+	pc := newFake()
+	f, path := newFreezer(t, pc)
+	f.Freeze("g", []ptable.Proc{proc(100, 4), proc(101, 100)})
+	n := len(pc.Calls())
+	got := f.Adopt(nil)
+	if !slices.Equal(pids(got["g"]), []int{100, 101}) || len(pc.Calls()) != n {
+		t.Fatalf("Adopt(nil) = %v, calls %s", got, pc.callsString())
+	}
+	if es := journal(t, path); len(es) != 2 {
+		t.Fatalf("journal = %+v, want both kept", es)
+	}
+}
+
+// CloseAll is the uninstaller's settle: every verified entry is terminated
+// (never resumed), gone or reused ones are dropped without action, and the
+// journal file is removed whatever happened.
+func TestCloseAllClearsJournal(t *testing.T) {
+	pc := newFake()
+	f, path := newFreezer(t, pc)
+	f.Freeze("g", []ptable.Proc{proc(100, 4), proc(101, 100)})
+	f.Freeze("h", []ptable.Proc{proc(200, 4), proc(201, 200)})
+
+	ctl := newFake()
+	ctl.reuse(101)
+	ctl.failOn("terminate", 201, errors.New("boom"))
+	closed, err := freezer.CloseAll(ctl, path)
+	if closed != 2 || err == nil {
+		t.Fatalf("CloseAll = %d, %v; want 2 closed and the failure reported", closed, err)
+	}
+	if got := ctl.callsString(); got != "terminate 100, terminate 101, terminate 200, terminate 201" {
+		t.Fatalf("calls = %s; want one terminate attempt each, no resume", got)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal still there after CloseAll: %v", err)
+	}
+	// No journal: nothing to do.
+	if closed, err := freezer.CloseAll(ctl, path); closed != 0 || err != nil {
+		t.Fatalf("CloseAll without a journal = %d, %v", closed, err)
+	}
+}

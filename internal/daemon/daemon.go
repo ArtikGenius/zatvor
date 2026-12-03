@@ -546,6 +546,16 @@ func FreezeJournal(dirs appdir.Dirs, mode safemode.Mode) string {
 	return filepath.Join(dirs.Data, "safe-"+freezer.JournalFile)
 }
 
+// GiveUpMarker is the give-up marker of the mode in the data directory:
+// giveup.json live, safe-giveup.json in safe mode, split like the freeze
+// journal so a live UI never shows processes safe mode only recorded.
+func GiveUpMarker(dirs appdir.Dirs, mode safemode.Mode) string {
+	if mode == safemode.Live {
+		return filepath.Join(dirs.Data, freezer.GiveUpFile)
+	}
+	return filepath.Join(dirs.Data, "safe-"+freezer.GiveUpFile)
+}
+
 // keepFrozen reads the "keep frozen" setting for a give-up. A damaged file
 // means the defaults, as for the daemon; a file that cannot be read at all
 // (or is of a newer version) keeps the apps frozen, the choice that
@@ -576,7 +586,7 @@ func Reverters(opts Options) (*RevertSet, error) {
 		Cleanup:       func() error { return writeState(stateFile, "") },
 		Procs:         sys.procs,
 		FreezeJournal: FreezeJournal(opts.Dirs, opts.Mode),
-		GiveUpMarker:  filepath.Join(opts.Dirs.Data, freezer.GiveUpFile),
+		GiveUpMarker:  GiveUpMarker(opts.Dirs, opts.Mode),
 		KeepFrozen:    func() bool { return keepFrozen(settingsPath) },
 	}, nil
 }
