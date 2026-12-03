@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/gen"
@@ -112,5 +114,71 @@ func TestProxyTagsDuringGeoSwitch(t *testing.T) {
 	<-done
 	if got := g.e.ProxyTags(); len(got) == 0 {
 		t.Fatal("no tags after the switch")
+	}
+}
+
+// The country table is loaded off the engine mutex: while LoadCountry is
+// busy the state can still be read and changed, and once it is done the
+// country shows up without another state change.
+func TestCountryLoadDoesNotHoldTheLock(t *testing.T) {
+	var (
+		loaded  atomic.Bool
+		started = make(chan struct{})
+		release = make(chan struct{})
+		calls   atomic.Int32
+	)
+	g := newRig(t, func(d *engine.Deps) {
+		d.LoadCountry = func() {
+			calls.Add(1)
+			close(started)
+			<-release
+			loaded.Store(true)
+		}
+		d.Country = func(ip netip.Addr) string {
+			if loaded.Load() && ip == netip.MustParseAddr("185.12.40.17") {
+				return "NL"
+			}
+			return ""
+		}
+	})
+	g.w.mu.Lock()
+	g.w.checks = []engine.CheckResult{{Status: engine.OK, IPv4: "185.12.40.17"}}
+	g.w.mu.Unlock()
+	if err := g.e.Connect(context.Background(), linkProfile(t)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connect did not start the country load")
+	}
+	done := make(chan engine.State)
+	go func() { done <- g.e.State() }()
+	select {
+	case st := <-done:
+		if st.Country != "" {
+			t.Errorf("country %q before the table is loaded", st.Country)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("State() blocked while the country table loads: the engine mutex is held")
+	}
+	waitPhase(t, g.e, engine.Connected) // the connect itself does not wait for the table
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for g.e.State().Country != "NL" {
+		if time.Now().After(deadline) {
+			t.Fatalf("country stays %q after the load", g.e.State().Country)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := g.e.Disconnect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.e.Connect(context.Background(), linkProfile(t)); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, g.e, engine.Connected)
+	if n := calls.Load(); n != 1 {
+		t.Errorf("LoadCountry ran %d times, want once", n)
 	}
 }

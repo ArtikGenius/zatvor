@@ -251,6 +251,7 @@ func (d *daemon) run(ctx context.Context) error {
 	b := newBackend(d, settingsPath, st, stateFile, sys, gs)
 	b.ensurePorts()
 
+	country, loadCountry := ipcountry.Deferred(filepath.Join(o.BundledGeo, assets.V2flyGeoIP))
 	ed := engine.Deps{
 		XrayPath:     o.XrayPath,
 		Assets:       assets.New(o.BundledGeo, filepath.Join(o.Dirs.Geo, "cache"), filepath.Join(o.Dirs.Geo, "sets")),
@@ -261,7 +262,8 @@ func (d *daemon) run(ctx context.Context) error {
 		Clock:        o.Clock,
 		Options:      b.buildOptions,
 		Safe:         o.Mode == safemode.Safe,
-		Country:      ipcountry.Lazy(filepath.Join(o.BundledGeo, assets.V2flyGeoIP)),
+		Country:      country,
+		LoadCountry:  loadCountry,
 	}
 	if len(o.CheckServices) > 0 {
 		ed.CheckServices = append([]string(nil), o.CheckServices...)

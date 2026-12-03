@@ -118,8 +118,14 @@ type Deps struct {
 	// Safe is reported in State.
 	Safe bool
 	// Country maps the exit address to its country code (default none; State
-	// then has no country).
+	// then has no country). It runs under the engine mutex, so it must be an
+	// in-memory lookup that never waits and never reads a file.
 	Country func(netip.Addr) string
+	// LoadCountry prepares what Country needs (optional). The engine runs it
+	// once, in its own goroutine, when the first connect starts; when it
+	// returns the state is derived again, so the country appears without
+	// anything else changing.
+	LoadCountry func()
 }
 
 func (d *Deps) defaults() {
@@ -171,6 +177,8 @@ func (d *Deps) defaults() {
 type Engine struct {
 	d      Deps
 	events chan State
+
+	countryOnce sync.Once // the load of the country table
 
 	// opMu serializes operations: Connect, Disconnect, ResolveConflict and
 	// the session loop's handlers.
@@ -233,6 +241,19 @@ func New(d Deps) *Engine {
 		ports:  d.InitialPorts,
 		st:     State{Phase: Disconnected, Ports: d.InitialPorts, Safe: d.Safe},
 	}
+}
+
+// warmCountry starts the one-off load of the country table, off the mutex.
+func (e *Engine) warmCountry() {
+	if e.d.LoadCountry == nil {
+		return
+	}
+	e.countryOnce.Do(func() {
+		go func() {
+			e.d.LoadCountry()
+			e.update(func(*State) {}) // derive the country of a check already made
+		}()
+	})
 }
 
 func loopback(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
@@ -410,6 +431,7 @@ func (e *Engine) connect(ctx context.Context, p profile.Profile, force bool) err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	e.warmCountry()
 	e.mu.Lock()
 	if e.connCancel != nil {
 		e.connCancel(errSuperseded) // an older connect still in flight
