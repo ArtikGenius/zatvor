@@ -245,7 +245,9 @@ try {
     Remove-Item Env:ZATVOR_SELFTEST_DIR
     $uiPid = $ui.Id
 
-    $st = Send-Cmd 'status' 90
+    $st = $null
+    [void](Wait-For { $script:st = Send-Cmd 'status' 10; $null -ne $script:st -and $script:st.ok } 90 'the daemon to answer through the UI')
+    $st = $script:st
     Check ($null -ne $st -and $st.ok) "the daemon came up through the UI (status ok, phase $($st.phase))"
     Check ((Test-Path (Join-Path $UserData 'run\api.json'))) 'the daemon published api.json'
     $daemonPid = [int]((Get-Content (Join-Path $UserData 'run\api.json') -Raw | ConvertFrom-Json).pid)
