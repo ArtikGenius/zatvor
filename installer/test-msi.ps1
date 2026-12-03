@@ -304,3 +304,4 @@ if ($failures.Count -gt 0) {
     exit 1
 }
 "`nall checks passed"
+exit 0
