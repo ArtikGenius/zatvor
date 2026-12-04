@@ -43,7 +43,14 @@ func helperArgs() []string {
 func withCreated(t *testing.T) {
 	t.Helper()
 	old := processCreated
-	processCreated = func(int) (time.Time, error) { return time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC), nil }
+	// Where the OS can say (Windows), the real creation time is used: the
+	// CLI then resumes its child through the verified-handle check.
+	processCreated = func(pid int) (time.Time, error) {
+		if c, err := old(pid); err == nil {
+			return c, nil
+		}
+		return time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC), nil
+	}
 	t.Cleanup(func() { processCreated = old })
 }
 
