@@ -123,6 +123,23 @@ export interface Settings {
   localApiPort: number;
   startAtLogin: boolean;
   ui: { lang: "" | "ru" | "en"; theme: "system" | "light" | "dark" };
+  /** The protection configuration (the popup reads the groups' rules from it). */
+  protection?: ProtectionConfig;
+}
+
+/** One group's allow rule (internal/settings Rule). */
+export interface ProtectionRule {
+  tunnelOnly: boolean;
+  countries: string[];
+  cidrs: string[];
+}
+
+export interface ProtectionConfig {
+  enabled: boolean;
+  mode: "tunnel" | "protection-only";
+  keepFrozen: boolean;
+  closeAfterSec: number;
+  groups: { id: string; name: string; rule: ProtectionRule }[];
 }
 
 export interface Traffic {
@@ -147,4 +164,66 @@ export interface DevTarget {
   state: "on" | "off" | "conflict" | "missing";
   /** English developer text; the page does not show it, only looks for respect_system_proxy. */
   note?: string;
+}
+
+/** An app's status in a group (internal/protect AppView.Status). */
+export type AppStatus = "running" | "not_running" | "frozen" | "closed" | "elevated" | "bypass" | "freeze_failed";
+
+export interface AppView {
+  id: string;
+  name: string;
+  status: AppStatus;
+  procs: number;
+  /** One of its processes has a connection around the proxy; shown with any status. */
+  bypass?: boolean;
+}
+
+/** The group automaton's state (internal/protect/fsm). */
+export type GroupState = "idle" | "checking" | "ok" | "suspect" | "paused" | "closed" | "off";
+
+export interface GroupView {
+  id: string;
+  name: string;
+  state: GroupState;
+  since: string;
+  /** The end of the close timer; absent while the group is not frozen or is kept. */
+  closeAt?: string;
+  /** A stable reason code (protect.reason.<code>). */
+  reason: string;
+  kept?: boolean;
+  apps: AppView[];
+}
+
+export interface CheckView {
+  status: "ok" | "bad" | "unknown" | "none" | "";
+  value?: string;
+  country?: string;
+  at: string;
+  gen: number;
+}
+
+/** One route trace: the path an app's host takes. */
+export interface TraceView {
+  host: string;
+  path: string;
+  status: "ok" | "bad" | "unknown" | "none" | "";
+  ip?: string;
+  country?: string;
+  at: string;
+  gen: number;
+}
+
+/** GET /v1/protection and the "protection" event (internal/protect View). */
+export interface ProtectionView {
+  enabled: boolean;
+  mode: "tunnel" | "protection-only";
+  groups: GroupView[];
+  checks: { tunnel: CheckView; ipv6: CheckView; route: TraceView[]; dns: CheckView; dnsConfig: CheckView; timeZone: CheckView };
+  trusted: boolean;
+  /** The end of a user pause; absent when not paused. */
+  pausedUntil?: string;
+  canUndo: boolean;
+  /** Stable warning codes (protect.warning.<code>). */
+  warnings: string[];
+  giveUp?: { at: string; apps: number };
 }

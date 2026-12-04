@@ -90,3 +90,10 @@ export function formatWhen(iso: string, now: number, lang: Lang, timeZone?: stri
   const day = p.today ? (lang === "ru" ? "сегодня" : "today") : p.date.replace(/\s?г\.$/, "");
   return `${day} ${at} ${p.time}`;
 }
+
+/** "21:41": the time of day in 24-hour form; "" for a date nobody can read. */
+export function formatClock(iso: string, lang: Lang, timeZone?: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone }).format(d);
+}

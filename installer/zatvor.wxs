@@ -81,7 +81,10 @@
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut" Guid="*">
-        <Shortcut Id="ZatvorShortcut" Name="Zatvor" Target="[INSTALLFOLDER]zatvor-ui.exe" WorkingDirectory="INSTALLFOLDER" />
+        <!-- The AppUserModelID is the identity Windows shows the UI's toasts under (tauri-plugin-notification uses the app identifier, dev.zatvor.ui). -->
+        <Shortcut Id="ZatvorShortcut" Name="Zatvor" Target="[INSTALLFOLDER]zatvor-ui.exe" WorkingDirectory="INSTALLFOLDER">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.zatvor.ui" />
+        </Shortcut>
         <RegistryValue Root="HKLM" Key="Software\Zatvor" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>

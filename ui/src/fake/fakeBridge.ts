@@ -2,7 +2,23 @@
 // ?fake=<scenario>. It answers like the local API (same field names) and keeps
 // every request in window.__fakeCalls so a test can see what the page sent.
 import type { Bridge, Unlisten } from "../bridge";
-import type { ApiError, DevTarget, Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "../types";
+import type {
+  ApiError,
+  AppView,
+  CheckView,
+  DevTarget,
+  Diff,
+  EngineState,
+  GroupView,
+  ImportResult,
+  LatencyResult,
+  ProfileInfo,
+  ProtectionRule,
+  ProtectionView,
+  Settings,
+  SubscriptionInfo,
+  Traffic,
+} from "../types";
 
 export const SCENARIOS = [
   "connected",
@@ -23,6 +39,16 @@ export const SCENARIOS = [
   "dev-tools-on",
   // The portable build: no autostart entry, so no start-at-login switch.
   "portable",
+  // App protection (stage 2).
+  "protected",
+  "pause-confirm",
+  "user-paused",
+  "paused",
+  "paused-kept",
+  "protection-only",
+  "elevated",
+  "bypass",
+  "giveup",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -39,6 +65,8 @@ declare global {
     __fakePick?: string | null;
     /** What the fake save dialog "saves" (null cancels). */
     __fakeDiag?: string | null;
+    /** Fires a daemon event (daemon:notify, daemon:protection, ...) at the page. */
+    __fakeEmit?: (event: string, data: unknown) => void;
   }
 }
 
@@ -153,8 +181,48 @@ const MANUAL_PROFILE: ProfileInfo = {
 
 const TRAFFIC: Traffic = { up: 410 * 1024, down: Math.round(3.2 * 1024 * 1024), upTotal: 90_000_000, downTotal: 1_200_000_000 };
 
+const MIN_MS = MIN;
+const iso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
+const ck = (status: CheckView["status"], extra: Partial<CheckView> = {}): CheckView => ({ status, at: iso(-30_000), gen: 1, ...extra });
+
+const app = (id: string, name: string, status: AppView["status"], procs: number, extra: Partial<AppView> = {}): AppView => ({ id, name, status, procs, ...extra });
+
+function group(id: string, name: string, apps: AppView[], extra: Partial<GroupView> = {}): GroupView {
+  return { id, name, state: "ok", since: iso(-5 * MIN), reason: "", apps, ...extra };
+}
+
+function protectionView(groups: GroupView[], extra: Partial<ProtectionView> = {}): ProtectionView {
+  return {
+    enabled: true,
+    mode: "tunnel",
+    groups,
+    checks: {
+      tunnel: ck("ok", { value: "185.12.40.17", country: "NL" }),
+      ipv6: ck("none"),
+      route: [],
+      dns: ck("ok", { country: "NL" }),
+      dnsConfig: ck("ok"),
+      timeZone: ck("ok"),
+    },
+    trusted: false,
+    canUndo: false,
+    warnings: [],
+    ...extra,
+  };
+}
+
+const TUNNEL_RULE: ProtectionRule = { tunnelOnly: true, countries: [], cidrs: [] };
+const CLAUDE_APPS = (extra: Partial<AppView> = {}): AppView[] => [
+  app("claude", "Claude", "running", 1, extra),
+  app("claude-code", "Claude Code", "running", 3),
+  app("codex", "Codex", "not_running", 0),
+  app("cursor", "Cursor", "not_running", 0),
+];
+
 interface Script {
   state: EngineState;
+  protection?: ProtectionView;
+  rules?: ProtectionRule[];
   devTools: boolean;
   down?: boolean;
   traffic?: boolean;
@@ -209,6 +277,77 @@ function script(s: Scenario): Script {
       return { state: connected(), devTools: true, traffic: true, subs: [sub1({ hasHappRouting: true })] };
     case "portable":
       return { state: connected(), devTools: false, traffic: true };
+    case "protected":
+    case "pause-confirm":
+      return { state: connected(), devTools: false, traffic: true, protection: protectionView([group("g1", "Claude", CLAUDE_APPS())]), rules: [TUNNEL_RULE] };
+    case "user-paused":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", CLAUDE_APPS(), { state: "paused", reason: "user_pause" })], { pausedUntil: iso(15 * MIN) }),
+        rules: [TUNNEL_RULE],
+      };
+    case "paused":
+    case "paused-kept": {
+      const kept = s === "paused-kept";
+      const g = group(
+        "g1",
+        "Claude",
+        [app("claude", "Claude", "frozen", 1), app("claude-code", "Claude Code", "frozen", 3), app("codex", "Codex", "not_running", 0)],
+        { state: "suspect", since: iso(-18_000), closeAt: kept ? undefined : iso(42_000), reason: "tunnel_down", kept },
+      );
+      return {
+        state: base("degraded", { profile: "p1" }),
+        devTools: false,
+        protection: protectionView([g], { checks: { ...protectionView([]).checks, tunnel: ck("bad") } }),
+        rules: [TUNNEL_RULE],
+      };
+    }
+    case "protection-only": {
+      const apps = [app("claude", "Claude", "running", 1), app("chatgpt", "ChatGPT", "running", 1), app("codex-term", "Codex в терминале", "bypass", 1)];
+      const base_ = protectionView([group("g1", "Claude и ChatGPT", apps)], { mode: "protection-only" });
+      return {
+        state: base("disconnected"),
+        devTools: false,
+        protection: {
+          ...base_,
+          checks: {
+            ...base_.checks,
+            tunnel: ck("ok", { value: "91.64.1.18", country: "DE" }),
+            route: [{ host: "claude.ai", path: "proxy", status: "ok", ip: "91.64.1.18", country: "DE", at: iso(-40_000), gen: 1 }],
+          },
+        },
+        rules: [{ tunnelOnly: false, countries: ["DE", "NL"], cidrs: [] }],
+      };
+    }
+    case "elevated":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", [app("claude", "Claude", "elevated", 1), ...CLAUDE_APPS().slice(1)])]),
+        rules: [TUNNEL_RULE],
+      };
+    case "bypass":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", [app("claude", "Claude", "running", 1), app("codex", "Codex", "bypass", 1, { bypass: true })])]),
+        rules: [TUNNEL_RULE],
+      };
+    case "giveup":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", CLAUDE_APPS())], {
+          warnings: ["giveup", "adopt_pending", "dns_resolver"],
+          giveUp: { at: iso(-10 * MIN), apps: 4 },
+        }),
+        rules: [TUNNEL_RULE],
+      };
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -220,9 +359,22 @@ export function fakeBridge(name: string): Bridge {
   const sc = (SCENARIOS as readonly string[]).includes(name) ? (name as Scenario) : "connected";
   const sp = script(sc);
   let state = sp.state;
+  let prot = sp.protection;
   // Settings survive a reload of the fake page (a test of "survives restart"), per browser context.
   const KEY = "zatvor.fake.settings";
   let cfg = initialSettings(sp.devTools);
+  if (prot && sp.rules) {
+    cfg = {
+      ...cfg,
+      protection: {
+        enabled: true,
+        mode: prot.mode,
+        keepFrozen: false,
+        closeAfterSec: 60,
+        groups: prot.groups.map((g, i) => ({ id: g.id, name: g.name, rule: sp.rules![Math.min(i, sp.rules!.length - 1)] })),
+      },
+    };
+  }
   try {
     const saved = sessionStorage.getItem(KEY);
     if (saved) cfg = { ...cfg, ...(JSON.parse(saved) as Partial<Settings>), devTools: sp.devTools };
@@ -238,6 +390,7 @@ export function fakeBridge(name: string): Bridge {
   const calls: FakeCall[] = (window.__fakeCalls = []);
 
   const emit = (event: string, data: unknown) => listeners.get(event)?.forEach((cb) => cb(data));
+  window.__fakeEmit = emit;
   // The settings live in the (fake) daemon, so pages of one browser context
   // share them; like the real core, a saved change is announced to every
   // window, the one that made it included.
@@ -260,6 +413,11 @@ export function fakeBridge(name: string): Bridge {
     emit("daemon:state", s);
     return s;
   };
+  const setProt = (v: ProtectionView) => {
+    prot = v;
+    emit("daemon:protection", v);
+    return v;
+  };
   const unreachable = (): ApiError => ({ code: "daemon_unreachable", message: "no daemon" });
 
   const bridge: Bridge = {
@@ -277,6 +435,9 @@ export function fakeBridge(name: string): Bridge {
           return { ...cfg } as T;
         case "devtools":
           return { on: cfg.devTools, targets: cfg.devTools ? TARGETS : [] } as T;
+        case "protection":
+          if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
+          return prot as T;
         case "info":
           return { version: "0.1.0", os: "windows", xrayVersion: "26.11.9", uaPresets: PRESETS } as T;
       }
@@ -350,6 +511,32 @@ export function fakeBridge(name: string): Bridge {
             i === 1 ? { id: p.id, code: "latency_timeout" } : { id: p.id, ms: 84 + i * 40 },
           );
           return { results } as T;
+        }
+        case "protection/pause": {
+          const minutes = (body as { minutes: number }).minutes;
+          if (!prot || (minutes !== 15 && minutes !== 60)) throw { code: "bad_request", message: "minutes must be 15 or 60" } satisfies ApiError;
+          return setProt({ ...prot, pausedUntil: iso(minutes * MIN_MS), groups: prot.groups.map((g) => ({ ...g, state: "paused" as const, reason: "user_pause" })) }) as T;
+        }
+        case "protection/resume": {
+          if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
+          const { pausedUntil: _gone, ...rest } = prot;
+          return setProt({ ...rest, groups: rest.groups.map((g) => ({ ...g, state: "checking" as const, reason: "" })) }) as T;
+        }
+        case "protection/close": {
+          if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
+          return setProt({
+            ...prot,
+            groups: prot.groups.map((g) =>
+              g.state === "suspect"
+                ? { ...g, state: "closed" as const, closeAt: undefined, reason: "closed_by_user", apps: g.apps.map((a) => (a.status === "frozen" ? { ...a, status: "closed" as const, procs: 0 } : a)) }
+                : g,
+            ),
+          }) as T;
+        }
+        case "protection/keep": {
+          const id = (body as { group: string }).group;
+          if (!prot || !prot.groups.some((g) => g.id === id)) throw { code: "not_found", message: "no such protection group" } satisfies ApiError;
+          return setProt({ ...prot, groups: prot.groups.map((g) => (g.id === id ? { ...g, kept: true, closeAt: undefined } : g)) }) as T;
         }
         case "settings":
           cfg = { ...(body as Settings) };

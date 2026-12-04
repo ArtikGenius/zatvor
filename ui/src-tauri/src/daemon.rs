@@ -339,12 +339,12 @@ fn not_running() -> Value {
     api::error(api::DAEMON_NOT_RUNNING, "the daemon is not running")
 }
 
-/// Forwards one SSE event: state, subscription, warning, traffic and notify go to the
+/// Forwards one SSE event: state, subscription, warning, traffic, notify and protection go to the
 /// page as daemon:<name>; show asks for the window; others are ignored.
 fn dispatch(sink: &dyn Sink, name: &str, data: &str) {
     match name {
         "show" => sink.show(),
-        "state" | "subscription" | "warning" | "traffic" | "notify" => {
+        "state" | "subscription" | "warning" | "traffic" | "notify" | "protection" => {
             sink.emit(&format!("daemon:{name}"), serde_json::from_str(data).unwrap_or(Value::Null))
         }
         _ => {}
@@ -560,6 +560,18 @@ mod tests {
         fn exit(&self) {
             self.events.lock().unwrap().push("exit".into());
         }
+    }
+
+    #[test]
+    fn protection_and_notify_events_reach_the_page() {
+        let rec = Rec::default();
+        dispatch(&rec, "protection", r#"{"enabled":true,"groups":[]}"#);
+        dispatch(&rec, "notify", r#"{"kind":"paused","quiet":false,"text":{"ru":"a","en":"b"}}"#);
+        dispatch(&rec, "unknown", "{}");
+        let ev = rec.events.lock().unwrap().clone();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(ev[0].starts_with("daemon:protection {"), "{ev:?}");
+        assert!(ev[1].starts_with("daemon:notify {"), "{ev:?}");
     }
 
     #[test]

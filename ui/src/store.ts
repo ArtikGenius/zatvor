@@ -2,8 +2,21 @@
 // polled), and the user's actions. Every action is one API request.
 import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
-import { errorText, pickLang, setLang, t } from "./i18n";
-import type { DevTarget, Diff, EngineState, Info, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "./types";
+import { errorText, getLang, pickLang, setLang, t } from "./i18n";
+import type {
+  DevTarget,
+  Diff,
+  EngineState,
+  Info,
+  ImportResult,
+  LatencyResult,
+  Notice as DaemonNotice,
+  ProfileInfo,
+  ProtectionView,
+  Settings,
+  SubscriptionInfo,
+  Traffic,
+} from "./types";
 
 export interface Notice {
   id: number;
@@ -41,6 +54,8 @@ export interface Snapshot {
   autostart?: boolean;
   /** Subscriptions whose routing changed since the last connect: it applies at the next connection. */
   routingPending: string[];
+  /** App protection as the daemon last said (GET protection and its events); undefined until it answers. */
+  protection?: ProtectionView;
 }
 
 const HINTS_KEY = "zatvor.happHintClosed";
@@ -105,11 +120,13 @@ export class Store {
     this.applyPrefs(undefined);
     await Promise.all([
       bridge.on("daemon:up", () => void this.refresh()),
-      bridge.on("daemon:down", () => this.set({ daemon: "down", state: undefined, traffic: undefined })),
+      bridge.on("daemon:down", () => this.set({ daemon: "down", state: undefined, traffic: undefined, protection: undefined })),
       bridge.on("daemon:state", (d) => this.onState(d as EngineState)),
       bridge.on("daemon:traffic", (d) => this.set({ traffic: d as Traffic })),
       bridge.on("daemon:subscription", () => void this.refreshLists()),
       bridge.on("daemon:warning", () => void this.refreshStatus()),
+      bridge.on("daemon:protection", (d) => this.set({ protection: d as ProtectionView })),
+      bridge.on("daemon:notify", (d) => this.onNotify(d as DaemonNotice)),
       // A settings change made in either window: the core announces it to both.
       bridge.on("ui:settings", (d) => this.onSettings(d as Settings)),
     ]);
@@ -119,6 +136,19 @@ export class Store {
       // unknown: the switch stays (the safe default is to show what the settings hold)
     }
     await this.refresh();
+  }
+
+  /**
+   * A notice from the daemon. The live build lets the core show it as an OS
+   * notification; the portable (safe-only) build has no notification identity,
+   * so the text goes to the popup's toast. Before the first state is known the
+   * toast is the safe choice.
+   */
+  onNotify(n: DaemonNotice): void {
+    if (this.snap.state?.safe === false) return;
+    const lang = getLang();
+    const text = n.text?.[lang] || n.text?.ru || n.text?.en || t(`notice.${n.kind}`);
+    if (text) this.info(text);
   }
 
   private onSettings(s: Settings): void {
@@ -154,14 +184,16 @@ export class Store {
 
   async refresh(): Promise<void> {
     try {
-      const [state, p, s, settings, info] = await Promise.all([
+      const [state, p, s, settings, info, protection] = await Promise.all([
         this.bridge.get<EngineState>("status"),
         this.bridge.get<{ profiles: ProfileInfo[] }>("profiles"),
         this.bridge.get<{ subscriptions: SubscriptionInfo[] }>("subscriptions"),
         this.bridge.get<Settings>("settings"),
         this.bridge.get<Info>("info"),
+        // A daemon without protection (or a failure here) leaves the popup as it was.
+        this.bridge.get<ProtectionView>("protection").catch((): undefined => undefined),
       ]);
-      this.set({ daemon: "up", state, profiles: p.profiles, subscriptions: s.subscriptions, settings, info });
+      this.set({ daemon: "up", state, profiles: p.profiles, subscriptions: s.subscriptions, settings, info, protection });
       this.applyPrefs(settings);
     } catch (e) {
       this.fail(e);
@@ -263,6 +295,32 @@ export class Store {
       const r = await this.bridge.get<{ on: boolean; targets: DevTarget[] }>("devtools");
       this.set({ devTargets: r.targets });
     });
+  }
+
+  /** Pause (D2): the page asks for the warning and the confirm first; this is the request after it. */
+  async pauseProtection(minutes: 15 | 60): Promise<boolean> {
+    return this.protectionCall("pause", "protection/pause", { minutes });
+  }
+
+  async resumeProtection(): Promise<boolean> {
+    return this.protectionCall("resume", "protection/resume");
+  }
+
+  /** "Закрыть сейчас": one request that closes every frozen group. */
+  async closeFrozen(): Promise<boolean> {
+    return this.protectionCall("close", "protection/close");
+  }
+
+  /** "Не закрывать": keeps one group frozen for this episode only (nothing is saved). */
+  async keepFrozen(group: string): Promise<boolean> {
+    return this.protectionCall(`keep:${group}`, "protection/keep", { group });
+  }
+
+  private async protectionCall(key: string, path: string, body?: unknown): Promise<boolean> {
+    const v = await this.actionOrNotice(`protect:${key}`, () => this.bridge.send<ProtectionView>("POST", path, body));
+    if (!v) return false;
+    this.set({ protection: v });
+    return true;
   }
 
   async check(): Promise<void> {
