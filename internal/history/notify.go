@@ -9,11 +9,13 @@ import (
 
 // Notice kinds.
 const (
-	NoticeBlink    = "blink"
-	NoticePaused   = "paused"
-	NoticeClosed   = "closed"
-	NoticeLeak     = "leak"
-	NoticeFailover = "failover"
+	NoticeBlink  = "blink"
+	NoticePaused = "paused"
+	// NoticeFreezeFailed: apps that should be paused could not be.
+	NoticeFreezeFailed = "freeze_failed"
+	NoticeClosed       = "closed"
+	NoticeLeak         = "leak"
+	NoticeFailover     = "failover"
 )
 
 // BlinkMax is the longest pause that is only a "blink": a tunnel_up this
@@ -77,6 +79,14 @@ func (n *Notifier) Decide(e Event, now time.Time) *Notice {
 		return &Notice{Kind: NoticePaused, Text: map[string]string{
 			"ru": "Приложения на паузе, пока нет VPN: " + names(e.Apps),
 			"en": "Apps paused while the VPN is down: " + names(e.Apps),
+		}}
+	case KindFreezeFailed:
+		if len(e.Apps) == 0 {
+			return nil
+		}
+		return &Notice{Kind: NoticeFreezeFailed, Text: map[string]string{
+			"ru": "Не удалось поставить приложения на паузу: " + names(e.Apps),
+			"en": "Could not pause apps: " + names(e.Apps),
 		}}
 	case KindClosed:
 		if len(e.Apps) == 0 {

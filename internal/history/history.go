@@ -19,11 +19,14 @@ const (
 	KindTunnelDown = "tunnel_down"
 	KindTunnelUp   = "tunnel_up"
 	KindFrozen     = "frozen"
-	KindResumed    = "resumed"
-	KindClosed     = "closed"
-	KindLeak       = "leak"
-	KindFailover   = "failover"
-	KindProfile    = "profile"
+	// KindFreezeFailed: a group should be frozen, but no process of it
+	// could be (an error other than access denied); once per episode.
+	KindFreezeFailed = "freeze_failed"
+	KindResumed      = "resumed"
+	KindClosed       = "closed"
+	KindLeak         = "leak"
+	KindFailover     = "failover"
+	KindProfile      = "profile"
 )
 
 // File is the name of the history file in the daemon's data directory.

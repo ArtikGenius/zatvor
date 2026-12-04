@@ -110,15 +110,17 @@ type group struct {
 	// while they exit, never acted on again. Any other process seen while
 	// the group is closed is a new run (relaunched, or never frozen).
 	closed []sysapi.ProcID
-	// failed are the processes whose suspend failed (not access denied) in
-	// this episode: shown as freeze_failed and not tried again until the
-	// group leaves suspect and closed, so a failure never loops through
-	// freeze, note and close.
-	failed  []sysapi.ProcID
-	ev      evidence
-	dns     rules.Verdict // D5 analysis of its services; "" when not analysed
-	verdict rules.Verdict // the last verdict fed
-	leaking bool          // a bypass leak was recorded for the current run
+	// failed are the processes whose freeze failed (not access denied, not
+	// gone; a journal write too) in this episode. They are shown as
+	// freeze_failed and tried again with backoff while the group is not ok
+	// (T9-7), but never re-arm a closed group; failNoted: the episode's one
+	// freeze_failed event was recorded.
+	failed    []failedFreeze
+	failNoted bool
+	ev        evidence
+	dns       rules.Verdict // D5 analysis of its services; "" when not analysed
+	verdict   rules.Verdict // the last verdict fed
+	leaking   bool          // a bypass leak was recorded for the current run
 }
 
 // evidence is what the probes of one generation of a group found.
@@ -543,7 +545,7 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 			return !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return sameID(p.ID, id) })
 		}
 		g.closed = slices.DeleteFunc(g.closed, gone)
-		g.failed = slices.DeleteFunc(g.failed, gone)
+		g.failed = slices.DeleteFunc(g.failed, func(f failedFreeze) bool { return gone(f.id) })
 		running := len(g.procs) > 0
 		switch {
 		case running != g.running:
@@ -553,16 +555,27 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 				kind = fsm.AppsRunning
 			}
 			m.do(g, g.fsm.Step(fsm.Input{Kind: kind, At: now}), now)
-		case running && g.fsm.View().State == fsm.StateClosed && len(g.targets()) > 0:
+		case running && g.fsm.View().State == fsm.StateClosed && len(g.fresh()) > 0:
 			// A process seen after the close (relaunched, or one that was
-			// never frozen): the automaton decides again, from the verdict.
+			// never frozen and not failing): the automaton decides again.
 			m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.AppsRunning, At: now}), now)
 		}
-		if running && g.fsm.View().State == fsm.StateSuspect {
+		switch st := g.fsm.View().State; {
+		case running && st == fsm.StateSuspect:
 			// The automaton emits nothing for a process that starts while the
-			// group is frozen; the freezer skips the ones it froze already.
-			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.targets())
-			m.noteNotProtected(g, np)
+			// group is frozen, nor for a failed freeze that is due again; the
+			// freezer skips the ones it froze already.
+			m.freeze(g, g.targets(now), now)
+		case running && st == fsm.StateClosed:
+			// Closed, yet a process whose freeze failed still runs: try it
+			// again when due. Frozen now, the automaton takes it over
+			// (suspect, close timer); nothing stays frozen without an owner.
+			if frozen, _ := m.freeze(g, g.dueFailed(now), now); len(frozen) > 0 {
+				m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.AppsRunning, At: now}), now)
+				if g.fsm.View().State != fsm.StateSuspect {
+					m.resume(g, g.cfg.ID, now)
+				}
+			}
 		}
 	}
 }
@@ -571,34 +584,99 @@ func appKey(gi, ai int) string { return strconv.Itoa(gi) + "\x00" + strconv.Itoa
 
 func sameID(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equal(b.Created) }
 
-// targets are the group's processes the freezer may act on: not the ones
-// the last close ended, not elevated ones it cannot touch, and not the ones
-// whose freeze failed in this episode.
-func (g *group) targets() []ptable.Proc {
-	var out []ptable.Proc
-	in := func(ids []sysapi.ProcID, p ptable.Proc) bool {
-		return slices.ContainsFunc(ids, func(id sysapi.ProcID) bool { return sameID(id, p.ID) })
+// failedFreeze is a process whose freeze failed tries times; it is due
+// again at next (freezeRetry).
+type failedFreeze struct {
+	id    sysapi.ProcID
+	tries int
+	next  time.Time
+}
+
+// freezeRetry is the wait after the tries-th failed freeze of a process
+// (T9-7): the next scan, then 1 s, 2 s, 4 s, and at most 5 s.
+func freezeRetry(tries int) time.Duration {
+	switch {
+	case tries <= 1:
+		return 0
+	case tries >= 5: // 1 s << 3 is past the cap; never shift further
+		return freezeRetryMax
 	}
+	return min(time.Second<<(tries-2), freezeRetryMax)
+}
+
+const freezeRetryMax = 5 * time.Second
+
+func (g *group) failedAt(id sysapi.ProcID) int {
+	return slices.IndexFunc(g.failed, func(f failedFreeze) bool { return sameID(f.id, id) })
+}
+
+// candidates are the group's processes the freezer may act on: not the
+// ones the last close ended, and not elevated ones it cannot touch.
+func (g *group) candidates() []ptable.Proc {
+	var out []ptable.Proc
 	for _, p := range g.procs {
-		if !in(g.closed, p) && !in(g.failed, p) && !g.elevated[p.ID] && !p.Elevated {
+		if !slices.ContainsFunc(g.closed, func(id sysapi.ProcID) bool { return sameID(id, p.ID) }) && !g.elevated[p.ID] && !p.Elevated {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func (m *Manager) noteNotProtected(g *group, np []freezer.NotProtected) {
+// targets are the candidates to freeze now: a process whose freeze failed
+// only when its retry is due.
+func (g *group) targets(now time.Time) []ptable.Proc {
+	return slices.DeleteFunc(g.candidates(), func(p ptable.Proc) bool {
+		i := g.failedAt(p.ID)
+		return i >= 0 && now.Before(g.failed[i].next)
+	})
+}
+
+// dueFailed are the processes whose failed freeze is due again.
+func (g *group) dueFailed(now time.Time) []ptable.Proc {
+	return slices.DeleteFunc(g.candidates(), func(p ptable.Proc) bool {
+		i := g.failedAt(p.ID)
+		return i < 0 || now.Before(g.failed[i].next)
+	})
+}
+
+// fresh are the candidates whose freeze never failed: only they re-arm a
+// closed group.
+func (g *group) fresh() []ptable.Proc {
+	return slices.DeleteFunc(g.candidates(), func(p ptable.Proc) bool { return g.failedAt(p.ID) >= 0 })
+}
+
+// freeze freezes procs for g and books the outcome: frozen ones leave the
+// failed list, failed ones (WhyError) get their next retry, elevated ones
+// are remembered. allFailed: something failed and nothing was frozen.
+func (m *Manager) freeze(g *group, procs []ptable.Proc, now time.Time) (frozen []sysapi.ProcID, allFailed bool) {
+	if len(procs) == 0 {
+		return nil, false
+	}
+	frozen, np := m.d.Freezer.Freeze(g.cfg.ID, procs)
+	for _, id := range frozen {
+		if i := g.failedAt(id); i >= 0 {
+			g.failed = slices.Delete(g.failed, i, i+1)
+		}
+	}
+	failed := 0
 	for _, n := range np {
 		switch n.Why {
 		case freezer.WhyElevated:
 			g.elevated[n.ID] = true
 		case freezer.WhyError:
-			if !slices.ContainsFunc(g.failed, func(id sysapi.ProcID) bool { return sameID(id, n.ID) }) {
-				g.failed = append(g.failed, n.ID)
-				m.d.Logf("protect: group %q: a process could not be frozen", g.cfg.ID)
+			failed++
+			i := g.failedAt(n.ID)
+			if i < 0 {
+				m.d.Logf("protect: group %q: a process could not be frozen; trying again", g.cfg.ID)
+				g.failed = append(g.failed, failedFreeze{id: n.ID})
+				i = len(g.failed) - 1
 			}
+			f := &g.failed[i]
+			f.tries++
+			f.next = now.Add(freezeRetry(f.tries))
 		}
 	}
+	return frozen, failed > 0 && len(frozen) == 0
 }
 
 func (m *Manager) anyNotOK() bool {
@@ -877,9 +955,17 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 	for _, a := range acts {
 		switch a.Kind {
 		case fsm.Freeze:
-			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.targets())
-			m.noteNotProtected(g, np)
-			if names := g.runningNames(m.cat); len(names) > 0 {
+			_, allFailed := m.freeze(g, g.targets(now), now)
+			names := g.runningNames(m.cat)
+			switch {
+			case len(names) == 0:
+			case allFailed:
+				// Nothing could be frozen: say so, once per episode (T9-7).
+				if !g.failNoted {
+					g.failNoted = true
+					m.d.Record(history.Event{At: now, Kind: history.KindFreezeFailed, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
+				}
+			default:
 				m.d.Record(history.Event{At: now, Kind: history.KindFrozen, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
 			}
 		case fsm.Resume:
@@ -898,7 +984,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 		}
 	}
 	if st := g.fsm.View().State; st != fsm.StateSuspect && st != fsm.StateClosed {
-		g.failed = nil // the episode is over: a new one tries again
+		g.failed, g.failNoted = nil, false // the episode is over
 	}
 }
 
@@ -1501,7 +1587,7 @@ func (m *Manager) appStatus(g *group, st fsm.State, procs []ptable.Proc) string 
 		return StatusElevated
 	case (st == fsm.StateSuspect || st == fsm.StateClosed) &&
 		slices.ContainsFunc(procs, func(p ptable.Proc) bool {
-			return slices.ContainsFunc(g.failed, func(id sysapi.ProcID) bool { return sameID(id, p.ID) })
+			return g.failedAt(p.ID) >= 0
 		}):
 		return StatusFreezeFailed
 	case st == fsm.StateSuspect:

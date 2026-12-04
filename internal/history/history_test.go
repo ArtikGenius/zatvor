@@ -204,3 +204,16 @@ func TestConcurrentAdd(t *testing.T) {
 		t.Fatalf("%d events", n)
 	}
 }
+
+// A freeze that failed is announced as failed, never as a pause.
+func TestFreezeFailedNotice(t *testing.T) {
+	var n Notifier
+	got := n.Decide(Event{Kind: KindFreezeFailed, Apps: []string{"Claude"}}, t0)
+	if got == nil || got.Kind != NoticeFreezeFailed || !strings.Contains(got.Text["en"], "Could not pause") ||
+		!strings.Contains(got.Text["ru"], "Не удалось") || !strings.Contains(got.Text["en"], "Claude") {
+		t.Fatalf("notice %+v", got)
+	}
+	if n.Decide(Event{Kind: KindFreezeFailed}, t0) != nil {
+		t.Fatal("a failed freeze without apps was announced")
+	}
+}

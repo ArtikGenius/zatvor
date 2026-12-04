@@ -2,6 +2,7 @@ package protect
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -294,28 +295,70 @@ func TestAdoptRetriedAfterFailedSnapshot(t *testing.T) {
 	}
 }
 
-// TestSuspendFailureNotLooped (T9-6.3): a process the freezer cannot
-// suspend (not access denied) is shown as not frozen; the group does not
-// freeze, note and close again every minute for it.
-func TestSuspendFailureNotLooped(t *testing.T) {
+// TestFreezeRetriedAfterJournalWriteFailure (T9-7): a freeze that failed
+// because the journal could not be written is tried again at the next
+// scan, so the app is frozen as soon as the write works.
+func TestFreezeRetriedAfterJournalWriteFailure(t *testing.T) {
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
+	jpath := filepath.Join(h.dir, "freezes.json")
+	// A non-empty folder holds the journal's name: every write fails.
+	if err := os.MkdirAll(filepath.Join(jpath, "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	if a := h.group("claude").Apps; h.ctl.get(h.ctl.suspends, 100) != 0 || a[0].Status != StatusFreezeFailed {
+		t.Fatalf("setup: suspends %d apps %+v", h.ctl.get(h.ctl.suspends, 100), a)
+	}
+	if err := os.RemoveAll(jpath); err != nil {
+		t.Fatal(err)
+	}
+	h.run(time.Second)
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 1 {
+		t.Fatalf("suspends %d within 1 s of the journal coming back, want 1", n)
+	}
+	if a := h.group("claude").Apps; a[0].Status != StatusFrozen {
+		t.Fatalf("apps %+v, want frozen", a)
+	}
+	if ff, fr := h.history("freeze_failed"), h.history("frozen"); len(ff) != 1 || len(fr) != 0 {
+		t.Fatalf("history: %d freeze_failed, %d frozen; want one freeze_failed", len(ff), len(fr))
+	}
+}
+
+// TestPersistentFreezeFailureBacksOff (T9-7): a suspend that keeps failing
+// is tried again with backoff (next scan, 1 s, 2 s, then at most every
+// 5 s) while the group is not ok; it is announced once, as failed, and the
+// group does not loop through freeze and close.
+func TestPersistentFreezeFailureBacksOff(t *testing.T) {
 	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
 	h.ctl.failSuspend = map[int]error{100: errors.New("suspend failed")}
 	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })
 	h.tbl.set(proc(100, claudeExe))
 	h.start()
-	h.run(scanFast)
-	if a := h.group("claude").Apps; len(a) != 1 || a[0].Status != StatusFreezeFailed {
-		t.Fatalf("apps %+v, want freeze_failed", a)
+	h.run(10 * time.Second)
+	// t = 0, 0.25, 1.25, 3.25, 7.25
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 5 {
+		t.Fatalf("%d attempts in the first 10 s, want 5", n)
 	}
-	h.run(5 * time.Minute)
-	if n := h.ctl.get(h.ctl.suspends, 100); n != 1 {
-		t.Fatalf("suspend tried %d times in one episode, want 1", n)
+	h.run(290 * time.Second)
+	if n := h.ctl.get(h.ctl.suspends, 100); n < 58 || n > 64 {
+		t.Fatalf("%d attempts in 5 min, want about 63 (every 5 s after the first ones)", n)
 	}
-	if fr := h.history("frozen"); len(fr) != 1 {
-		t.Fatalf("frozen history %d events, want 1", len(fr))
+	if g := h.group("claude"); g.State != fsm.StateClosed || g.Apps[0].Status != StatusFreezeFailed {
+		t.Fatalf("group %+v, want closed with the app shown as freeze_failed", g)
 	}
-	if a := h.group("claude").Apps; a[0].Status != StatusFreezeFailed {
-		t.Fatalf("apps %+v after 5 min, want freeze_failed", a)
+	ff, fr, cl := h.history("freeze_failed"), h.history("frozen"), h.history("closed")
+	if len(ff) != 1 || len(fr) != 0 || len(cl) != 0 {
+		t.Fatalf("history: %d freeze_failed, %d frozen, %d closed; want one freeze_failed", len(ff), len(fr), len(cl))
+	}
+	// Once it can be frozen, the retry freezes it and the group owns it again.
+	h.ctl.mu.Lock()
+	delete(h.ctl.failSuspend, 100)
+	h.ctl.mu.Unlock()
+	h.run(5 * time.Second)
+	if g := h.group("claude"); g.State != fsm.StateSuspect || g.Apps[0].Status != StatusFrozen {
+		t.Fatalf("after the suspend works: %+v, want frozen", g)
 	}
 }
 
@@ -342,5 +385,19 @@ func TestConfigureKeepsDNSConfigVerdict(t *testing.T) {
 	h.m.mu.Unlock()
 	if dns != "bad" {
 		t.Fatalf("after Configure the DNS verdict is %q, want bad at once", dns)
+	}
+}
+
+func TestFreezeRetrySchedule(t *testing.T) {
+	want := []time.Duration{0, 0, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second}
+	for tries, w := range want {
+		if got := freezeRetry(tries); got != w {
+			t.Errorf("freezeRetry(%d) = %v, want %v", tries, got, w)
+		}
+	}
+	for _, tries := range []int{40, 64, 65, 1 << 20} {
+		if got := freezeRetry(tries); got != freezeRetryMax {
+			t.Errorf("freezeRetry(%d) = %v, want the cap", tries, got)
+		}
 	}
 }

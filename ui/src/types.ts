@@ -134,7 +134,7 @@ export interface Traffic {
 
 /** The daemon's "notify" event (internal/history Notice): a notification to show. */
 export interface Notice {
-  kind: "blink" | "paused" | "closed" | "leak" | "failover";
+  kind: "blink" | "paused" | "freeze_failed" | "closed" | "leak" | "failover";
   /** Quiet: no sound and no focus steal. */
   quiet: boolean;
   text: { ru: string; en: string };
