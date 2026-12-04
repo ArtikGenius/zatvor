@@ -39,7 +39,9 @@ func TestWebViewDataDirNeverEmpty(t *testing.T) {
 			t.Errorf("env %d: %q, want the LOCALAPPDATA folder", i, got)
 		}
 	}
-	o := ownProcs(`C:\Program Files\Zatvor\zatvord.exe`, func(string) string { return "" }, 77, 88)
+	at := time.Unix(1_700_000_000, 0)
+	o := ownProcs(`C:\Program Files\Zatvor\zatvord.exe`, func(string) string { return "" },
+		sysapi.ProcID{PID: os.Getpid(), Created: at}, sysapi.ProcID{PID: 77, Created: at}, sysapi.ProcID{PID: 88, Created: at})
 	if o.WebViewDataDir == "" || o.InstallDir == "" {
 		t.Fatalf("own %+v has an empty folder", o)
 	}
@@ -50,7 +52,16 @@ func TestWebViewDataDirNeverEmpty(t *testing.T) {
 	if !pids[os.Getpid()] || !pids[77] || !pids[88] || len(pids) != 3 {
 		t.Fatalf("own PIDs %+v, want this daemon, the supervisor and Xray", o.PIDs)
 	}
-	if o := ownProcs("", func(string) string { return "" }, 0, 0); len(o.PIDs) != 1 {
+	for _, id := range o.PIDs {
+		if !id.Created.Equal(at) {
+			t.Fatalf("own PID %+v lost its creation time", id)
+		}
+	}
+	// A supervisor PID that names no older process matches nothing.
+	if s := supervisorProc(os.Getpid(), time.Unix(1, 0)); !s.Created.IsZero() {
+		t.Fatalf("supervisor %+v: not older than the daemon, yet pinned", s)
+	}
+	if o := ownProcs("", func(string) string { return "" }, sysapi.ProcID{PID: os.Getpid()}, sysapi.ProcID{}, sysapi.ProcID{}); len(o.PIDs) != 1 {
 		t.Fatalf("without supervisor and Xray: %+v", o.PIDs)
 	}
 }

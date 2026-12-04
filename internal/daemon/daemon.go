@@ -415,6 +415,9 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 	}
 	fz.SetLogf(d.logf)
 	exe, _ := os.Executable()
+	self := sysapi.ProcID{PID: os.Getpid()}
+	self.Created, _ = ptable.Created(self.PID)
+	sup := supervisorProc(o.SupervisorPID, self.Created)
 	pd := protect.Deps{
 		Settings: func() settings.Protection { return b.settings().Protection },
 		Save: func(p settings.Protection) error {
@@ -425,7 +428,7 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 		Engine:     b.eng,
 		Net:        d.protNetEvents,
 		Clock:      o.Clock,
-		Own:        func() match.Own { return ownProcs(exe, o.Env, o.SupervisorPID, b.eng.XrayPID()) },
+		Own:        func() match.Own { return ownProcs(exe, o.Env, self, sup, b.eng.XrayProc()) },
 		Probe:      protect.Probes{CountryOf: country, Load: loadCountry},
 		Record:     b.record,
 		UserEnv:    protect.UserEnv,
@@ -447,20 +450,36 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 
 // ownProcs is Zatvor's own set (K1, D1): the directory of the running
 // zatvord, our web-view data folder, and the exact processes of this
-// daemon, its supervisor and its Xray (their creation times are filled in
-// from the snapshot they are matched against). The processes "zatvor run"
-// starts are not ours.
-func ownProcs(exe string, env func(string) string, supervisor, xray int) match.Own {
+// daemon, its supervisor and its Xray. Each counts only with the creation
+// time read while it was surely ours (a zero one matches nothing), so a
+// reused PID is never taken for ours. The processes "zatvor run" starts
+// are not ours.
+func ownProcs(exe string, env func(string) string, procs ...sysapi.ProcID) match.Own {
 	o := match.Own{WebViewDataDir: webViewDataDir(env)}
 	if exe != "" {
 		o.InstallDir = filepath.Dir(exe)
 	}
-	for _, pid := range []int{os.Getpid(), supervisor, xray} {
-		if pid > 0 {
-			o.PIDs = append(o.PIDs, sysapi.ProcID{PID: pid})
+	for _, id := range procs {
+		if id.PID > 0 {
+			o.PIDs = append(o.PIDs, id)
 		}
 	}
 	return o
+}
+
+// supervisorProc pins the supervisor's PID to its creation time. The
+// supervisor started this daemon, so it is older: a process under that
+// PID that is not older is another one (the supervisor is gone), and the
+// PID is kept without a creation time, which matches nothing.
+func supervisorProc(pid int, self time.Time) sysapi.ProcID {
+	if pid <= 0 {
+		return sysapi.ProcID{}
+	}
+	c, err := ptable.Created(pid)
+	if err != nil || c.IsZero() || self.IsZero() || !c.Before(self) {
+		return sysapi.ProcID{PID: pid}
+	}
+	return sysapi.ProcID{PID: pid, Created: c}
 }
 
 // webViewDataDir is %LOCALAPPDATA%\dev.zatvor.ui\EBWebView, the folder the

@@ -601,3 +601,29 @@ func TestCloseAllClearsJournal(t *testing.T) {
 		t.Fatalf("CloseAll without a journal = %d, %v", closed, err)
 	}
 }
+
+// A held entry (adopted but not verified alive) stays in the journal and is
+// never acted on: Resume and Close skip it, Frozen leaves it out.
+func TestHoldLeavesEntryAlone(t *testing.T) {
+	pc := newFake()
+	f, path := newFreezer(t, pc)
+	a, b := proc(100, 4), proc(101, 100)
+	f.Freeze("g", []ptable.Proc{a, b})
+	n := len(pc.Calls())
+	f.Hold(a.ID)
+	if got := pids(f.Frozen()["g"]); !slices.Equal(got, []int{101}) {
+		t.Fatalf("Frozen = %v, want the held entry left out", got)
+	}
+	if err := f.Resume("g"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Close("g"); err != nil {
+		t.Fatal(err)
+	}
+	if got := pc.Calls()[n:]; len(got) != 1 || got[0].op != "resume" || got[0].pid != 101 {
+		t.Fatalf("calls after hold %v, want only resume 101", got)
+	}
+	if got := entryPIDs(journal(t, path), "g"); !slices.Equal(got, []int{100}) {
+		t.Fatalf("journal g = %v, want the held 100 kept", got)
+	}
+}

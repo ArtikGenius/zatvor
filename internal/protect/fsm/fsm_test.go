@@ -428,3 +428,18 @@ func TestConfigureKeepsState(t *testing.T) {
 		t.Fatal("the new close timer was not used")
 	}
 }
+
+// A bad verdict's own reason (D5) names the freeze, also when apps start
+// later on the remembered verdict.
+func TestBadVerdictReason(t *testing.T) {
+	g := okGroup(t)
+	in := verdict(5, g.View().Gen, rules.Bad)
+	in.Reason = ReasonDNSConfig
+	if acts := g.Step(in); !has(acts, Freeze) || g.View().Reason != "dns_config" {
+		t.Fatalf("reason %q acts %v", g.View().Reason, acts)
+	}
+	g.Step(Input{Kind: AppsGone, At: at(6)})
+	if acts := g.Step(Input{Kind: AppsRunning, At: at(7)}); !has(acts, Freeze) || g.View().Reason != "dns_config" {
+		t.Fatalf("restart on the remembered verdict: reason %q acts %v", g.View().Reason, acts)
+	}
+}

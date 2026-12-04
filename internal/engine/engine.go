@@ -403,15 +403,16 @@ func (e *Engine) Config() []byte {
 	return slices.Clone(e.sess.cfg)
 }
 
-// XrayPID is the process id of the running Xray, or 0.
-func (e *Engine) XrayPID() int {
+// XrayProc is the running Xray's PID and creation time, or the zero
+// ProcID.
+func (e *Engine) XrayProc() sysapi.ProcID {
 	e.mu.Lock()
 	r := e.lastRunner
 	e.mu.Unlock()
-	if p, ok := r.(interface{ Pid() int }); ok {
-		return p.Pid()
+	if p, ok := r.(interface{ Proc() sysapi.ProcID }); ok {
+		return p.Proc()
 	}
-	return 0
+	return sysapi.ProcID{}
 }
 
 // XrayOutput is the output of the last Xray run (also after it ended)

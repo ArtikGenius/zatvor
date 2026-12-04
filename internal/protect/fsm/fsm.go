@@ -57,7 +57,10 @@ type Input struct {
 	At      time.Time
 	Gen     uint64
 	Verdict rules.Verdict
-	Until   time.Time
+	// Reason is why a Bad verdict is bad, as a reason code (ReasonDNSConfig);
+	// empty is not_allowed.
+	Reason string
+	Until  time.Time
 }
 
 // ActionKind enumerates what the manager must do.
@@ -67,7 +70,7 @@ const (
 	Freeze    ActionKind = iota + 1 // suspend every process of the group
 	Resume                          // resume the group
 	Close                           // terminate the group (never resume first)
-	WantProbe                       // run a fast-cadence probe now
+	WantProbe                       // probe again: at once after an event, on the trouble cadence after an unknown verdict
 	Notify                          // tell the user; Reason says why
 )
 
@@ -99,6 +102,10 @@ const (
 	reasonTrusted       = "trusted"
 	reasonDisabled      = "disabled"
 	reasonRestart       = "restart"
+
+	// ReasonDNSConfig: the exit is allowed, but the running config resolves
+	// the group's services outside the tunnel (D5).
+	ReasonDNSConfig = "dns_config"
 )
 
 // Group is the automaton of one group. The zero value is not usable; use New.
@@ -120,6 +127,7 @@ type Group struct {
 	// arrives. unknowns counts consecutive unknown verdicts of this generation.
 	hasVerdict bool
 	last       rules.Verdict
+	badReason  string // the Reason of the latest Bad verdict
 	verdictAt  time.Time
 	unknowns   int
 
@@ -278,6 +286,7 @@ func (g *Group) Step(in Input) []Action {
 		}
 		g.bumpGen() // a probe started before the loss must not resume the group
 		g.record(rules.Bad, in.At)
+		g.badReason = ""
 		if g.state == StateChecking || g.state == StateOK {
 			return g.freeze(in.At, reason, acts)
 		}
@@ -322,6 +331,13 @@ func (g *Group) freezeReason() string {
 		}
 		return reasonUnknown
 	}
+	return g.badCause()
+}
+
+func (g *Group) badCause() string {
+	if g.badReason != "" {
+		return g.badReason
+	}
 	return reasonNotAllowed
 }
 
@@ -333,6 +349,10 @@ func (g *Group) closeGroup(at time.Time, reason string, acts []Action) []Action 
 
 func (g *Group) onVerdict(in Input, acts []Action) []Action {
 	g.record(in.Verdict, in.At)
+	g.badReason = ""
+	if in.Verdict == rules.Bad {
+		g.badReason = in.Reason
+	}
 	switch g.state {
 	case StateIdle:
 		if in.Verdict != rules.OK {
@@ -347,7 +367,7 @@ func (g *Group) onVerdict(in Input, acts []Action) []Action {
 			}
 		case rules.Bad:
 			if g.state != StateSuspect {
-				return g.freeze(in.At, reasonNotAllowed, acts)
+				return g.freeze(in.At, g.badCause(), acts)
 			}
 		default: // unknown never becomes ok
 			if g.unknowns >= 2 && g.state != StateSuspect {

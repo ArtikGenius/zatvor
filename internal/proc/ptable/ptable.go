@@ -4,6 +4,7 @@ package ptable
 
 import (
 	"errors"
+	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
@@ -25,6 +26,12 @@ type Proc struct {
 type Table interface {
 	Snapshot() ([]Proc, error)
 }
+
+// Created reads the creation time of pid on its own handle (read only). It
+// is how an owner that still holds the process (its parent, or the process
+// itself) pins a PID to the process it means: a later process with the
+// same PID has another creation time.
+func Created(pid int) (time.Time, error) { return created(pid) }
 
 // New returns the table of this OS. Its Snapshot keeps a cache of the
 // per-process details keyed by ProcID, pruned to live entries each time.

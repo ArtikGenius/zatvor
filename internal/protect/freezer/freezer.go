@@ -75,6 +75,7 @@ type Freezer struct {
 	pc      sysapi.ProcessControl
 	path    string
 	entries []Entry // in suspend order
+	held    []sysapi.ProcID
 	now     func() time.Time
 	logf    func(format string, args ...any)
 }
@@ -274,7 +275,7 @@ func (f *Freezer) act(group, what string, do func(sysapi.ProcID) error) (done in
 	changed := false
 	kept := f.entries[:0:0]
 	for _, e := range f.entries {
-		if e.Group != group {
+		if e.Group != group || f.isHeld(e.ID) {
 			kept = append(kept, e)
 			continue
 		}
@@ -323,11 +324,30 @@ func (f *Freezer) Adopt(alive func(sysapi.ProcID) bool) map[string][]sysapi.Proc
 	return byGroup(f.entries)
 }
 
-// Frozen returns the frozen processes per group.
+// Hold leaves the journal entries of ids alone for the rest of this run:
+// they stay in the journal, Resume and Close skip them and Frozen leaves
+// them out. Adopt's caller holds the entries it could not verify alive (a
+// process whose creation time could not be read): nothing is done to them,
+// and the next start looks at them again.
+func (f *Freezer) Hold(ids ...sysapi.ProcID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range ids {
+		if !f.isHeld(id) {
+			f.held = append(f.held, id)
+		}
+	}
+}
+
+func (f *Freezer) isHeld(id sysapi.ProcID) bool {
+	return slices.ContainsFunc(f.held, func(h sysapi.ProcID) bool { return sameProc(h, id) })
+}
+
+// Frozen returns the frozen processes per group (held entries left out).
 func (f *Freezer) Frozen() map[string][]sysapi.ProcID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return byGroup(f.entries)
+	return byGroup(slices.DeleteFunc(slices.Clone(f.entries), func(e Entry) bool { return f.isHeld(e.ID) }))
 }
 
 func byGroup(es []Entry) map[string][]sysapi.ProcID {
