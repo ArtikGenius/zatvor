@@ -1,0 +1,426 @@
+package protect
+
+import (
+	"context"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
+	"github.com/ArtikGenius/zatvor/internal/netwatch"
+	"github.com/ArtikGenius/zatvor/internal/probe"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
+	"github.com/ArtikGenius/zatvor/internal/protect/match"
+	"github.com/ArtikGenius/zatvor/internal/protect/rules"
+	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+var t0 = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+// ---- fake clock ----
+
+type waiter struct {
+	at time.Time
+	ch chan time.Time
+}
+
+type fakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	waiters []waiter
+}
+
+func newClock() *fakeClock { return &fakeClock{now: t0} }
+
+func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+
+func (c *fakeClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- c.now
+		return ch
+	}
+	c.waiters = append(c.waiters, waiter{c.now.Add(d), ch})
+	return ch
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	kept := c.waiters[:0]
+	for _, w := range c.waiters {
+		if !w.at.After(c.now) {
+			w.ch <- c.now
+			continue
+		}
+		kept = append(kept, w)
+	}
+	c.waiters = kept
+}
+
+// ---- fake process table ----
+
+type fakeTable struct {
+	mu        sync.Mutex
+	procs     []ptable.Proc
+	snapshots int
+}
+
+func (f *fakeTable) Snapshot() ([]ptable.Proc, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshots++
+	return slices.Clone(f.procs), nil
+}
+
+func (f *fakeTable) set(ps ...ptable.Proc) { f.mu.Lock(); f.procs = ps; f.mu.Unlock() }
+func (f *fakeTable) add(p ptable.Proc)     { f.mu.Lock(); f.procs = append(f.procs, p); f.mu.Unlock() }
+func (f *fakeTable) count() int            { f.mu.Lock(); defer f.mu.Unlock(); return f.snapshots }
+
+func proc(pid int, image string) ptable.Proc {
+	return ptable.Proc{ID: sysapi.ProcID{PID: pid, Created: t0.Add(-time.Hour).Add(time.Duration(pid) * time.Millisecond)},
+		PPID: 1, Image: image}
+}
+
+// ---- fake process control (never touches a process) ----
+
+type fakeControl struct {
+	mu                        sync.Mutex
+	suspends, resumes, closes map[int]int
+	calls                     []string
+}
+
+func newControl() *fakeControl {
+	return &fakeControl{suspends: map[int]int{}, resumes: map[int]int{}, closes: map[int]int{}}
+}
+
+func (c *fakeControl) Suspend(id sysapi.ProcID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.suspends[id.PID]++
+	c.calls = append(c.calls, "suspend")
+	return nil
+}
+
+func (c *fakeControl) Resume(id sysapi.ProcID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resumes[id.PID]++
+	c.calls = append(c.calls, "resume")
+	return nil
+}
+
+func (c *fakeControl) Terminate(id sysapi.ProcID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closes[id.PID]++
+	c.calls = append(c.calls, "terminate")
+	return nil
+}
+
+func (c *fakeControl) get(m map[int]int, pid int) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return m[pid]
+}
+
+// ---- fake engine ----
+
+type fakeEngine struct {
+	mu  sync.Mutex
+	st  engine.State
+	cfg []byte
+}
+
+func (e *fakeEngine) State() engine.State { e.mu.Lock(); defer e.mu.Unlock(); return e.st }
+func (e *fakeEngine) Config() []byte      { e.mu.Lock(); defer e.mu.Unlock(); return e.cfg }
+func (e *fakeEngine) XrayPID() int        { return 0 }
+func (e *fakeEngine) set(f func(*engine.State)) {
+	e.mu.Lock()
+	f(&e.st)
+	e.mu.Unlock()
+}
+
+func connected(profile, ip, country string) engine.State {
+	return engine.State{Phase: engine.Connected, Profile: profile, Country: country,
+		Check: engine.CheckResult{Status: engine.OK, IPv4: ip, At: t0}}
+}
+
+// ---- fake probes ----
+
+var (
+	nlIP   = netip.MustParseAddr("203.0.113.10") // allowed: NL
+	homeIP = netip.MustParseAddr("198.51.100.7") // home: RU
+)
+
+type fakeProbes struct {
+	mu      sync.Mutex
+	ip4     map[PathKind]netip.Addr // per path kind; missing: no answers
+	trace   map[string]probe.TraceResult
+	paths   []PathSpec
+	gate    chan struct{} // when set, IP waits for a value
+	ipCalls int
+	proxy   string
+}
+
+func newProbes() *fakeProbes {
+	return &fakeProbes{ip4: map[PathKind]netip.Addr{PathSystem: nlIP, PathEnv: nlIP, PathDirect: nlIP}, trace: map[string]probe.TraceResult{}}
+}
+
+func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64) probe.Result {
+	f.mu.Lock()
+	gate := f.gate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return probe.Result{Gen: gen, Status: probe.StatusUnknown}
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ipCalls++
+	f.paths = append(f.paths, p)
+	if family == 6 {
+		return probe.Result{Gen: gen, Status: probe.StatusNone}
+	}
+	a, ok := f.ip4[p.Kind]
+	if !ok {
+		return probe.Result{Gen: gen, Status: probe.StatusUnknown}
+	}
+	return probe.Result{Gen: gen, Status: probe.StatusOK, Answers: []rules.Answer{{Service: "a", Addr: a}, {Service: "b", Addr: a}, {Service: "c", Addr: a}}}
+}
+
+func (f *fakeProbes) Trace(_ context.Context, p PathSpec, host string, gen uint64) probe.TraceResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r, ok := f.trace[host]; ok {
+		r.Gen = gen
+		return r
+	}
+	a := f.ip4[p.Kind]
+	return probe.TraceResult{Gen: gen, IP: a, Loc: countryOf(a), Status: probe.StatusOK}
+}
+
+func (f *fakeProbes) Resolver(context.Context, uint64) probe.DNSResult {
+	return probe.DNSResult{Status: probe.StatusUnknown}
+}
+func (f *fakeProbes) TimeZone() string               { return "NL" }
+func (f *fakeProbes) Country(a netip.Addr) string    { return countryOf(a) }
+func (f *fakeProbes) SystemProxyURL() string         { f.mu.Lock(); defer f.mu.Unlock(); return f.proxy }
+func (f *fakeProbes) setIP(k PathKind, a netip.Addr) { f.mu.Lock(); f.ip4[k] = a; f.mu.Unlock() }
+func (f *fakeProbes) usedPaths() []PathSpec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.paths)
+}
+
+func countryOf(a netip.Addr) string {
+	switch a {
+	case nlIP:
+		return "NL"
+	case homeIP:
+		return "RU"
+	}
+	return ""
+}
+
+// ---- harness ----
+
+const claudeExe = `C:\Apps\Claude\claude.exe`
+const cursorExe = `C:\Apps\Cursor\Cursor.exe`
+
+func nlRule() settings.Rule { return settings.Rule{Countries: []string{"NL"}} }
+
+func protOnly(groups ...settings.Group) settings.Protection {
+	return settings.Protection{Enabled: true, Mode: settings.ModeProtectionOnly, CloseAfterSec: 60, Groups: groups}
+}
+
+func pathGroup(id, exe string) settings.Group {
+	return settings.Group{ID: id, Name: id, Apps: []settings.AppRef{{Path: exe}}, Rule: nlRule()}
+}
+
+type harness struct {
+	t       *testing.T
+	m       *Manager
+	clk     *fakeClock
+	tbl     *fakeTable
+	ctl     *fakeControl
+	pr      *fakeProbes
+	eng     *fakeEngine
+	net     chan netwatch.Event
+	saved   []settings.Protection
+	events  []history.Event
+	evMu    sync.Mutex
+	dir     string
+	stop    func()
+	done    chan struct{}
+	pc      sysapi.ProcessControl
+	bypass  map[int]bool
+	gateway string
+	gwErr   error
+	own     match.Own
+}
+
+type hopt func(*harness, *Deps)
+
+func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
+	t.Helper()
+	h := &harness{t: t, clk: newClock(), tbl: &fakeTable{}, ctl: newControl(), pr: newProbes(),
+		eng: &fakeEngine{st: connected("p1", nlIP.String(), "NL")}, net: make(chan netwatch.Event, 8),
+		dir: t.TempDir(), gwErr: netwatch.ErrNoGateway}
+	h.pc = h.ctl
+	cur := p
+	d := Deps{
+		Settings: func() settings.Protection { return cur },
+		Save: func(np settings.Protection) error {
+			h.evMu.Lock()
+			h.saved = append(h.saved, np)
+			h.evMu.Unlock()
+			cur = np
+			return nil
+		},
+		Table:  h.tbl,
+		Engine: h.eng,
+		Net:    h.net,
+		Clock:  h.clk,
+		Own:    func() match.Own { return h.own },
+		Probe:  h.pr,
+		Record: func(e history.Event) { h.evMu.Lock(); h.events = append(h.events, e); h.evMu.Unlock() },
+		Bypass: func(pids []int) map[int]bool {
+			out := map[int]bool{}
+			for _, p := range pids {
+				if h.bypass[p] {
+					out[p] = true
+				}
+			}
+			return out
+		},
+		Gateway:    func() (string, error) { return h.gateway, h.gwErr },
+		Home:       h.dir,
+		UserEnv:    func(string) string { return "" },
+		GiveUpPath: filepath.Join(h.dir, "giveup.json"),
+		ExitsPath:  filepath.Join(h.dir, "exits.json"),
+	}
+	for _, o := range opts {
+		o(h, &d)
+	}
+	if d.Freezer == nil {
+		fz, err := freezer.New(h.pc, filepath.Join(h.dir, "freezes.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Freezer = fz
+	}
+	h.m = New(d)
+	return h
+}
+
+func (h *harness) start() *harness {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.done = make(chan struct{})
+	go func() { defer close(h.done); h.m.Run(ctx) }()
+	h.stop = func() { cancel(); <-h.done }
+	h.t.Cleanup(h.stop)
+	h.settle()
+	return h
+}
+
+// settle waits until the loop is blocked on a timer that is not due, with
+// no probe in flight and nothing queued.
+func (h *harness) settle() {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.idle() {
+			// One more look after a pause catches a wake in progress.
+			time.Sleep(time.Millisecond)
+			if h.idle() {
+				return
+			}
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+	h.t.Fatal("the manager did not settle")
+}
+
+// idle: the loop is blocked on a timer that is not due and nothing is
+// queued; a probe in flight counts unless the test holds probes at a gate.
+func (h *harness) idle() bool {
+	h.pr.mu.Lock()
+	gated := h.pr.gate != nil
+	h.pr.mu.Unlock()
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	return h.m.started && h.m.blocked && h.m.armedAt.After(h.clk.Now()) && (gated || h.m.inflight == 0) &&
+		len(h.m.results) == 0 && len(h.m.kick) == 0 && len(h.net) == 0
+}
+
+// waitRounds waits (real time) until n probe results were processed.
+func (h *harness) waitRounds(n int) {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		h.m.mu.Lock()
+		r := h.m.rounds
+		h.m.mu.Unlock()
+		if r >= n {
+			return
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+	h.t.Fatalf("only %d probe rounds, want %d", h.m.rounds, n)
+}
+
+func (h *harness) setGate(g chan struct{}) { h.pr.mu.Lock(); h.pr.gate = g; h.pr.mu.Unlock() }
+
+func (m *Manager) groupGen(id string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.find(id).fsm.View().Gen
+}
+
+// run advances the fake clock by d in small steps, settling after each.
+func (h *harness) run(d time.Duration) {
+	h.t.Helper()
+	const step = 250 * time.Millisecond
+	for d > 0 {
+		s := min(step, d)
+		h.clk.Advance(s)
+		h.settle()
+		d -= s
+	}
+}
+
+func (h *harness) group(id string) GroupView {
+	h.t.Helper()
+	for _, g := range h.m.View().Groups {
+		if g.ID == id {
+			return g
+		}
+	}
+	h.t.Fatalf("no group %q in the view", id)
+	return GroupView{}
+}
+
+func (h *harness) history(kind string) []history.Event {
+	h.evMu.Lock()
+	defer h.evMu.Unlock()
+	var out []history.Event
+	for _, e := range h.events {
+		if e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}

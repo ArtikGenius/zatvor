@@ -268,7 +268,7 @@ type session struct {
 	prof      profile.Profile
 	in        gen.Input // the profile's own build input (no bootstrap)
 	pg        *assets.ProfileGeo
-	cfg       []byte               // config running now
+	cfg       []byte               // config running now; also written under mu (Config reads it)
 	proxyTags []string             // outbounds that carry tunnel traffic (gen.Report.ProxyOutbounds)
 	dir       string               // its geo set
 	runner    Runner               // the adopted runner (Start succeeded)
@@ -390,6 +390,28 @@ func (e *Engine) newRunner(dir string) Runner {
 	e.lastRunner = r
 	e.mu.Unlock()
 	return r
+}
+
+// Config is the config Xray runs now (it holds secrets: callers only
+// analyse it in memory and never log or return it); nil without a session.
+func (e *Engine) Config() []byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sess == nil || e.sess.cfg == nil {
+		return nil
+	}
+	return slices.Clone(e.sess.cfg)
+}
+
+// XrayPID is the process id of the running Xray, or 0.
+func (e *Engine) XrayPID() int {
+	e.mu.Lock()
+	r := e.lastRunner
+	e.mu.Unlock()
+	if p, ok := r.(interface{ Pid() int }); ok {
+		return p.Pid()
+	}
+	return 0
 }
 
 // XrayOutput is the output of the last Xray run (also after it ended)

@@ -12,7 +12,7 @@ import (
 
 var allKinds = []InputKind{
 	AppsRunning, AppsGone, Verdict, Verdict, Verdict, TunnelDown, NetChange, Sleep, Wake,
-	UserPause, UserResume, CloseNow, Tick, Tick, Disable, Enable, Trusted, Untrusted,
+	UserPause, UserResume, CloseNow, Tick, Tick, Disable, Enable, Trusted, Untrusted, Adopt, Keep,
 }
 
 var allVerdicts = []rules.Verdict{rules.OK, rules.Bad, rules.Unknown}
@@ -78,7 +78,7 @@ func TestEveryStateHasExit(t *testing.T) {
 			if after.State == StateSuspect && before.State != StateSuspect && !has(acts, Freeze) {
 				t.Fatalf("seed %d run %d: suspect without Freeze", seed, run)
 			}
-			if after.CloseAt != nil && (after.State != StateSuspect || g.keepFrozen) {
+			if after.CloseAt != nil && (after.State != StateSuspect || g.keepFrozen || g.keepEp) {
 				t.Fatalf("seed %d run %d: CloseAt outside a closable freeze", seed, run)
 			}
 

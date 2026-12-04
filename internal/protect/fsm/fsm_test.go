@@ -377,3 +377,54 @@ func TestIdleSingleUnknownFreezesOnStart(t *testing.T) {
 		t.Fatalf("%s %q %v", g.View().State, g.View().Reason, acts)
 	}
 }
+
+func TestAdoptFreezesUntilFreshOK(t *testing.T) {
+	g := New(60*time.Second, false)
+	old := g.View().Gen
+	acts := g.Step(Input{Kind: Adopt, At: at(0)})
+	if g.View().State != StateSuspect || !has(acts, Freeze) || g.View().Reason != reasonRestart {
+		t.Fatalf("adopt: state %s reason %s acts %v", g.View().State, g.View().Reason, acts)
+	}
+	if g.View().Gen == old {
+		t.Fatal("adopt must bump the generation")
+	}
+	if acts := g.Step(verdict(1, old, rules.OK)); has(acts, Resume) {
+		t.Fatal("a verdict of the old generation resumed an adopted group")
+	}
+	acts = g.Step(verdict(2, g.View().Gen, rules.OK))
+	if g.View().State != StateOK || !has(acts, Resume) {
+		t.Fatalf("fresh ok: state %s acts %v", g.View().State, acts)
+	}
+}
+
+func TestKeepCancelsCloseForEpisode(t *testing.T) {
+	g := frozenGroup(t, false)
+	if g.View().CloseAt == nil {
+		t.Fatal("setup: no close timer")
+	}
+	g.Step(Input{Kind: Keep, At: at(11)})
+	if g.View().CloseAt != nil {
+		t.Fatal("Keep left the close timer")
+	}
+	if acts := g.Step(Input{Kind: Tick, At: at(200)}); has(acts, Close) {
+		t.Fatal("kept group closed on the timer")
+	}
+	// The episode ends with an ok verdict; the next freeze closes again.
+	g.Step(verdict(201, g.View().Gen, rules.OK))
+	g.Step(verdict(202, g.View().Gen, rules.Bad))
+	if g.View().CloseAt == nil {
+		t.Fatal("Keep outlived its episode")
+	}
+}
+
+func TestConfigureKeepsState(t *testing.T) {
+	g := frozenGroup(t, false)
+	g.Configure(30*time.Second, true)
+	if g.View().State != StateSuspect || g.View().CloseAt != nil {
+		t.Fatalf("configure changed the state or kept the timer: %+v", g.View())
+	}
+	g.Configure(30*time.Second, false)
+	if acts := g.Step(Input{Kind: Tick, At: at(41)}); !has(acts, Close) {
+		t.Fatal("the new close timer was not used")
+	}
+}

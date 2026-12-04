@@ -431,7 +431,10 @@ func (e *Engine) switchGeo(s *session, fetchErr error) (retry, again bool) {
 		cause = errors.New("tunnel check after the switch: " + string(res.Status))
 	} else {
 		s.adopt(r)
-		s.cfg, s.dir, s.bootstrap = cfg, dir, false
+		e.mu.Lock() // Config reads cfg under mu
+		s.cfg = cfg
+		e.mu.Unlock()
+		s.dir, s.bootstrap = dir, false
 		e.setProxyTags(s, rep.ProxyOutbounds)
 		e.update(func(st *State) { st.Check, st.GeoBootstrap = res, false })
 		return false, false

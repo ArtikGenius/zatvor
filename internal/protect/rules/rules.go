@@ -41,8 +41,8 @@ type Observation struct {
 
 // Suggestion is a value the UI may offer to add to a rule.
 type Suggestion struct {
-	Kind  string // "country", "ipv4" or "ipv6"
-	Value string
+	Kind  string `json:"kind"` // "country", "ipv4" or "ipv6"
+	Value string `json:"value"`
 }
 
 // Evaluate checks the answers of one family against r. A rule with nothing set

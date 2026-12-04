@@ -1,0 +1,1498 @@
+// Package protect is app protection (stage 2): the manager that watches the
+// processes of the user's protected groups, checks where their traffic
+// leaves, and freezes, resumes or closes them through the freezer.
+//
+// The decisions are the per-group automaton's (protect/fsm); the manager
+// feeds it inputs (process scans, probe verdicts, tunnel, network and power
+// events, user commands) and executes its actions. One goroutine (Run)
+// owns the schedule; probes run in their own goroutines and report back.
+// Every action on a process goes through the Freezer, so through
+// sysapi.ProcessControl on a verified ProcID (the Recorder in safe mode).
+package protect
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
+	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
+	"github.com/ArtikGenius/zatvor/internal/netwatch"
+	"github.com/ArtikGenius/zatvor/internal/probe"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/protect/catalog"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
+	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
+	"github.com/ArtikGenius/zatvor/internal/protect/match"
+	"github.com/ArtikGenius/zatvor/internal/protect/rules"
+	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+	"github.com/ArtikGenius/zatvor/internal/xrayrun"
+)
+
+// EngineView is what the manager reads of the connection engine.
+type EngineView interface {
+	State() engine.State
+	// Config is the running Xray config (for the DNS analysis, D5); it is
+	// only parsed in memory.
+	Config() []byte
+}
+
+// ExitsFile is the last confirmed exit country per profile (P3), in the
+// data directory.
+const ExitsFile = "exits.json"
+
+// Deps is what the manager works with. Table, Freezer, Clock and Probe are
+// required; every other nil field has the default named on it.
+type Deps struct {
+	// Settings is the protection configuration at start; Save persists a
+	// new one (Configure, Undo).
+	Settings func() settings.Protection
+	Save     func(settings.Protection) error
+	Table    ptable.Table
+	Freezer  *freezer.Freezer
+	// Engine is the tunnel (our mode); nil means it is never up.
+	Engine EngineView
+	// Net is the manager's netwatch channel (P2); nil: no events.
+	Net   <-chan netwatch.Event
+	Clock xrayrun.Clock
+	// Own names Zatvor's own processes (K1). A PID with a zero creation
+	// time is resolved from the snapshot it is used with.
+	Own   func() match.Own
+	Probe ProbeSet
+	// Record adds a history event (the daemon's one Log and Notifier).
+	Record func(history.Event)
+	// Bypass reports which of pids have an established connection that
+	// goes around the proxy (default DefaultBypass).
+	Bypass func(pids []int) map[int]bool
+	// Catalog is the app catalog (default catalog.Load()).
+	Catalog []catalog.App
+	// Gateway reads the default gateway MAC (default netwatch.GatewayMAC).
+	Gateway func() (string, error)
+	// Home is the user's home folder (default os.UserHomeDir); UserEnv
+	// reads the user's environment (default UserEnv). Both only read.
+	Home    string
+	UserEnv func(string) string
+	// GiveUpPath is the supervisor's give-up marker; ExitsPath the exits
+	// file. Empty: not used.
+	GiveUpPath string
+	ExitsPath  string
+	// OnChange is told every new View (the daemon publishes the SSE event;
+	// the API coalesces it). Called with the manager's lock held: it must
+	// not block or call back.
+	OnChange func(View)
+	Logf     func(format string, args ...any)
+}
+
+// group is one protected group.
+type group struct {
+	cfg      settings.Group
+	fsm      *fsm.Group
+	running  bool
+	procs    []ptable.Proc   // of the last scan
+	appProcs [][]ptable.Proc // per app of cfg.Apps
+	elevated map[sysapi.ProcID]bool
+	ev       evidence
+	dns      rules.Verdict // D5 analysis of its services; "" when not analysed
+	verdict  rules.Verdict // the last verdict fed
+	leaking  bool          // a bypass leak was recorded for the current run
+}
+
+// evidence is what the probes of one generation of a group found.
+type evidence struct {
+	gen    uint64
+	ip     map[PathSpec]ipPair
+	traces map[traceKey]probe.TraceResult
+}
+
+type ipPair struct{ v4, v6 probe.Result }
+
+type traceKey struct {
+	path PathSpec
+	host string
+}
+
+// round is one probe round: which probes run, and which groups (with the
+// generation each had when the round STARTED, K14) it is evidence for.
+type round struct {
+	gens        map[string]uint64
+	groupPaths  map[string][]PathSpec
+	groupTraces map[string][]traceKey
+	paths       []PathSpec
+	traces      []traceKey
+	dns         bool
+	seq         uint64
+}
+
+type roundResult struct {
+	round
+	ip       map[PathSpec]ipPair
+	tr       map[traceKey]probe.TraceResult
+	resolver *probe.DNSResult
+	tz       string
+	sysProxy string
+}
+
+// Manager runs protection. Its methods are safe for concurrent use.
+type Manager struct {
+	d   Deps
+	cat map[string]catalog.App
+	ctx context.Context
+
+	mu          sync.Mutex
+	p           settings.Protection
+	prev        *settings.Protection // Undo
+	groups      []*group
+	pausedUntil time.Time
+
+	trusted    bool
+	gatewayMAC string
+
+	eng      engine.State
+	engKnown bool
+	engUp    bool
+	engProf  string
+	cfg      []byte
+	cfgCheck CheckView
+
+	lastProcs []ptable.Proc
+	bypass    map[int]bool
+	sysProxy  string
+
+	checks       Checks
+	netGen       uint64
+	exits        map[string]string
+	giveUp       *GiveUpView
+	giveUpIDs    []sysapi.ProcID
+	snapErrShown bool
+
+	nextScan     time.Time
+	nextProbe    time.Time
+	nextRoute    time.Time
+	nextDNS      time.Time
+	nextBypass   time.Time
+	troubleSince time.Time
+	wantProbe    bool
+	routeDue     bool
+	dnsDue       bool
+	inflight     int
+	seq          uint64
+	rounds       int // results processed (tests)
+
+	results chan roundResult
+	kick    chan struct{}
+
+	lastView View
+	// loop state, read by tests through the lock
+	started bool
+	blocked bool
+	armedAt time.Time
+}
+
+// New returns a manager for d; Run starts it.
+func New(d Deps) *Manager {
+	if d.Catalog == nil {
+		d.Catalog = catalog.Load()
+	}
+	if d.Bypass == nil {
+		d.Bypass = DefaultBypass
+	}
+	if d.Gateway == nil {
+		d.Gateway = netwatch.GatewayMAC
+	}
+	if d.UserEnv == nil {
+		d.UserEnv = UserEnv
+	}
+	if d.Home == "" {
+		d.Home, _ = os.UserHomeDir()
+	}
+	if d.Own == nil {
+		d.Own = func() match.Own { return match.Own{} }
+	}
+	if d.Record == nil {
+		d.Record = func(history.Event) {}
+	}
+	if d.Logf == nil {
+		d.Logf = func(string, ...any) {}
+	}
+	if d.Save == nil {
+		d.Save = func(settings.Protection) error { return nil }
+	}
+	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{},
+		results: make(chan roundResult, 4), kick: make(chan struct{}, 1), routeDue: true, dnsDue: true}
+	for _, a := range d.Catalog {
+		m.cat[a.ID] = a
+	}
+	var p settings.Protection
+	if d.Settings != nil {
+		p = d.Settings()
+	}
+	m.p = normalize(p)
+	now := d.Clock.Now()
+	for _, gc := range m.p.Groups {
+		m.groups = append(m.groups, m.newGroup(gc, now))
+	}
+	m.loadExits()
+	return m
+}
+
+func normalize(p settings.Protection) settings.Protection {
+	if p.Mode == "" {
+		p.Mode = settings.ModeTunnel
+	}
+	if p.CloseAfterSec == 0 {
+		p.CloseAfterSec = settings.DefaultCloseAfterSec
+	}
+	return p
+}
+
+func (m *Manager) closeAfter() time.Duration { return time.Duration(m.p.CloseAfterSec) * time.Second }
+
+// newGroup makes the automaton of a group and brings it to the current
+// global situation (disabled, trusted, paused, tunnel down).
+func (m *Manager) newGroup(gc settings.Group, now time.Time) *group {
+	g := &group{cfg: gc, fsm: fsm.New(m.closeAfter(), m.p.KeepFrozen), elevated: map[sysapi.ProcID]bool{}}
+	if !m.p.Enabled {
+		g.fsm.Step(fsm.Input{Kind: fsm.Disable, At: now})
+	}
+	if m.trusted {
+		g.fsm.Step(fsm.Input{Kind: fsm.Trusted, At: now})
+	}
+	if !m.pausedUntil.IsZero() {
+		g.fsm.Step(fsm.Input{Kind: fsm.UserPause, At: now, Until: m.pausedUntil})
+	}
+	if m.p.Mode == settings.ModeTunnel && m.engKnown && !m.engUp {
+		g.fsm.Step(fsm.Input{Kind: fsm.TunnelDown, At: now})
+	}
+	return g
+}
+
+// ---- the loop ----
+
+// Run runs protection until ctx ends. It adopts the freeze journal of a
+// previous run first: adopted processes stay frozen until a probe of the
+// new generation is ok (K3, K11).
+func (m *Manager) Run(ctx context.Context) {
+	m.mu.Lock()
+	m.ctx = ctx
+	m.begin(m.d.Clock.Now())
+	m.mu.Unlock()
+	net := m.d.Net
+	for {
+		m.mu.Lock()
+		now := m.d.Clock.Now()
+		if m.anyNotOK() && m.nextScan.After(now.Add(scanFast)) {
+			m.nextScan = now.Add(scanFast) // trouble began between scans
+		}
+		if !now.Before(m.nextScan) {
+			m.scan(now)
+		}
+		m.maybeProbe(now)
+		m.publish()
+		wake := m.nextWake(now)
+		timer := m.d.Clock.After(wake.Sub(now))
+		m.armedAt, m.blocked, m.started = wake, true, true
+		m.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer:
+		case <-m.kick:
+		case r := <-m.results:
+			m.mu.Lock()
+			m.onResult(m.d.Clock.Now(), r)
+			m.mu.Unlock()
+		case ev, ok := <-net:
+			if !ok {
+				net = nil
+				break
+			}
+			m.mu.Lock()
+			m.onNet(m.d.Clock.Now(), ev)
+			m.mu.Unlock()
+		}
+		m.mu.Lock()
+		m.blocked = false
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) poke() {
+	select {
+	case m.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) nextWake(now time.Time) time.Time {
+	far := now.Add(scanSlow)
+	ts := []time.Time{m.nextScan}
+	if m.inflight == 0 && len(m.probeNeed()) > 0 {
+		ts = append(ts, m.nextProbe)
+	}
+	w := earliest(far, ts...)
+	if !w.After(now) {
+		w = now.Add(time.Millisecond)
+	}
+	return w
+}
+
+// begin is the start: gateway, give-up marker, the first snapshot, the
+// adoption of the freeze journal, then the first scan.
+func (m *Manager) begin(now time.Time) {
+	m.checkGateway(now)
+	m.loadGiveUp()
+	procs, err := m.d.Table.Snapshot()
+	var alive func(sysapi.ProcID) bool
+	if err == nil {
+		m.lastProcs = procs
+		alive = aliveIn(procs)
+	} else {
+		m.d.Logf("protect: process table: %v", err)
+	}
+	adopted := m.d.Freezer.Adopt(alive)
+	m.applyProcs(now, m.lastProcs)
+	for id := range adopted {
+		g := m.find(id)
+		if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
+			// Protection is not active for it: nothing keeps it frozen.
+			m.resume(g, id, now)
+			continue
+		}
+		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Adopt, At: now}), now)
+	}
+	m.scan(now)
+}
+
+// aliveIn verifies a journal entry against a snapshot: the PID runs with
+// the same creation time. A snapshot entry whose creation time could not
+// be read (zero) cannot be compared; it is kept, since every action
+// re-checks the creation time on the handle it acts through and drops a
+// mismatch as gone.
+func aliveIn(procs []ptable.Proc) func(sysapi.ProcID) bool {
+	return func(id sysapi.ProcID) bool {
+		for _, p := range procs {
+			if p.ID.PID == id.PID {
+				return p.ID.Created.IsZero() || p.ID.Created.Equal(id.Created)
+			}
+		}
+		return false
+	}
+}
+
+func (m *Manager) find(id string) *group {
+	for _, g := range m.groups {
+		if g.cfg.ID == id {
+			return g
+		}
+	}
+	return nil
+}
+
+func (m *Manager) stepAll(now time.Time, in fsm.Input) {
+	in.At = now
+	for _, g := range m.groups {
+		m.do(g, g.fsm.Step(in), now)
+	}
+}
+
+// ---- scanning ----
+
+func (m *Manager) scan(now time.Time) {
+	procs, err := m.d.Table.Snapshot()
+	if err != nil {
+		if !m.snapErrShown {
+			m.d.Logf("protect: process table: %v", err)
+			m.snapErrShown = true
+		}
+		procs = m.lastProcs // keep the last picture; never "all gone"
+	} else {
+		m.snapErrShown = false
+		m.lastProcs = procs
+	}
+	m.applyProcs(now, procs)
+	m.engineInput(now)
+	if !m.pausedUntil.IsZero() && !now.Before(m.pausedUntil) {
+		m.pausedUntil = time.Time{}
+	}
+	m.stepAll(now, fsm.Input{Kind: fsm.Tick})
+	if !now.Before(m.nextBypass) {
+		m.nextBypass = now.Add(bypassEvery)
+		m.checkBypass(now)
+	}
+	m.checkGiveUp()
+	m.nextScan = now.Add(scanEvery(m.anyNotOK()))
+}
+
+// ownFor fills in the creation time of own PIDs from procs.
+func (m *Manager) ownFor(procs []ptable.Proc) match.Own {
+	o := m.d.Own()
+	o.PIDs = slices.Clone(o.PIDs)
+	for i, id := range o.PIDs {
+		if !id.Created.IsZero() {
+			continue
+		}
+		for _, p := range procs {
+			if p.ID.PID == id.PID {
+				o.PIDs[i].Created = p.ID.Created
+				break
+			}
+		}
+	}
+	return o
+}
+
+// applyProcs matches procs to every app of every group (one pseudo-group
+// per app, in settings order, so the union per group is the group's
+// trees), feeds AppsRunning/AppsGone on a change, and freezes the new
+// processes of a frozen group at once (K6).
+func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
+	own := m.ownFor(procs)
+	var exp []settings.Group
+	for gi, g := range m.groups {
+		for ai, a := range g.cfg.Apps {
+			exp = append(exp, settings.Group{ID: appKey(gi, ai), Apps: []settings.AppRef{a}})
+		}
+	}
+	trees := match.Match(procs, exp, m.d.Catalog, own)
+	for gi, g := range m.groups {
+		g.appProcs = make([][]ptable.Proc, len(g.cfg.Apps))
+		g.procs = nil
+		for ai := range g.cfg.Apps {
+			for _, t := range trees[appKey(gi, ai)] {
+				g.appProcs[ai] = append(g.appProcs[ai], t.All...)
+			}
+			g.procs = append(g.procs, g.appProcs[ai]...)
+		}
+		for id := range g.elevated {
+			if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id }) {
+				delete(g.elevated, id)
+			}
+		}
+		for _, p := range g.procs {
+			if p.Elevated {
+				g.elevated[p.ID] = true
+			}
+		}
+		running := len(g.procs) > 0
+		if running != g.running {
+			g.running = running
+			kind := fsm.AppsGone
+			if running {
+				kind = fsm.AppsRunning
+			}
+			m.do(g, g.fsm.Step(fsm.Input{Kind: kind, At: now}), now)
+		}
+		if running && g.fsm.View().State == fsm.StateSuspect {
+			// The automaton emits nothing for a process that starts while the
+			// group is frozen; the freezer skips the ones it froze already.
+			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.procs)
+			m.noteNotProtected(g, np)
+		}
+	}
+}
+
+func appKey(gi, ai int) string { return strconv.Itoa(gi) + "\x00" + strconv.Itoa(ai) }
+
+func (m *Manager) noteNotProtected(g *group, np []freezer.NotProtected) {
+	for _, n := range np {
+		if n.Why == freezer.WhyElevated {
+			g.elevated[n.ID] = true
+		}
+	}
+}
+
+func (m *Manager) anyNotOK() bool {
+	for _, g := range m.groups {
+		switch g.fsm.View().State {
+		case fsm.StateChecking, fsm.StateSuspect, fsm.StateClosed:
+			return true
+		}
+	}
+	return false
+}
+
+// ---- the engine (our tunnel mode) ----
+
+func (m *Manager) engineInput(now time.Time) {
+	st := engine.State{Phase: engine.Disconnected}
+	if m.d.Engine != nil {
+		st = m.d.Engine.State()
+	}
+	m.eng = st
+	up := st.Phase == engine.Connected
+	if up && st.Check.Status == engine.OK && st.Country != "" && st.Profile != "" && m.exits[st.Profile] != st.Country {
+		m.exits[st.Profile] = st.Country
+		m.saveExits()
+	}
+	if m.p.Mode != settings.ModeTunnel {
+		m.engKnown = false
+		m.analyzeConfig(nil, st)
+		return
+	}
+	if !m.engKnown || up != m.engUp {
+		if !up {
+			m.stepAll(now, fsm.Input{Kind: fsm.TunnelDown})
+		} else {
+			m.routeDue, m.wantProbe = true, true // route check at once on connect
+		}
+		m.engKnown, m.engUp = true, up
+	}
+	if up {
+		if m.engProf != "" && st.Profile != m.engProf {
+			// Another profile: no verdict of the old one counts.
+			m.stepAll(now, fsm.Input{Kind: fsm.NetChange})
+			m.routeDue = true
+		}
+		m.engProf = st.Profile
+	}
+	var cfg []byte
+	if m.d.Engine != nil {
+		cfg = m.d.Engine.Config()
+	}
+	m.analyzeConfig(cfg, st)
+}
+
+// analyzeConfig runs the DNS config analysis (D5) when the config changed.
+func (m *Manager) analyzeConfig(cfg []byte, st engine.State) {
+	if bytes.Equal(cfg, m.cfg) && (cfg != nil || m.cfgCheck.Status == "") {
+		return
+	}
+	m.cfg = cfg
+	m.cfgCheck = CheckView{At: m.d.Clock.Now(), Gen: m.netGen}
+	a, ok := parseConfig(cfg)
+	all := rules.Verdict("")
+	for gi, g := range m.groups {
+		if !ok {
+			g.dns = ""
+			continue
+		}
+		g.dns = m.groupDNS(a, gi, st)
+		switch {
+		case g.dns == rules.Bad:
+			all = rules.Bad
+		case g.dns == rules.Unknown && all != rules.Bad:
+			all = rules.Unknown
+		case g.dns == rules.OK && all == "":
+			all = rules.OK
+		}
+		if g.dns == rules.Bad && g.running {
+			m.d.Record(history.Event{Kind: history.KindLeak, Group: g.name(), Apps: g.runningNames(m.cat), Reason: "dns_config"})
+		}
+	}
+	m.cfgCheck.Status = string(all)
+	if ok {
+		m.routeDue, m.wantProbe = true, true // routing changed: route check at once
+	}
+}
+
+// groupDNS analyses the services of a group's catalog apps, through the
+// inbound each app uses (system proxy: mixed; env apps: dev tools).
+func (m *Manager) groupDNS(a *dnsAnalysis, gi int, st engine.State) rules.Verdict {
+	g := m.groups[gi]
+	byInbound := map[string][]string{}
+	for _, ref := range g.cfg.Apps {
+		app, ok := m.cat[ref.Catalog]
+		if !ok || len(app.Services) == 0 {
+			continue
+		}
+		port := st.Ports.Mixed
+		if app.Proxy == "env" {
+			port = st.Ports.DevTools
+		}
+		tag := a.inboundTag(port)
+		byInbound[tag] = append(byInbound[tag], app.Services...)
+	}
+	if len(byInbound) == 0 {
+		return ""
+	}
+	out := rules.OK
+	for tag, doms := range byInbound {
+		v, _ := a.analyze(tag, doms)
+		out = worse(out, v)
+	}
+	return out
+}
+
+func worse(a, b rules.Verdict) rules.Verdict {
+	rank := func(v rules.Verdict) int {
+		switch v {
+		case rules.Bad:
+			return 2
+		case rules.Unknown:
+			return 1
+		}
+		return 0
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}
+
+// ---- network and power events ----
+
+func (m *Manager) onNet(now time.Time, ev netwatch.Event) {
+	m.netGen++
+	switch ev.Kind {
+	case netwatch.KindSleep:
+		m.stepAll(now, fsm.Input{Kind: fsm.Sleep})
+		return
+	case netwatch.KindWake:
+		m.stepAll(now, fsm.Input{Kind: fsm.Wake})
+	default:
+		m.stepAll(now, fsm.Input{Kind: fsm.NetChange})
+	}
+	m.checkGateway(now)
+	m.routeDue, m.dnsDue, m.wantProbe = true, true, true
+	m.nextScan = now
+}
+
+// checkGateway decides trust from the gateway MAC. A MAC that cannot be
+// read (netwatch.ErrNoGateway, e.g. another VPN holds the default route)
+// is unknown: never trusted, and never a network change of its own.
+func (m *Manager) checkGateway(now time.Time) {
+	mac, err := m.d.Gateway()
+	if err != nil {
+		mac = ""
+	}
+	m.gatewayMAC = mac
+	trusted := mac != "" && m.isTrusted(mac)
+	if trusted == m.trusted {
+		return
+	}
+	m.trusted = trusted
+	kind := fsm.Untrusted
+	if trusted {
+		kind = fsm.Trusted
+	}
+	m.stepAll(now, fsm.Input{Kind: kind})
+}
+
+func (m *Manager) isTrusted(mac string) bool {
+	for _, t := range m.p.Trusted {
+		if strings.EqualFold(strings.ReplaceAll(t.MAC, "-", ":"), strings.ReplaceAll(mac, "-", ":")) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- bypass (D4) ----
+
+// systemProxyMode: our tunnel mode, or protection-only behind a loopback
+// system proxy.
+func (m *Manager) systemProxyMode() bool {
+	return m.p.Mode == settings.ModeTunnel || isLoopbackProxy(m.sysProxy)
+}
+
+func (m *Manager) checkBypass(now time.Time) {
+	m.bypass = nil
+	if !m.p.Enabled || !m.systemProxyMode() {
+		return
+	}
+	var pids []int
+	for _, g := range m.groups {
+		for _, p := range g.procs {
+			pids = append(pids, p.ID.PID)
+		}
+	}
+	if len(pids) == 0 {
+		return
+	}
+	m.bypass = m.d.Bypass(pids)
+	for _, g := range m.groups {
+		leak := slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return m.bypass[p.ID.PID] })
+		if leak && !g.leaking {
+			m.d.Record(history.Event{At: now, Kind: history.KindLeak, Group: g.name(), Apps: g.runningNames(m.cat), Reason: "bypass"})
+		}
+		g.leaking = leak
+	}
+}
+
+// ---- give-up marker ----
+
+// loadGiveUp shows the supervisor's give-up marker. It is removed once
+// nothing it names is still frozen (the processes were adopted and then
+// resumed or closed, or they are gone): protection has resolved what the
+// supervisor left behind, and the warning would only mislead.
+func (m *Manager) loadGiveUp() {
+	if m.d.GiveUpPath == "" {
+		return
+	}
+	mk, err := freezer.LoadGiveUp(m.d.GiveUpPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			m.d.Logf("protect: the give-up marker cannot be read")
+		}
+		return
+	}
+	var ids []sysapi.ProcID
+	for _, l := range mk.Groups {
+		ids = append(ids, l...)
+	}
+	m.giveUp, m.giveUpIDs = &GiveUpView{At: mk.At, Apps: len(ids)}, ids
+}
+
+func (m *Manager) checkGiveUp() {
+	if m.giveUp == nil {
+		return
+	}
+	for _, ids := range m.d.Freezer.Frozen() {
+		for _, id := range ids {
+			if slices.ContainsFunc(m.giveUpIDs, func(x sysapi.ProcID) bool { return x.PID == id.PID && x.Created.Equal(id.Created) }) {
+				return
+			}
+		}
+	}
+	if err := os.Remove(m.d.GiveUpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		m.d.Logf("protect: cannot remove the give-up marker")
+		return
+	}
+	m.giveUp, m.giveUpIDs = nil, nil
+}
+
+// ---- actions ----
+
+func (g *group) name() string {
+	if g.cfg.Name != "" {
+		return g.cfg.Name
+	}
+	return g.cfg.ID
+}
+
+// runningNames are the names of the group's apps that have processes.
+func (g *group) runningNames(cat map[string]catalog.App) []string {
+	var out []string
+	for ai, ref := range g.cfg.Apps {
+		if ai < len(g.appProcs) && len(g.appProcs[ai]) > 0 {
+			out = append(out, appName(ref, cat))
+		}
+	}
+	return out
+}
+
+func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
+	for _, a := range acts {
+		switch a.Kind {
+		case fsm.Freeze:
+			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.procs)
+			m.noteNotProtected(g, np)
+			if names := g.runningNames(m.cat); len(names) > 0 {
+				m.d.Record(history.Event{At: now, Kind: history.KindFrozen, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
+			}
+		case fsm.Resume:
+			m.resume(g, g.cfg.ID, now)
+		case fsm.Close:
+			n, err := m.d.Freezer.Close(g.cfg.ID)
+			if err != nil {
+				m.d.Logf("protect: close group: %v", err)
+			}
+			if names := g.runningNames(m.cat); n > 0 && len(names) > 0 {
+				m.d.Record(history.Event{At: now, Kind: history.KindClosed, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
+			}
+		case fsm.WantProbe:
+			m.wantProbe = true
+		}
+	}
+}
+
+// resume resumes what the freezer froze for group id (only journaled,
+// verified ProcIDs).
+func (m *Manager) resume(g *group, id string, now time.Time) {
+	had := len(m.d.Freezer.Frozen()[id]) > 0
+	if err := m.d.Freezer.Resume(id); err != nil {
+		m.d.Logf("protect: resume group: %v", err)
+	}
+	if had {
+		ev := history.Event{At: now, Kind: history.KindResumed, Group: id}
+		if g != nil {
+			ev.Group, ev.Apps = g.name(), g.runningNames(m.cat)
+		}
+		m.d.Record(ev)
+	}
+}
+
+// ---- probes ----
+
+// probeNeed are the groups that need evidence: running and not off or
+// paused, or closed (a positive verdict lets their next start run).
+func (m *Manager) probeNeed() []*group {
+	var out []*group
+	for _, g := range m.groups {
+		switch g.fsm.View().State {
+		case fsm.StateChecking, fsm.StateOK, fsm.StateSuspect, fsm.StateClosed:
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func (m *Manager) maybeProbe(now time.Time) {
+	need := m.probeNeed()
+	trouble := m.anyNotOK()
+	switch {
+	case trouble && m.troubleSince.IsZero():
+		m.troubleSince = now
+		m.nextProbe = now // trouble: probe at once
+	case !trouble:
+		m.troubleSince = time.Time{}
+	}
+	if len(need) == 0 || m.inflight > 0 || m.ctx == nil {
+		return
+	}
+	if !m.wantProbe && now.Before(m.nextProbe) {
+		return
+	}
+	m.startRound(now, need)
+}
+
+func (m *Manager) groupPaths(g *group) []PathSpec {
+	var out []PathSpec
+	for _, ref := range g.cfg.Apps {
+		p := appPath(ref, m.cat, m.d.Home, m.d.UserEnv)
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		out = []PathSpec{{Kind: PathSystem}}
+	}
+	return out
+}
+
+func (m *Manager) startRound(now time.Time, need []*group) {
+	routeDue := m.routeDue || !now.Before(m.nextRoute)
+	r := round{gens: map[string]uint64{}, groupPaths: map[string][]PathSpec{}, groupTraces: map[string][]traceKey{}}
+	for _, g := range need {
+		gen := g.fsm.View().Gen
+		r.gens[g.cfg.ID] = gen
+		paths := m.groupPaths(g)
+		r.groupPaths[g.cfg.ID] = paths
+		for _, p := range paths {
+			if !slices.Contains(r.paths, p) {
+				r.paths = append(r.paths, p)
+			}
+		}
+		for ai, ref := range g.cfg.Apps {
+			app, ok := m.cat[ref.Catalog]
+			if !ok {
+				continue
+			}
+			p := appPath(g.cfg.Apps[ai], m.cat, m.d.Home, m.d.UserEnv)
+			for _, host := range app.Services {
+				k := traceKey{p, host}
+				if !slices.Contains(r.groupTraces[g.cfg.ID], k) {
+					r.groupTraces[g.cfg.ID] = append(r.groupTraces[g.cfg.ID], k)
+				}
+				_, have := g.ev.traces[k]
+				if (routeDue || g.ev.gen != gen || !have) && !slices.Contains(r.traces, k) {
+					r.traces = append(r.traces, k)
+				}
+			}
+		}
+	}
+	if routeDue {
+		m.routeDue, m.nextRoute = false, now.Add(routeEvery)
+	}
+	if m.dnsDue || !now.Before(m.nextDNS) {
+		r.dns = true
+		m.dnsDue, m.nextDNS = false, now.Add(dnsEvery)
+	}
+	m.seq++
+	r.seq = m.seq
+	m.inflight++
+	m.wantProbe = false
+	ctx, ps, results := m.ctx, m.d.Probe, m.results
+	go func() {
+		res := runRound(ctx, ps, r)
+		select {
+		case results <- res:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// runRound runs every probe of r in parallel.
+func runRound(ctx context.Context, ps ProbeSet, r round) roundResult {
+	res := roundResult{round: r, ip: map[PathSpec]ipPair{}, tr: map[traceKey]probe.TraceResult{}}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, p := range r.paths {
+		wg.Go(func() {
+			var pair ipPair
+			var w sync.WaitGroup
+			w.Go(func() { pair.v4 = ps.IP(ctx, p, 4, r.seq) })
+			w.Go(func() { pair.v6 = ps.IP(ctx, p, 6, r.seq) })
+			w.Wait()
+			mu.Lock()
+			res.ip[p] = pair
+			mu.Unlock()
+		})
+	}
+	for _, k := range r.traces {
+		wg.Go(func() {
+			t := ps.Trace(ctx, k.path, k.host, r.seq)
+			mu.Lock()
+			res.tr[k] = t
+			mu.Unlock()
+		})
+	}
+	if r.dns {
+		wg.Go(func() {
+			d := ps.Resolver(ctx, r.seq)
+			mu.Lock()
+			res.resolver = &d
+			mu.Unlock()
+		})
+	}
+	wg.Go(func() {
+		tz, sp := ps.TimeZone(), ps.SystemProxyURL()
+		mu.Lock()
+		res.tz, res.sysProxy = tz, sp
+		mu.Unlock()
+	})
+	wg.Wait()
+	return res
+}
+
+func (m *Manager) onResult(now time.Time, res roundResult) {
+	m.inflight--
+	m.rounds++
+	m.sysProxy = res.sysProxy
+	m.updateChecks(now, res)
+	for id, gen := range res.gens {
+		g := m.find(id)
+		if g == nil || g.fsm.View().Gen != gen {
+			continue // a newer generation began after this round started (K14)
+		}
+		if g.ev.gen != gen || g.ev.ip == nil {
+			g.ev = evidence{gen: gen, ip: map[PathSpec]ipPair{}, traces: map[traceKey]probe.TraceResult{}}
+		}
+		for _, p := range res.groupPaths[id] {
+			if pair, ok := res.ip[p]; ok {
+				g.ev.ip[p] = pair
+			}
+		}
+		for _, k := range res.groupTraces[id] {
+			if t, ok := res.tr[k]; ok {
+				g.ev.traces[k] = t
+			}
+		}
+		v, ok := m.verdict(g, res.groupPaths[id], res.groupTraces[id])
+		if !ok {
+			m.wantProbe = true
+			continue
+		}
+		g.verdict = v
+		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: v}), now)
+	}
+	m.nextProbe = now.Add(probeEvery(m.p.Mode, m.anyNotOK(), m.troubleSince, now))
+}
+
+// verdict combines the evidence of g: every path's IPv4 answers, its IPv6
+// answers when there are any (no IPv6 answer at all means no IPv6 traffic
+// can leave either), every route trace (one source, Single), and the DNS
+// config analysis (only a bad one counts, D5). The allow decision is
+// rules.Evaluate's alone (T6-1). ok is false while evidence is missing.
+func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (rules.Verdict, bool) {
+	base := m.observation()
+	v := rules.OK
+	for _, p := range paths {
+		pair, ok := g.ev.ip[p]
+		if !ok {
+			return "", false
+		}
+		o := base
+		o.Family, o.Answers = 4, pair.v4.Answers
+		v = worse(v, rules.Evaluate(g.cfg.Rule, o))
+		if len(pair.v6.Answers) > 0 {
+			o.Family, o.Answers = 6, pair.v6.Answers
+			v = worse(v, rules.Evaluate(g.cfg.Rule, o))
+		}
+	}
+	for _, k := range traces {
+		t, ok := g.ev.traces[k]
+		if !ok {
+			return "", false
+		}
+		if t.Status != probe.StatusOK || !t.IP.IsValid() {
+			v = worse(v, rules.Unknown)
+			continue
+		}
+		o := base
+		o.Family, o.Single = 4, true
+		if !t.IP.Unmap().Is4() {
+			o.Family = 6
+		}
+		o.Answers = []rules.Answer{{Service: k.host, Addr: t.IP}}
+		ip, loc := t.IP.Unmap(), t.Loc
+		o.Country = func(a netip.Addr) string {
+			if a == ip {
+				return loc
+			}
+			return m.d.Probe.Country(a)
+		}
+		v = worse(v, rules.Evaluate(g.cfg.Rule, o))
+	}
+	if g.dns == rules.Bad {
+		v = rules.Bad
+	}
+	if m.p.Mode == settings.ModeTunnel && m.eng.Phase != engine.Connected {
+		v = rules.Bad // our mode: no tunnel, no exit to allow
+	}
+	return v, true
+}
+
+// observation is the tunnel part of every observation.
+func (m *Manager) observation() rules.Observation {
+	o := rules.Observation{Country: m.d.Probe.Country}
+	if m.p.Mode == settings.ModeTunnel && m.eng.Phase == engine.Connected {
+		o.TunnelUp, o.TunnelCountry = true, m.eng.Country
+		for _, s := range []string{m.eng.Check.IPv4, m.eng.Check.IPv6} {
+			if a, err := netip.ParseAddr(s); err == nil {
+				o.TunnelExit = append(o.TunnelExit, a.Unmap())
+			}
+		}
+	}
+	return o
+}
+
+func (m *Manager) updateChecks(now time.Time, res roundResult) {
+	var first *ipPair
+	for _, p := range res.paths {
+		if pair, ok := res.ip[p]; ok && (first == nil || p.Kind == PathSystem) {
+			pp := pair
+			first = &pp
+		}
+	}
+	if first != nil {
+		m.checks.Tunnel = m.ipCheck(first.v4, now)
+		m.checks.IPv6 = m.ipCheck(first.v6, now)
+	}
+	if len(res.tr) > 0 {
+		var tv []TraceView
+		for _, k := range res.traces {
+			t := res.tr[k]
+			v := TraceView{Host: k.host, Path: string(k.path.Kind), Status: string(t.Status), At: now, Gen: m.netGen}
+			if t.IP.IsValid() {
+				v.IP, v.Country = t.IP.String(), t.Loc
+			}
+			tv = append(tv, v)
+		}
+		m.checks.Route = tv
+	}
+	if r := res.resolver; r != nil {
+		c := CheckView{Status: string(r.Status), At: now, Gen: m.netGen}
+		if r.Resolver.IsValid() {
+			c.Value, c.Country = r.Resolver.String(), m.d.Probe.Country(r.Resolver)
+		}
+		m.checks.DNS = c
+	}
+	tz := CheckView{Status: "unknown", Country: res.tz, Value: res.tz, At: now, Gen: m.netGen}
+	if res.tz != "" {
+		tz.Status = "ok"
+	}
+	m.checks.TimeZone = tz
+}
+
+func (m *Manager) ipCheck(r probe.Result, now time.Time) CheckView {
+	c := CheckView{Status: string(r.Status), At: now, Gen: m.netGen}
+	if len(r.Answers) > 0 {
+		a := r.Answers[0].Addr
+		c.Value, c.Country = a.String(), m.d.Probe.Country(a)
+	}
+	return c
+}
+
+// ---- commands ----
+
+// Pause turns protection off for 15 or 60 minutes (D2): frozen apps are
+// resumed and nothing is frozen or closed until it ends. It lives in
+// memory only (P5).
+func (m *Manager) Pause(d time.Duration) error {
+	if d != 15*time.Minute && d != 60*time.Minute {
+		return ErrBadPause
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.d.Clock.Now()
+	m.pausedUntil = now.Add(d)
+	m.stepAll(now, fsm.Input{Kind: fsm.UserPause, Until: m.pausedUntil})
+	m.changed()
+	return nil
+}
+
+// Resume ends a pause early.
+func (m *Manager) Resume() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.d.Clock.Now()
+	m.pausedUntil = time.Time{}
+	m.stepAll(now, fsm.Input{Kind: fsm.UserResume})
+	m.changed()
+}
+
+// CloseNow closes the frozen group with this id at once ("" closes every
+// frozen group). It never resumes first.
+func (m *Manager) CloseNow(id string) error {
+	return m.command(id, fsm.CloseNow)
+}
+
+// Keep keeps the group frozen for this episode: its close timer stops
+// (P6). Nothing is persisted.
+func (m *Manager) Keep(id string) error {
+	if id == "" {
+		return ErrNoGroup
+	}
+	return m.command(id, fsm.Keep)
+}
+
+func (m *Manager) command(id string, kind fsm.InputKind) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.d.Clock.Now()
+	if id == "" {
+		m.stepAll(now, fsm.Input{Kind: kind})
+	} else {
+		g := m.find(id)
+		if g == nil {
+			return ErrNoGroup
+		}
+		m.do(g, g.fsm.Step(fsm.Input{Kind: kind, At: now}), now)
+	}
+	m.changed()
+	return nil
+}
+
+// changed publishes and wakes the loop after a command.
+func (m *Manager) changed() {
+	m.publish()
+	m.poke()
+}
+
+// Configure validates, saves and applies a new configuration; the previous
+// one can be restored with Undo.
+func (m *Manager) Configure(p settings.Protection) error {
+	if err := validate(p, m.d.Catalog); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.d.Save(p); err != nil {
+		return err
+	}
+	prev := m.p
+	m.prev = &prev
+	m.apply(p)
+	return nil
+}
+
+// Undo restores the configuration before the last Configure, once.
+func (m *Manager) Undo() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.prev == nil {
+		return ErrNothingToUndo
+	}
+	p := *m.prev
+	if err := m.d.Save(p); err != nil {
+		return err
+	}
+	m.prev = nil
+	m.apply(p)
+	return nil
+}
+
+func (m *Manager) apply(np settings.Protection) {
+	now := m.d.Clock.Now()
+	old := m.p
+	m.p = normalize(np)
+	byID := map[string]*group{}
+	for _, g := range m.groups {
+		byID[g.cfg.ID] = g
+	}
+	var next []*group
+	for _, gc := range m.p.Groups {
+		g, ok := byID[gc.ID]
+		if !ok {
+			next = append(next, m.newGroup(gc, now))
+			continue
+		}
+		delete(byID, gc.ID)
+		g.fsm.Configure(m.closeAfter(), m.p.KeepFrozen)
+		if !reflect.DeepEqual(g.cfg.Apps, gc.Apps) || !reflect.DeepEqual(g.cfg.Rule, gc.Rule) {
+			g.cfg = gc
+			// New rule or apps: no earlier verdict counts.
+			m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.NetChange, At: now}), now)
+		}
+		g.cfg = gc
+		if old.Enabled != m.p.Enabled {
+			kind := fsm.Disable
+			if m.p.Enabled {
+				kind = fsm.Enable
+			}
+			m.do(g, g.fsm.Step(fsm.Input{Kind: kind, At: now}), now)
+		}
+		next = append(next, g)
+	}
+	for id, g := range byID { // removed groups: no longer protected
+		m.resume(g, id, now)
+	}
+	m.groups = next
+	if old.Mode != m.p.Mode {
+		m.stepAll(now, fsm.Input{Kind: fsm.NetChange})
+		m.engKnown = false
+	}
+	m.checkGateway(now)
+	m.cfg, m.cfgCheck.Status = nil, "" // analyse the services again
+	m.routeDue, m.wantProbe, m.nextScan = true, true, now
+	m.changed()
+}
+
+// ---- reads ----
+
+// View is the current protection state.
+func (m *Manager) View() View {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.view()
+}
+
+func (m *Manager) publish() {
+	v := m.view()
+	if reflect.DeepEqual(v, m.lastView) {
+		return
+	}
+	m.lastView = v
+	if m.d.OnChange != nil {
+		m.d.OnChange(v)
+	}
+}
+
+func (m *Manager) view() View {
+	v := View{Enabled: m.p.Enabled, Mode: m.p.Mode, Trusted: m.trusted, CanUndo: m.prev != nil,
+		Groups: []GroupView{}, Suggestions: []rules.Suggestion{}, Warnings: []string{}, Checks: m.checks}
+	if !m.pausedUntil.IsZero() {
+		t := m.pausedUntil
+		v.PausedUntil = &t
+	}
+	if v.Checks.Route == nil {
+		v.Checks.Route = []TraceView{}
+	} else {
+		v.Checks.Route = slices.Clone(v.Checks.Route)
+	}
+	v.Checks.DNSConfig = m.cfgCheck
+	up := m.p.Mode == settings.ModeTunnel && m.eng.Phase == engine.Connected
+	if m.p.Mode == settings.ModeTunnel {
+		c := m.eng.Check
+		v.Checks.Tunnel = CheckView{Status: string(c.Status), Value: c.IPv4, Country: m.eng.Country, At: c.At, Gen: c.Gen}
+		v.Checks.IPv6 = CheckView{Status: string(c.IPv6Status), Value: c.IPv6, At: c.At, Gen: c.Gen}
+		if !up {
+			v.Checks.Tunnel.Status = string(rules.Bad)
+		}
+	}
+	for _, g := range m.groups {
+		fv := g.fsm.View()
+		gv := GroupView{ID: g.cfg.ID, Name: g.cfg.Name, State: fv.State, Since: fv.Since, CloseAt: fv.CloseAt, Reason: fv.Reason,
+			Kept: fv.State == fsm.StateSuspect && fv.CloseAt == nil && !m.p.KeepFrozen, Apps: []AppView{}}
+		for ai, ref := range g.cfg.Apps {
+			var procs []ptable.Proc
+			if ai < len(g.appProcs) {
+				procs = g.appProcs[ai]
+			}
+			gv.Apps = append(gv.Apps, AppView{ID: appID(ref), Name: appName(ref, m.cat), Procs: len(procs),
+				Status: m.appStatus(g, fv.State, procs)})
+		}
+		v.Groups = append(v.Groups, gv)
+		if up && g.verdict == rules.Bad {
+			v.Suggestions = m.suggest(v.Suggestions, g.cfg.Rule)
+		}
+	}
+	if m.trusted && m.p.Mode == settings.ModeTunnel {
+		v.Warnings = append(v.Warnings, warningTrustedProxyMode)
+	}
+	if exit := m.exitCountry(); exit != "" && v.Checks.DNS.Country != "" && !strings.EqualFold(exit, v.Checks.DNS.Country) {
+		v.Warnings = append(v.Warnings, warningDNSResolver)
+	}
+	if m.giveUp != nil {
+		gu := *m.giveUp
+		v.GiveUp = &gu
+		v.Warnings = append(v.Warnings, warningGiveUp)
+	}
+	if runtime.GOOS == "windows" && m.d.Own().WebViewDataDir == "" {
+		v.Warnings = append(v.Warnings, warningWebViewUnknown)
+	}
+	return v
+}
+
+func (m *Manager) exitCountry() string {
+	if m.p.Mode == settings.ModeTunnel {
+		return m.eng.Country
+	}
+	return m.checks.Tunnel.Country
+}
+
+func (m *Manager) suggest(out []rules.Suggestion, r settings.Rule) []rules.Suggestion {
+	v4, _ := netip.ParseAddr(m.eng.Check.IPv4)
+	v6, _ := netip.ParseAddr(m.eng.Check.IPv6)
+	for _, s := range rules.Suggest(r, v4, v6, m.eng.Country) {
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *Manager) appStatus(g *group, st fsm.State, procs []ptable.Proc) string {
+	switch {
+	case len(procs) == 0 && st == fsm.StateClosed:
+		return StatusClosed
+	case len(procs) == 0:
+		return StatusNotRunning
+	case slices.ContainsFunc(procs, func(p ptable.Proc) bool { return g.elevated[p.ID] || p.Elevated }):
+		return StatusElevated
+	case slices.ContainsFunc(procs, func(p ptable.Proc) bool { return m.bypass[p.ID.PID] }):
+		return StatusBypass
+	case st == fsm.StateSuspect:
+		return StatusFrozen
+	}
+	return StatusRunning
+}
+
+func appID(ref settings.AppRef) string {
+	switch {
+	case ref.Catalog != "":
+		return ref.Catalog
+	case ref.Path != "":
+		return "path:" + ref.Path
+	case ref.Exe != "":
+		return "exe:" + ref.Exe
+	}
+	return "args:" + ref.Args
+}
+
+func appName(ref settings.AppRef, cat map[string]catalog.App) string {
+	if a, ok := cat[ref.Catalog]; ok {
+		return a.Name
+	}
+	n := ref.Path
+	if n == "" {
+		n = ref.Exe
+	}
+	if n != "" {
+		n = strings.ReplaceAll(n, `\`, "/")
+		return n[strings.LastIndexByte(n, '/')+1:]
+	}
+	return ref.Args
+}
+
+// Apps is the catalog with whether each app is installed (its folder or
+// file exists; only stat) and running now.
+func (m *Manager) Apps() []AppInfo {
+	m.mu.Lock()
+	procs := m.lastProcs
+	own := m.ownFor(procs)
+	m.mu.Unlock()
+	out := make([]AppInfo, 0, len(m.d.Catalog))
+	for _, a := range m.d.Catalog {
+		trees := match.Match(procs, []settings.Group{{ID: a.ID, Apps: []settings.AppRef{{Catalog: a.ID}}}}, m.d.Catalog, own)
+		out = append(out, AppInfo{ID: a.ID, Name: a.Name, NameEN: a.NameEN, Category: a.Category,
+			Installed: catalog.Installed(a, os.Getenv), Running: len(trees[a.ID]) > 0})
+	}
+	return out
+}
+
+// Networks is the current gateway MAC and whether it is trusted.
+func (m *Manager) Networks() Networks {
+	mac, err := m.d.Gateway()
+	if err != nil {
+		mac = ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return Networks{GatewayMAC: mac, Trusted: mac != "" && m.isTrusted(mac)}
+}
+
+// ---- failover and exits (D7, P3) ----
+
+// NextProfile picks the failover profile after current: the next one of
+// Failover.Profiles, in order, whose last confirmed exit country every
+// group with protected apps running allows. Off unless Failover.Enabled.
+func (m *Manager) NextProfile(current string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.p.Failover.Enabled {
+		return "", false
+	}
+	for _, id := range m.p.Failover.Profiles {
+		if id == current {
+			continue
+		}
+		if c := m.exits[id]; c != "" && m.allowedEverywhere(c) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// exampleExit stands for an exit address of country c when only the country
+// is known (TEST-NET-1: never a real exit).
+var exampleExit = netip.MustParseAddr("192.0.2.1")
+
+func (m *Manager) allowedEverywhere(c string) bool {
+	for _, g := range m.groups {
+		if !g.running || g.fsm.View().State == fsm.StateOff {
+			continue
+		}
+		o := rules.Observation{Family: 4, Single: true, Answers: []rules.Answer{{Service: "exits", Addr: exampleExit}},
+			TunnelUp: true, TunnelCountry: c, Country: func(netip.Addr) string { return c }}
+		if rules.Evaluate(g.cfg.Rule, o) != rules.OK {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) loadExits() {
+	if m.d.ExitsPath == "" {
+		return
+	}
+	b, err := os.ReadFile(m.d.ExitsPath)
+	if err != nil {
+		return
+	}
+	var doc map[string]string
+	if json.Unmarshal(b, &doc) == nil {
+		for k, v := range doc {
+			m.exits[k] = v
+		}
+	}
+}
+
+func (m *Manager) saveExits() {
+	if m.d.ExitsPath == "" {
+		return
+	}
+	b, _ := json.MarshalIndent(m.exits, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(m.d.ExitsPath), 0o700); err == nil {
+		err = atomicfile.Write(m.d.ExitsPath, b, 0o600)
+		if err == nil {
+			return
+		}
+	}
+	m.d.Logf("protect: cannot save %s", ExitsFile)
+}

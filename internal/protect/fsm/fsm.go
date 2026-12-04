@@ -41,6 +41,13 @@ const (
 	Enable
 	Trusted
 	Untrusted
+	// Adopt: the manager restarted and found processes of this group in
+	// the freeze journal. The group enters suspect (frozen) and needs a
+	// fresh ok verdict like any freeze; the close timer runs (D3).
+	Adopt
+	// Keep: keep this group frozen for the current episode: its close
+	// timer is cancelled until it leaves suspect. Nothing is persisted.
+	Keep
 )
 
 // Input is one event. At is the manager's clock reading. Gen is used by
@@ -91,6 +98,7 @@ const (
 	reasonClosedByUser  = "closed_by_user"
 	reasonTrusted       = "trusted"
 	reasonDisabled      = "disabled"
+	reasonRestart       = "restart"
 )
 
 // Group is the automaton of one group. The zero value is not usable; use New.
@@ -98,6 +106,7 @@ const (
 type Group struct {
 	closeAfter time.Duration
 	keepFrozen bool
+	keepEp     bool // Keep for this episode; cleared when suspect is left
 
 	state  State
 	since  time.Time
@@ -127,7 +136,7 @@ func New(closeAfter time.Duration, keepFrozen bool) *Group {
 // View returns the current snapshot.
 func (g *Group) View() View {
 	v := View{State: g.state, Since: g.since, Reason: g.reason, Gen: g.gen}
-	if g.state == StateSuspect && !g.keepFrozen {
+	if g.state == StateSuspect && !g.keepFrozen && !g.keepEp {
 		c := g.since.Add(g.closeAfter)
 		v.CloseAt = &c
 	}
@@ -135,7 +144,16 @@ func (g *Group) View() View {
 }
 
 func (g *Group) set(s State, at time.Time, reason string) {
+	if s != StateSuspect {
+		g.keepEp = false
+	}
 	g.state, g.since, g.reason = s, at, reason
+}
+
+// Configure changes the close timer and the "keep frozen" setting without
+// touching the state, so a settings change never loses a freeze.
+func (g *Group) Configure(closeAfter time.Duration, keepFrozen bool) {
+	g.closeAfter, g.keepFrozen = closeAfter, keepFrozen
 }
 
 func (g *Group) bumpGen() {
@@ -200,6 +218,21 @@ func (g *Group) Step(in Input) []Action {
 		return g.goOff(in.At, reasonTrusted, acts)
 	case Enable, Untrusted, UserResume:
 		return acts // nothing to do outside off/paused
+	case Adopt:
+		g.running = true
+		if g.state == StateSuspect {
+			return acts
+		}
+		if g.state == StateClosed || g.state == StateIdle || g.state == StateChecking || g.state == StateOK {
+			g.bumpGen() // a verdict from before the restart never resumes it
+			return g.freeze(in.At, reasonRestart, acts)
+		}
+		return acts
+	case Keep:
+		if g.state == StateSuspect {
+			g.keepEp = true
+		}
+		return acts
 	case UserPause:
 		acts = g.unfreeze(acts)
 		g.until = in.Until
@@ -268,7 +301,7 @@ func (g *Group) Step(in Input) []Action {
 		}
 
 	case Tick:
-		if g.state == StateSuspect && !g.keepFrozen && !in.At.Before(g.since.Add(g.closeAfter)) {
+		if g.state == StateSuspect && !g.keepFrozen && !g.keepEp && !in.At.Before(g.since.Add(g.closeAfter)) {
 			return g.closeGroup(in.At, reasonClosedTimeout, acts)
 		}
 	}
