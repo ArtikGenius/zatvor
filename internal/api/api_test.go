@@ -332,6 +332,25 @@ func (f *fakeBackend) KeepProtection(group string) error  { return f.protOp("kee
 func (f *fakeBackend) Apps() []protect.AppInfo {
 	return []protect.AppInfo{{ID: "claude", Name: "Claude", Installed: true}}
 }
+func (f *fakeBackend) RunCheck(group string) protect.RunDecision {
+	_ = f.protOp("runcheck:" + group)
+	if group == "nope" {
+		return protect.RunDecision{Reason: "no_group", Message: "no such protection group"}
+	}
+	return protect.RunDecision{Allowed: true}
+}
+func (f *fakeBackend) StartRun(spec protect.RunSpec) (protect.RunHandle, error) {
+	if err := f.protOp("run:" + spec.Group); err != nil {
+		return protect.RunHandle{}, err
+	}
+	return protect.RunHandle{ID: "abc", Group: "run:abc"}, nil
+}
+func (f *fakeBackend) RunStatus(id string) (protect.RunStatus, error) {
+	if id != "abc" {
+		return protect.RunStatus{}, protect.ErrNoGroup
+	}
+	return protect.RunStatus{ID: id, Done: true, Closed: true}, nil
+}
 func (f *fakeBackend) Networks() protect.Networks {
 	return protect.Networks{GatewayMAC: "aa:bb:cc:dd:ee:ff", Trusted: true}
 }

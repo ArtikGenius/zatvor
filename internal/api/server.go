@@ -136,6 +136,14 @@ type Backend interface {
 	Apps() []protect.AppInfo
 	// Networks is the gateway MAC and whether it is trusted.
 	Networks() protect.Networks
+
+	// RunCheck says whether a command may run protected now ("zatvor
+	// run"); StartRun registers the command the CLI started as an ad-hoc
+	// protection group (protect.CodeRunNotAllowed, protect.CodeBadRun);
+	// RunStatus is the outcome of a run (protect.ErrNoGroup if unknown).
+	RunCheck(group string) protect.RunDecision
+	StartRun(spec protect.RunSpec) (protect.RunHandle, error)
+	RunStatus(id string) (protect.RunStatus, error)
 }
 
 // Discovery is the content of DiscoveryFile.

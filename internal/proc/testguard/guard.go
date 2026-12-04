@@ -150,7 +150,7 @@ func Check(id ProcID) error {
 	c := registry[id.PID]
 	mu.Unlock()
 	if c == nil {
-		return fmt.Errorf("testguard: refusing pid %d: not spawned by this test process", id.PID)
+		return checkWrapped(id)
 	}
 	return verify(id, c.token, c.dir)
 }
@@ -168,13 +168,18 @@ func verify(id ProcID, token, dir string) error {
 	if self := os.Getpid(); info.ppid != self {
 		return fmt.Errorf("testguard: refusing pid %d: parent is %d, not this test process %d", id.PID, info.ppid, self)
 	}
+	return verifyHandshake(token, dir, id.PID)
+}
+
+// verifyHandshake checks the token the child wrote in dir.
+func verifyHandshake(token, dir string, pid int) error {
 	b, err := os.ReadFile(handshakeFile(dir))
 	if err != nil {
-		return fmt.Errorf("testguard: refusing pid %d: handshake: %w", id.PID, err)
+		return fmt.Errorf("testguard: refusing pid %d: handshake: %w", pid, err)
 	}
 	got := strings.TrimSpace(string(b))
 	if token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-		return fmt.Errorf("testguard: refusing pid %d: handshake token does not match", id.PID)
+		return fmt.Errorf("testguard: refusing pid %d: handshake token does not match", pid)
 	}
 	return nil
 }

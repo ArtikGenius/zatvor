@@ -108,6 +108,8 @@ func zatvor(t *testing.T, token string, args ...string) (code int, stdout, stder
 	return code, out.String(), errb.String()
 }
 
+func itoa(n int) string { return fmt.Sprint(n) }
+
 // refusedPort is a loopback port nothing listens on.
 func refusedPort(t *testing.T) int {
 	t.Helper()

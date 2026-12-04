@@ -309,3 +309,47 @@ func asciiEqualFold(a, b string) bool {
 	}
 	return true
 }
+
+// Descendants returns, in snapshot order, the processes of procs that are
+// one of roots (same PID and creation time) or a descendant of one (linked
+// by parent PID with a parent created strictly before the child), minus
+// own processes. It is how an ad-hoc "zatvor run" group follows the tree of
+// the process the CLI registered: a root that is gone drops out, but its
+// children stay reachable while they are themselves roots.
+func Descendants(procs []ptable.Proc, roots []sysapi.ProcID, own Own) []ptable.Proc {
+	byPID := map[int]int{}
+	children := map[int][]int{}
+	for i, p := range procs {
+		byPID[p.ID.PID] = i
+	}
+	for i, p := range procs {
+		if pi, ok := byPID[p.PPID]; ok && pi != i && linked(procs[pi], p) {
+			children[pi] = append(children[pi], i)
+		}
+	}
+	in := make([]bool, len(procs))
+	var stack []int
+	for _, r := range roots {
+		if i, ok := byPID[r.PID]; ok && !r.Created.IsZero() && procs[i].ID.Created.Equal(r.Created) && !in[i] {
+			in[i] = true
+			stack = append(stack, i)
+		}
+	}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, c := range children[n] {
+			if !in[c] {
+				in[c] = true
+				stack = append(stack, c)
+			}
+		}
+	}
+	var out []ptable.Proc
+	for i, p := range procs {
+		if in[i] && !own.IsOwn(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}

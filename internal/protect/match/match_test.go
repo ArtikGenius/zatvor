@@ -232,3 +232,20 @@ func TestOwnRootNeverRootAndFirstGroupWins(t *testing.T) {
 		t.Fatalf("g2 %v", all)
 	}
 }
+
+func TestDescendantsFollowsRootsAndSkipsOwn(t *testing.T) {
+	mk := func(pid, ppid int, sec int64) ptable.Proc {
+		return ptable.Proc{ID: sysapi.ProcID{PID: pid, Created: time.Unix(1000+sec, 0)}, PPID: ppid, Image: `C:\x\p.exe`}
+	}
+	procs := []ptable.Proc{mk(1, 0, 0), mk(2, 1, 1), mk(3, 2, 2), mk(4, 1, 3), mk(5, 3, 4)}
+	own := Own{PIDs: []sysapi.ProcID{procs[4].ID}}
+	got := Descendants(procs, []sysapi.ProcID{procs[1].ID}, own)
+	if len(got) != 2 || got[0].ID.PID != 2 || got[1].ID.PID != 3 {
+		t.Fatalf("got %+v, want pids 2 and 3 (4 is a sibling, 5 is own)", got)
+	}
+	// A reused PID (other creation time) is no root.
+	stale := sysapi.ProcID{PID: 2, Created: time.Unix(5000, 0)}
+	if got := Descendants(procs, []sysapi.ProcID{stale}, Own{}); len(got) != 0 {
+		t.Fatalf("stale root matched: %+v", got)
+	}
+}

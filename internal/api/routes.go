@@ -20,6 +20,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 // API error codes of the API itself; domain errors keep their own codes.
@@ -236,6 +237,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/protection/undo", s.undoProtection)
 	mux.HandleFunc("POST /v1/protection/close", s.closeProtection)
 	mux.HandleFunc("POST /v1/protection/keep", s.keepProtection)
+	mux.HandleFunc("POST /v1/run/check", s.runCheck)
+	mux.HandleFunc("POST /v1/run", s.startRun)
+	mux.HandleFunc("GET /v1/run/{id}", s.runStatus)
 	mux.HandleFunc("GET /v1/apps", s.apps)
 	mux.HandleFunc("GET /v1/networks", s.networks)
 }
@@ -724,6 +728,65 @@ func (s *Server) protectionOp(w http.ResponseWriter, op func() error) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.b.Protection())
+}
+
+// runCheck: POST /v1/run/check {"group"?}: may a command run protected now.
+func (s *Server) runCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Group string `json:"group"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, s.b.RunCheck(req.Group))
+}
+
+// procRef is a process as the CLI names it: PID and creation time.
+type procRef struct {
+	PID     int       `json:"pid"`
+	Created time.Time `json:"created"`
+}
+
+// startRun: POST /v1/run {"group"?, "command", "pid", "created", "cli":
+// {"pid", "created"}}: registers the process the CLI started (suspended on
+// Windows) as an ad-hoc group.
+func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Group   string    `json:"group"`
+		Command string    `json:"command"`
+		PID     int       `json:"pid"`
+		Created time.Time `json:"created"`
+		CLI     procRef   `json:"cli"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if req.PID <= 0 || req.Created.IsZero() || req.CLI.PID <= 0 || req.CLI.Created.IsZero() {
+		writeError(w, badRequest("pid, created and cli (pid, created) are required"))
+		return
+	}
+	h, err := s.b.StartRun(protect.RunSpec{Group: req.Group, Command: req.Command,
+		Root: sysapi.ProcID{PID: req.PID, Created: req.Created}, CLI: sysapi.ProcID{PID: req.CLI.PID, Created: req.CLI.Created}})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h)
+}
+
+// runStatus: GET /v1/run/{id}: whether the run is over and whether the
+// daemon closed it in freeze.
+func (s *Server) runStatus(w http.ResponseWriter, r *http.Request) {
+	st, err := s.b.RunStatus(r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) apps(w http.ResponseWriter, _ *http.Request) {

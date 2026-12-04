@@ -188,3 +188,29 @@ func TestProtectionEventsCoalesced(t *testing.T) {
 		t.Fatal("no protection event")
 	}
 }
+
+func TestRunRoutes(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	if st, body := e.do("POST", "/v1/run/check", `{"group":"nope"}`); st != 200 || !strings.Contains(body, `"allowed":false`) || !strings.Contains(body, "no_group") {
+		t.Fatalf("check = %d %s", st, body)
+	}
+	if st, body := e.do("POST", "/v1/run/check", ``); st != 200 || !strings.Contains(body, `"allowed":true`) {
+		t.Fatalf("check without a body = %d %s", st, body)
+	}
+	good := `{"command":"curl","pid":10,"created":"2026-12-03T10:00:00.123456789Z","cli":{"pid":9,"created":"2026-12-03T09:00:00Z"}}`
+	if st, body := e.do("POST", "/v1/run", good); st != 200 || !strings.Contains(body, `"id":"abc"`) {
+		t.Fatalf("run = %d %s", st, body)
+	}
+	for _, bad := range []string{`{"pid":10}`, `{"pid":0,"created":"2026-12-03T10:00:00Z","cli":{"pid":9,"created":"2026-12-03T09:00:00Z"}}`, `nonsense`} {
+		if st, _ := e.do("POST", "/v1/run", bad); st != 400 {
+			t.Errorf("run %q = %d, want 400", bad, st)
+		}
+	}
+	if st, body := e.do("GET", "/v1/run/abc", ""); st != 200 || !strings.Contains(body, `"closed":true`) {
+		t.Fatalf("status = %d %s", st, body)
+	}
+	if st, _ := e.do("GET", "/v1/run/zzz", ""); st != 404 {
+		t.Fatalf("unknown run = %d, want 404", st)
+	}
+}

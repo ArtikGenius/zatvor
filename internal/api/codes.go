@@ -64,6 +64,7 @@ func Codes() []string {
 		devtools.CodeConflict, devtools.CodeUnsupported, devtools.CodeIO, devtools.CodeChangedByOther,
 
 		protect.CodeBadApp, protect.CodeBadRule, protect.CodeNothingToUndo,
+		protect.CodeRunNotAllowed, protect.CodeBadRun,
 	}
 	slices.Sort(cs)
 	return slices.Compact(cs)

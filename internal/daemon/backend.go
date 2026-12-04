@@ -648,6 +648,27 @@ func (b *backend) KeepProtection(group string) error {
 	return b.protOp(func(m *protect.Manager) error { return m.Keep(group) })
 }
 
+func (b *backend) RunCheck(group string) protect.RunDecision {
+	if b.prot == nil {
+		return protect.RunDecision{Reason: "protection_off", Message: "app protection is unavailable"}
+	}
+	return b.prot.RunCheck(group)
+}
+
+func (b *backend) StartRun(spec protect.RunSpec) (protect.RunHandle, error) {
+	if b.prot == nil {
+		return protect.RunHandle{}, errNoProtection
+	}
+	return b.prot.StartRun(spec)
+}
+
+func (b *backend) RunStatus(id string) (protect.RunStatus, error) {
+	if b.prot == nil {
+		return protect.RunStatus{}, errNoProtection
+	}
+	return b.prot.RunStatus(id)
+}
+
 func (b *backend) Apps() []protect.AppInfo {
 	if b.prot == nil {
 		return nil

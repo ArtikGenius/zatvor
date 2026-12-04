@@ -121,6 +121,8 @@ type group struct {
 	dns       rules.Verdict // D5 analysis of its services; "" when not analysed
 	verdict   rules.Verdict // the last verdict fed
 	leaking   bool          // a bypass leak was recorded for the current run
+	// run is set for an ad-hoc "zatvor run" group (not in settings).
+	run *runState
 }
 
 // evidence is what the probes of one generation of a group found.
@@ -177,6 +179,7 @@ type Manager struct {
 	p           settings.Protection
 	prev        *settings.Protection // Undo
 	groups      []*group
+	runs        map[string]*runRec // outcomes of ad-hoc runs by id
 	pausedUntil time.Time
 
 	trusted    bool
@@ -255,7 +258,7 @@ func New(d Deps) *Manager {
 	if d.Save == nil {
 		d.Save = func(settings.Protection) error { return nil }
 	}
-	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{},
+	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{}, runs: map[string]*runRec{},
 		results: make(chan roundResult, 4), kick: make(chan struct{}, 1), routeDue: true, dnsDue: true}
 	for _, a := range d.Catalog {
 		m.cat[a.ID] = a
@@ -506,6 +509,7 @@ func (m *Manager) scan(now time.Time) {
 		m.checkBypass(now)
 	}
 	m.checkGiveUp()
+	m.pruneRuns(now)
 	m.nextScan = now.Add(scanEvery(m.anyNotOK()))
 }
 
@@ -517,6 +521,9 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 	own := m.d.Own()
 	var exp []settings.Group
 	for gi, g := range m.groups {
+		if g.run != nil {
+			continue // follows its own process tree
+		}
 		for ai, a := range g.cfg.Apps {
 			exp = append(exp, settings.Group{ID: appKey(gi, ai), Apps: []settings.AppRef{a}})
 		}
@@ -525,7 +532,19 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 	for gi, g := range m.groups {
 		g.appProcs = make([][]ptable.Proc, len(g.cfg.Apps))
 		g.procs = nil
+		if g.run != nil {
+			tree := match.Descendants(procs, g.run.members, own)
+			g.appProcs[0], g.procs = tree, tree
+			g.run.members = g.run.members[:0]
+			for _, p := range tree {
+				g.run.members = append(g.run.members, p.ID)
+			}
+			g.run.seen = g.run.seen || len(tree) > 0
+		}
 		for ai := range g.cfg.Apps {
+			if g.run != nil {
+				break
+			}
 			for _, t := range trees[appKey(gi, ai)] {
 				g.appProcs[ai] = append(g.appProcs[ai], t.All...)
 			}
@@ -578,6 +597,7 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 			}
 		}
 	}
+	m.finishRuns(now, procs)
 }
 
 func appKey(gi, ai int) string { return strconv.Itoa(gi) + "\x00" + strconv.Itoa(ai) }
@@ -975,6 +995,9 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 			n, err := m.d.Freezer.Close(g.cfg.ID)
 			if err != nil {
 				m.d.Logf("protect: close group: %v", err)
+			}
+			if g.run != nil && n > 0 {
+				g.run.rec.closed = true // "zatvor run" exits 75
 			}
 			if names := g.runningNames(m.cat); n > 0 && len(names) > 0 {
 				m.d.Record(history.Event{At: now, Kind: history.KindClosed, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
@@ -1432,7 +1455,12 @@ func (m *Manager) apply(np settings.Protection) {
 	old := m.p
 	m.p = normalize(np)
 	byID := map[string]*group{}
+	var runs []*group // ad-hoc runs are not in settings: they stay
 	for _, g := range m.groups {
+		if g.run != nil {
+			runs = append(runs, g)
+			continue
+		}
 		byID[g.cfg.ID] = g
 	}
 	var next []*group
@@ -1461,6 +1489,17 @@ func (m *Manager) apply(np settings.Protection) {
 	}
 	for id, g := range byID { // removed groups: no longer protected
 		m.resume(g, id, now)
+	}
+	for _, g := range runs {
+		g.fsm.Configure(m.closeAfter(), m.p.KeepFrozen)
+		if old.Enabled != m.p.Enabled {
+			kind := fsm.Disable
+			if m.p.Enabled {
+				kind = fsm.Enable
+			}
+			m.do(g, g.fsm.Step(fsm.Input{Kind: kind, At: now}), now)
+		}
+		next = append(next, g)
 	}
 	m.groups = next
 	if old.Mode != m.p.Mode {
