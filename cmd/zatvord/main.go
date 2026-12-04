@@ -270,6 +270,8 @@ func runChild(ctx context.Context, opts daemon.Options, stdin io.Reader, stderr 
 			cancel()
 		}()
 	}
+	// The supervisor is one of our own processes (K1).
+	opts.SupervisorPID = os.Getppid()
 	if err := daemon.Run(ctx, opts); err != nil {
 		fmt.Fprintf(stderr, "zatvord: %v\n", err)
 		return 1

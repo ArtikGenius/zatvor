@@ -29,6 +29,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/ports"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/store"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
@@ -58,7 +59,8 @@ type backend struct {
 	store        *guardedStore // read by Diag only: the redaction needs the full URLs
 	dev          *devtools.Manager
 	fan          *fanout
-	hist         *history.Log // nil when it could not be opened (every method then does nothing)
+	hist         *history.Log     // nil when it could not be opened (every method then does nothing)
+	prot         *protect.Manager // nil when protection is unavailable (the freeze journal cannot be read)
 	notifier     history.Notifier
 	onShow       func()
 	onQuit       func() // asks Run to shut down
@@ -387,6 +389,9 @@ func (b *backend) PutSettings(s settings.Settings) (settings.Settings, error) {
 	if s.LogLevel != "" && !logLevels[s.LogLevel] {
 		return settings.Settings{}, badRequest("logLevel must be one of debug, info, warning, error, none")
 	}
+	// Protection changes only through PUT /v1/protection, which validates
+	// and applies them (and keeps the undo step); here it stays as it is.
+	s.Protection = cur.Protection
 	if err := settings.Save(b.settingsPath, s); err != nil {
 		return settings.Settings{}, err
 	}
@@ -594,6 +599,85 @@ func (b *backend) updateOnStart(ctx context.Context) {
 			b.logf("subscriptions: start update failed (%s)", code)
 		}
 	}
+}
+
+// ---- protection ----
+
+var errNoProtection = &api.Error{Code: api.CodeInternal, Message: "protection is unavailable: the freeze journal cannot be read"}
+
+func (b *backend) Protection() protect.View {
+	if b.prot == nil {
+		p := b.settings().Protection
+		return protect.View{Enabled: p.Enabled, Mode: p.Mode, Groups: []protect.GroupView{}, Warnings: []string{"unavailable"}}
+	}
+	return b.prot.View()
+}
+
+func (b *backend) PutProtection(p settings.Protection) (protect.View, error) {
+	if b.prot == nil {
+		return protect.View{}, errNoProtection
+	}
+	if err := b.prot.Configure(p); err != nil {
+		return protect.View{}, err
+	}
+	return b.prot.View(), nil
+}
+
+func (b *backend) protOp(f func(m *protect.Manager) error) error {
+	if b.prot == nil {
+		return errNoProtection
+	}
+	return f(b.prot)
+}
+
+func (b *backend) PauseProtection(d time.Duration) error {
+	return b.protOp(func(m *protect.Manager) error { return m.Pause(d) })
+}
+
+func (b *backend) ResumeProtection() error {
+	return b.protOp(func(m *protect.Manager) error { m.Resume(); return nil })
+}
+
+func (b *backend) UndoProtection() error { return b.protOp((*protect.Manager).Undo) }
+
+func (b *backend) CloseProtection(group string) error {
+	return b.protOp(func(m *protect.Manager) error { return m.CloseNow(group) })
+}
+
+func (b *backend) KeepProtection(group string) error {
+	return b.protOp(func(m *protect.Manager) error { return m.Keep(group) })
+}
+
+func (b *backend) Apps() []protect.AppInfo {
+	if b.prot == nil {
+		return nil
+	}
+	return b.prot.Apps()
+}
+
+func (b *backend) Networks() protect.Networks {
+	if b.prot == nil {
+		return protect.Networks{}
+	}
+	return b.prot.Networks()
+}
+
+// failover is the engine's Deps.Failover (D7): the manager picks the
+// profile by its last confirmed exit country; it is looked up here.
+func (b *backend) failover() (profile.Profile, bool) {
+	if b.prot == nil {
+		return profile.Profile{}, false
+	}
+	id, ok := b.prot.NextProfile(b.eng.State().Profile)
+	if !ok {
+		return profile.Profile{}, false
+	}
+	for _, p := range b.Profiles() {
+		if p.ID == id && !p.Disabled {
+			return p, true
+		}
+	}
+	return profile.Profile{}, false
 }
 
 // ---- events ----

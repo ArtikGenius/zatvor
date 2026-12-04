@@ -25,6 +25,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/link"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subhdr"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
@@ -67,6 +68,11 @@ type fakeBackend struct {
 	checks     int
 	diagBody   []byte // what Diag writes, also before it fails with err
 	hist       []history.Event
+	prot       protect.View
+	protSet    *settings.Protection
+	paused     time.Duration
+	protCalls  []string
+	protErr    error
 }
 
 func newFake() *fakeBackend {
@@ -295,6 +301,40 @@ func (f *fakeBackend) Stats() history.Stats {
 }
 
 func (f *fakeBackend) setErr(err error) { f.mu.Lock(); f.err = err; f.mu.Unlock() }
+
+func (f *fakeBackend) Protection() protect.View { f.mu.Lock(); defer f.mu.Unlock(); return f.prot }
+
+func (f *fakeBackend) PutProtection(p settings.Protection) (protect.View, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.protSet = &p
+	f.prot.Enabled, f.prot.Mode = p.Enabled, p.Mode
+	return f.prot, nil
+}
+
+func (f *fakeBackend) protOp(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.protCalls = append(f.protCalls, name)
+	return f.protErr
+}
+
+func (f *fakeBackend) PauseProtection(d time.Duration) error {
+	f.mu.Lock()
+	f.paused = d
+	f.mu.Unlock()
+	return f.protOp("pause")
+}
+func (f *fakeBackend) ResumeProtection() error            { return f.protOp("resume") }
+func (f *fakeBackend) UndoProtection() error              { return f.protOp("undo") }
+func (f *fakeBackend) CloseProtection(group string) error { return f.protOp("close:" + group) }
+func (f *fakeBackend) KeepProtection(group string) error  { return f.protOp("keep:" + group) }
+func (f *fakeBackend) Apps() []protect.AppInfo {
+	return []protect.AppInfo{{ID: "claude", Name: "Claude", Installed: true}}
+}
+func (f *fakeBackend) Networks() protect.Networks {
+	return protect.Networks{GatewayMAC: "aa:bb:cc:dd:ee:ff", Trusted: true}
+}
 
 // env is one running server.
 type env struct {
@@ -624,6 +664,9 @@ func TestSSEDeliversStateChange(t *testing.T) {
 	name, data := sr.next(t)
 	if name != "state" || !strings.Contains(data, `"phase":"disconnected"`) {
 		t.Errorf("first event %s %s, want the current state", name, data)
+	}
+	if name, _ = sr.next(t); name != "protection" {
+		t.Errorf("second event %s, want the current protection view", name)
 	}
 
 	f.emit(api.StateEvent(engine.State{Phase: engine.Connected, Profile: "p1"}))
@@ -1241,6 +1284,7 @@ func TestShowEventWire(t *testing.T) {
 	defer resp.Body.Close()
 	sr := &sseReader{bufio.NewScanner(resp.Body)}
 	sr.next(t) // the state
+	sr.next(t) // the protection view
 	f.emit(api.ShowEvent())
 	if name, data := sr.next(t); name != "show" || data != "{}" {
 		t.Fatalf("event %q data %q, want show with {}", name, data)

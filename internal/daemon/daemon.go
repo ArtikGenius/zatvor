@@ -27,6 +27,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,7 +50,10 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/netwatch"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/proc/freeze"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
+	"github.com/ArtikGenius/zatvor/internal/protect/match"
 	"github.com/ArtikGenius/zatvor/internal/rotlog"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -102,6 +106,10 @@ type Options struct {
 	// exists for the live acceptance tests, which check against local echo
 	// services. No flag or environment variable reaches it.
 	CheckServices []string
+	// SupervisorPID is the PID of the supervisor that started this daemon
+	// (--supervised), 0 when none: one of Zatvor's own processes, never
+	// frozen (K1).
+	SupervisorPID int
 
 	hooks *hooks // tests only
 }
@@ -122,6 +130,11 @@ type hooks struct {
 	// storeOpened is told the store directory and key file openStore uses.
 	storeOpened func(dir, key string)
 	onShow      func()
+	// procs replaces the mode's process control (systemtests: a
+	// testguard-checked live control).
+	procs sysapi.ProcessControl
+	// protect adjusts the protection manager's dependencies.
+	protect func(*protect.Deps)
 	// latency replaces xrayrun.Latency.
 	latency func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
 }
@@ -221,6 +234,8 @@ type daemon struct {
 	// anything reads it.
 	protNetEvents <-chan netwatch.Event
 	stopNetwatch  context.CancelFunc
+	// stopProtection stops the protection manager and waits for it.
+	stopProtection func()
 }
 
 // requestQuit asks run to shut down and return nil, as when its ctx ends.
@@ -286,6 +301,9 @@ func (d *daemon) run(ctx context.Context) error {
 		Country:      country,
 		LoadCountry:  loadCountry,
 	}
+	// D7: the next fallback profile whose last confirmed exit every running
+	// group allows; nil manager (protection unavailable): none.
+	ed.Failover = b.failover
 	if len(o.CheckServices) > 0 {
 		ed.CheckServices = append([]string(nil), o.CheckServices...)
 		// Local echo services only: the volume probe has no local peer.
@@ -304,6 +322,16 @@ func (d *daemon) run(ctx context.Context) error {
 		o.hooks.engine(&ed)
 	}
 	b.eng = engine.New(ed)
+	protCtx, stopProt := context.WithCancel(context.Background())
+	protDone := make(chan struct{})
+	if err := d.startProtection(protCtx, protDone, b, sys, country, loadCountry); err != nil {
+		d.logf("protection: unavailable (%v)", err)
+		close(protDone)
+	}
+	// The manager stops first on exit: the disconnect that follows must not
+	// read as a tunnel drop and freeze the apps of a daemon that is leaving.
+	// What is frozen then stays in the journal for the next start (adopt).
+	d.stopProtection = func() { stopProt(); <-protDone }
 
 	sd := subsvc.Deps{
 		Fetcher:   subfetch.New(fetchTimeout),
@@ -374,6 +402,87 @@ func (d *daemon) run(ctx context.Context) error {
 	}
 }
 
+// startProtection opens the mode's freeze journal and starts the
+// protection manager on the second netwatch channel (P2). A journal that
+// cannot be read is never treated as empty: protection stays unavailable
+// and the processes it names stay as they are.
+func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *backend, sys *system,
+	country func(netip.Addr) string, loadCountry func()) error {
+	o := d.opts
+	fz, err := freezer.New(sys.procs, FreezeJournal(o.Dirs, o.Mode))
+	if err != nil {
+		return err
+	}
+	fz.SetLogf(d.logf)
+	exe, _ := os.Executable()
+	pd := protect.Deps{
+		Settings: func() settings.Protection { return b.settings().Protection },
+		Save: func(p settings.Protection) error {
+			return b.saveSettings(func(s *settings.Settings) { s.Protection = p })
+		},
+		Table:      ptable.New(),
+		Freezer:    fz,
+		Engine:     b.eng,
+		Net:        d.protNetEvents,
+		Clock:      o.Clock,
+		Own:        func() match.Own { return ownProcs(exe, o.Env, o.SupervisorPID, b.eng.XrayPID()) },
+		Probe:      protect.Probes{CountryOf: country, Load: loadCountry},
+		Record:     b.record,
+		UserEnv:    protect.UserEnv,
+		GiveUpPath: GiveUpMarker(o.Dirs, o.Mode),
+		ExitsPath:  filepath.Join(o.Dirs.Data, protect.ExitsFile),
+		OnChange:   func(v protect.View) { b.fan.publish(api.ProtectionEvent(v)) },
+		Logf:       d.logf,
+	}
+	if o.hooks.protect != nil {
+		o.hooks.protect(&pd)
+	}
+	b.prot = protect.New(pd)
+	go func() {
+		defer close(done)
+		b.prot.Run(ctx)
+	}()
+	return nil
+}
+
+// ownProcs is Zatvor's own set (K1, D1): the directory of the running
+// zatvord, our web-view data folder, and the exact processes of this
+// daemon, its supervisor and its Xray (their creation times are filled in
+// from the snapshot they are matched against). The processes "zatvor run"
+// starts are not ours.
+func ownProcs(exe string, env func(string) string, supervisor, xray int) match.Own {
+	o := match.Own{WebViewDataDir: webViewDataDir(env)}
+	if exe != "" {
+		o.InstallDir = filepath.Dir(exe)
+	}
+	for _, pid := range []int{os.Getpid(), supervisor, xray} {
+		if pid > 0 {
+			o.PIDs = append(o.PIDs, sysapi.ProcID{PID: pid})
+		}
+	}
+	return o
+}
+
+// webViewDataDir is %LOCALAPPDATA%\dev.zatvor.ui\EBWebView, the folder the
+// UI's WebView2 runs with. It is never empty: without LOCALAPPDATA it is
+// derived from USERPROFILE, then from the user cache directory, because
+// an empty value would let a rule match our own web view (K1).
+func webViewDataDir(env func(string) string) string {
+	base := env("LOCALAPPDATA")
+	if base == "" {
+		if up := env("USERPROFILE"); up != "" {
+			base = strings.TrimRight(up, `\/`) + `\AppData\Local`
+		}
+	}
+	if base == "" {
+		base, _ = os.UserCacheDir()
+	}
+	if base == "" {
+		base = "."
+	}
+	return strings.TrimRight(base, `\/`) + `\dev.zatvor.ui\EBWebView`
+}
+
 // pumpNetwatch starts netwatch and copies its events to out, which it closes
 // when ctx ends. A failed Start is logged and leaves out silent.
 func (d *daemon) pumpNetwatch(ctx context.Context, out chan<- netwatch.Event) {
@@ -435,6 +544,9 @@ func (d *daemon) checkDiscovery(srv *api.Server) {
 
 func (d *daemon) shutdown(b *backend, srv *api.Server, stopSvc context.CancelFunc, svcDone <-chan struct{},
 	gs *guardedStore, stopPump context.CancelFunc, pumpDone <-chan struct{}, sys *system) {
+	if d.stopProtection != nil {
+		d.stopProtection()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	b.close(ctx)
@@ -563,6 +675,9 @@ func openSystem(o Options) (*system, error) {
 	}
 	if o.hooks != nil && o.hooks.sysProxy != nil {
 		sp = o.hooks.sysProxy
+	}
+	if o.hooks != nil && o.hooks.procs != nil {
+		procs = o.hooks.procs
 	}
 	j, err := journal.Open(filepath.Join(o.Dirs.Journal, o.Mode.String()))
 	if err != nil {

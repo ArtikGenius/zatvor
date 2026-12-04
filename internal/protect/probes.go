@@ -29,6 +29,9 @@ type ProbeSet interface {
 type Probes struct {
 	// CountryOf maps an address to its country (the engine's geo table).
 	CountryOf func(netip.Addr) string
+	// Load prepares CountryOf (the deferred geo table); it is called before
+	// every IP probe, off the manager's lock, and must be idempotent.
+	Load func()
 }
 
 // path builds the probe.Path of p. SystemProxy is built afresh for every
@@ -44,6 +47,9 @@ func (Probes) path(p PathSpec) probe.Path {
 }
 
 func (r Probes) IP(ctx context.Context, p PathSpec, family int, gen uint64) probe.Result {
+	if r.Load != nil {
+		r.Load()
+	}
 	svcs := probe.IPv4Services
 	if family == 6 {
 		svcs = probe.IPv6Services

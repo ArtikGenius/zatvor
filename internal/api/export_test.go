@@ -17,3 +17,11 @@ func SetSSEKeepAlive(d time.Duration) (restore func()) {
 	keepAlive = d
 	return func() { keepAlive = prev }
 }
+
+// SetProtectionEvery changes the protection event gap and returns a func
+// that restores it.
+func SetProtectionEvery(d time.Duration) (restore func()) {
+	prev := protectionEvery
+	protectionEvery = d
+	return func() { protectionEvery = prev }
+}

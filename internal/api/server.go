@@ -31,6 +31,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
@@ -113,6 +114,28 @@ type Backend interface {
 	History(since time.Time) []history.Event
 	// Stats is the VPN health of the last week.
 	Stats() history.Stats
+
+	// Protection is the app protection state.
+	Protection() protect.View
+	// PutProtection saves and applies a protection configuration the API
+	// has validated (protect.Validate) and returns the new state.
+	PutProtection(p settings.Protection) (protect.View, error)
+	// PauseProtection pauses protection for d (15 or 60 minutes, D2).
+	PauseProtection(d time.Duration) error
+	// ResumeProtection ends a pause early.
+	ResumeProtection() error
+	// UndoProtection restores the configuration before the last change
+	// (protect.ErrNothingToUndo when there is none).
+	UndoProtection() error
+	// CloseProtection closes a frozen group at once ("" every frozen
+	// group); KeepProtection keeps a group frozen for this episode. An
+	// unknown group is protect.ErrNoGroup.
+	CloseProtection(group string) error
+	KeepProtection(group string) error
+	// Apps is the app catalog with installed and running.
+	Apps() []protect.AppInfo
+	// Networks is the gateway MAC and whether it is trusted.
+	Networks() protect.Networks
 }
 
 // Discovery is the content of DiscoveryFile.

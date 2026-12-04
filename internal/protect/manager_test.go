@@ -576,3 +576,29 @@ func TestDNSConfigBadFreezes(t *testing.T) {
 		t.Fatalf("dns config check %+v", v.Checks.DNSConfig)
 	}
 }
+
+func TestNoScanWhileOff(t *testing.T) {
+	p := protOnly(pathGroup("claude", claudeExe))
+	p.Enabled = false
+	h := newHarness(t, p)
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	n := h.tbl.count()
+	h.run(10 * time.Second)
+	if got := h.tbl.count() - n; got != 0 {
+		t.Fatalf("%d snapshots while protection is off", got)
+	}
+	if g := h.group("claude"); g.State != fsm.StateOff || g.Reason != "disabled" {
+		t.Fatalf("group %+v", g)
+	}
+	t.Setenv("LOCALAPPDATA", `C:\Users\u\AppData\Local`)
+	h.tbl.add(proc(101, `C:\Users\u\AppData\Local\AnthropicClaude\claude.exe`))
+	for _, a := range h.m.Apps() {
+		if a.ID == "claude" && !a.Running {
+			t.Fatal("GET /v1/apps: claude not running")
+		}
+		if a.ID == "cursor" && a.Running {
+			t.Fatal("GET /v1/apps: cursor running")
+		}
+	}
+}

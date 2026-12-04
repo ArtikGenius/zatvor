@@ -1373,7 +1373,8 @@ func TestShowEvent(t *testing.T) {
 	sc := bufio.NewScanner(resp.Body)
 	next := func() string {
 		for sc.Scan() {
-			if l := sc.Text(); strings.HasPrefix(l, "event: ") {
+			// Protection views come whenever the manager's view changes.
+			if l := sc.Text(); strings.HasPrefix(l, "event: ") && l != "event: protection" {
 				return strings.TrimPrefix(l, "event: ")
 			}
 		}

@@ -412,18 +412,22 @@ func (m *Manager) stepAll(now time.Time, in fsm.Input) {
 // ---- scanning ----
 
 func (m *Manager) scan(now time.Time) {
-	procs, err := m.d.Table.Snapshot()
-	if err != nil {
-		if !m.snapErrShown {
-			m.d.Logf("protect: process table: %v", err)
-			m.snapErrShown = true
+	// With protection off or nothing to protect the process table is not
+	// read at all (CPU budget); the first scan after a change reads it.
+	if m.p.Enabled && len(m.groups) > 0 {
+		procs, err := m.d.Table.Snapshot()
+		if err != nil {
+			if !m.snapErrShown {
+				m.d.Logf("protect: process table: %v", err)
+				m.snapErrShown = true
+			}
+			procs = m.lastProcs // keep the last picture; never "all gone"
+		} else {
+			m.snapErrShown = false
+			m.lastProcs = procs
 		}
-		procs = m.lastProcs // keep the last picture; never "all gone"
-	} else {
-		m.snapErrShown = false
-		m.lastProcs = procs
+		m.applyProcs(now, procs)
 	}
-	m.applyProcs(now, procs)
 	m.engineInput(now)
 	if !m.pausedUntil.IsZero() && !now.Before(m.pausedUntil) {
 		m.pausedUntil = time.Time{}
@@ -1403,8 +1407,11 @@ func appName(ref settings.AppRef, cat map[string]catalog.App) string {
 // Apps is the catalog with whether each app is installed (its folder or
 // file exists; only stat) and running now.
 func (m *Manager) Apps() []AppInfo {
+	procs, err := m.d.Table.Snapshot() // its own read: scans may be off
+	if err != nil {
+		procs = nil
+	}
 	m.mu.Lock()
-	procs := m.lastProcs
 	own := m.ownFor(procs)
 	m.mu.Unlock()
 	out := make([]AppInfo, 0, len(m.d.Catalog))
