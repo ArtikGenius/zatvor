@@ -90,6 +90,19 @@ type runState struct {
 	// still adopted (T11-6).
 	tracked []match.Seen
 	seen    bool // a member was seen alive
+	// holds are the handles on live tracked processes (T11-8); noHold are
+	// the ones that could not be opened (not tried again).
+	holds  map[sysapi.ProcID]*heldProc
+	noHold map[sysapi.ProcID]bool
+}
+
+// heldProc is a tracked process the daemon holds a handle on. noticed is
+// the scan that found it exited; the handle is released at the next one,
+// after the orphans it left were collected.
+type heldProc struct {
+	h       ProcHold
+	exitAt  time.Time
+	noticed time.Time
 }
 
 type runRec struct {
@@ -98,10 +111,6 @@ type runRec struct {
 	done   bool
 	doneAt time.Time
 }
-
-// runSlack is how long after a tracked process was last seen a new child of
-// it still counts: a scan period with some margin.
-const runSlack = 2*time.Second + 500*time.Millisecond
 
 // runTrackedKeep is how long an exited process stays tracked.
 const runTrackedKeep = 30 * time.Second
@@ -291,21 +300,79 @@ func (m *Manager) holdRuns(now time.Time, procs []ptable.Proc, own match.Own) (t
 		if trees == nil {
 			trees = map[*group][]ptable.Proc{}
 		}
-		for _, p := range match.Held(procs, g.run.tracked, runSlack, match.Own{}) {
+		exited := m.syncHolds(g, now)
+		for _, p := range match.Held(procs, g.run.tracked, exited, match.Own{}) {
 			claimed[p.ID.PID] = true
 		}
-		tree := match.Held(procs, g.run.tracked, runSlack, own)
+		tree := match.Held(procs, g.run.tracked, exited, own)
 		trees[g] = tree
 		if len(tree) > 0 {
 			g.run.seen = true
 		}
 		m.track(g, now, procs, tree)
+		m.openHolds(g, procs)
 	}
 	return trees, claimed
 }
 
+// syncHolds notices the exits of held processes, releases the handles of
+// the ones noticed at an earlier scan, and returns the exited ones whose
+// orphans this scan collects (T11-8).
+func (m *Manager) syncHolds(g *group, now time.Time) []match.Exit {
+	var out []match.Exit
+	for id, hp := range g.run.holds {
+		switch {
+		case hp.noticed.IsZero():
+			if at, ex := hp.h.Exited(); ex {
+				hp.exitAt, hp.noticed = at, now
+			}
+		case hp.noticed.Before(now):
+			hp.h.Close()
+			delete(g.run.holds, id)
+			continue
+		}
+		if !hp.noticed.IsZero() && !hp.exitAt.IsZero() {
+			out = append(out, match.Exit{ID: id, At: hp.exitAt})
+		}
+	}
+	return out
+}
+
+// openHolds holds every live tracked process, so its PID stays its own.
+func (m *Manager) openHolds(g *group, procs []ptable.Proc) {
+	for _, s := range g.run.tracked {
+		if g.run.holds[s.ID] != nil || g.run.noHold[s.ID] || m.d.Hold == nil {
+			continue
+		}
+		if !slices.ContainsFunc(procs, func(p ptable.Proc) bool { return sameID(p.ID, s.ID) }) {
+			continue
+		}
+		h, err := m.d.Hold(s.ID)
+		if err != nil {
+			if g.run.noHold == nil {
+				g.run.noHold = map[sysapi.ProcID]bool{}
+			}
+			g.run.noHold[s.ID] = true
+			continue
+		}
+		if g.run.holds == nil {
+			g.run.holds = map[sysapi.ProcID]*heldProc{}
+		}
+		g.run.holds[s.ID] = &heldProc{h: h}
+	}
+}
+
+// closeHolds releases every handle of g.
+func (g *group) closeHolds() {
+	for id, hp := range g.run.holds {
+		hp.h.Close()
+		delete(g.run.holds, id)
+	}
+}
+
 // track refreshes the tracked list of g: the tree's processes were seen now,
-// exited ones are forgotten after runTrackedKeep.
+// exited ones are forgotten after runTrackedKeep. Past maxTracked only
+// exited ones are dropped (oldest first); a live one never is.
 func (m *Manager) track(g *group, now time.Time, procs []ptable.Proc, tree []ptable.Proc) {
 	changed := false
 	for _, p := range tree {
@@ -318,38 +385,47 @@ func (m *Manager) track(g *group, now time.Time, procs []ptable.Proc, tree []pta
 		g.run.tracked[i].At = now
 	}
 	before := len(g.run.tracked)
+	alive := func(s match.Seen) bool {
+		return slices.ContainsFunc(procs, func(p ptable.Proc) bool { return sameID(p.ID, s.ID) })
+	}
+	drop := func(s match.Seen) { delete(g.run.noHold, s.ID) }
 	g.run.tracked = slices.DeleteFunc(g.run.tracked, func(s match.Seen) bool {
-		alive := slices.ContainsFunc(procs, func(p ptable.Proc) bool { return sameID(p.ID, s.ID) })
-		return !alive && now.Sub(s.At) > runTrackedKeep
+		if !alive(s) && now.Sub(s.At) > runTrackedKeep && g.run.holds[s.ID] == nil {
+			drop(s)
+			return true
+		}
+		return false
 	})
-	if len(g.run.tracked) > maxTracked {
-		g.run.tracked = g.run.tracked[len(g.run.tracked)-maxTracked:]
+	if over := len(g.run.tracked) - maxTracked; over > 0 {
+		g.run.tracked = slices.DeleteFunc(g.run.tracked, func(s match.Seen) bool {
+			if over > 0 && !alive(s) && g.run.holds[s.ID] == nil {
+				over--
+				drop(s)
+				return true
+			}
+			return false
+		})
 	}
 	if changed || len(g.run.tracked) != before {
 		m.runsDirty = true
 	}
 }
 
-// finishRuns removes the run groups that are over: no live process
-// (gone, or closed in freeze), or the CLI is gone and the group is not
-// frozen. A frozen group whose CLI vanished is left to the automaton: it
-// is resumed only by an ok verdict, and closed by its timer otherwise, never
-// resumed just because the CLI is gone.
+// finishRuns removes the run groups that are over: no live tracked process
+// is left (they exited, or were closed in freeze). The CLI does not matter
+// (T11-10): a group whose CLI vanished keeps protecting what still runs, and
+// the automaton alone decides about a frozen one (resumed only by an ok
+// verdict, closed by its timer otherwise).
 func (m *Manager) finishRuns(now time.Time, procs []ptable.Proc) {
 	var done []*group
 	for _, g := range m.groups {
-		if g.run == nil {
-			continue
-		}
-		cliGone := !slices.ContainsFunc(procs, func(p ptable.Proc) bool { return sameID(p.ID, g.run.cli) })
-		st := g.fsm.View().State
-		frozen := st == fsm.StateSuspect || st == fsm.StateClosed
-		if g.run.seen && len(g.procs) == 0 || cliGone && !frozen {
+		if g.run != nil && g.run.seen && len(g.procs) == 0 {
 			done = append(done, g)
 		}
 	}
 	for _, g := range done {
 		m.resume(g, g.cfg.ID, now)
+		g.closeHolds()
 		g.run.rec.done, g.run.rec.doneAt = true, now
 	}
 	if len(done) > 0 {
@@ -435,4 +511,23 @@ func (m *Manager) loadRuns(now time.Time) {
 		m.groups = append(m.groups, g)
 		m.runs[f.ID] = rec
 	}
+}
+
+// adoptLostRun takes over the frozen processes of a run whose record is
+// lost (runs.json missing or damaged) into an orphan run group: it is shown
+// in the View, stays frozen under the normal automaton (an empty rule allows
+// nothing, so no verdict resumes it), and is closed after the close timer
+// unless "keep frozen" is set (T11-10).
+func (m *Manager) adoptLostRun(now time.Time, id string, ids []sysapi.ProcID) {
+	gc := settings.Group{ID: id, Name: "run: (record lost)", Apps: []settings.AppRef{{Exe: "run"}}}
+	g := m.newGroup(gc, now)
+	rec := &runRec{id: strings.TrimPrefix(id, "run:")}
+	g.run = &runState{rec: rec, seen: true}
+	for _, p := range ids {
+		g.run.tracked = append(g.run.tracked, match.Seen{ID: p, At: now})
+	}
+	m.groups = append(m.groups, g)
+	m.runs[rec.id] = rec
+	m.d.Logf("protect: run %s has no record; its frozen processes are held in an orphan group", rec.id)
+	m.saveRuns(now, true)
 }

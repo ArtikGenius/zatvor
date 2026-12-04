@@ -15,6 +15,10 @@ const (
 	ipEveryOnly   = 5 * time.Second  // protection-only: the IP check period
 	routeEvery    = 2 * time.Minute  // route trace, plus at once on events
 
+	// scopedEvery is the least time between two scoped rounds of one group
+	// (a run's address checks), like the trouble cadence.
+	scopedEvery = 2 * time.Second
+
 	troubleFast    = 2 * time.Second  // trouble: probes every 2 s ...
 	troubleFastFor = time.Minute      // ... for the first minute ...
 	troubleSlow    = 10 * time.Second // ... then every 10 s (K24)

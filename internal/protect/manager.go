@@ -93,6 +93,9 @@ type Deps struct {
 	ExitsPath  string
 	// RunsPath is runs.json, the live "zatvor run" groups (T11-3).
 	RunsPath string
+	// Hold opens a handle on a tracked run process so its PID stays its
+	// own (T11-8); default DefaultHold.
+	Hold HoldFunc
 	// OnChange is told every new View (the daemon publishes the SSE event;
 	// the API coalesces it). Called with the manager's lock held: it must
 	// not block or call back.
@@ -124,7 +127,9 @@ type group struct {
 	verdict   rules.Verdict // the last verdict fed
 	// verdictGen is the generation of verdict.
 	verdictGen uint64
-	leaking    bool // a bypass leak was recorded for the current run
+	// scopedAt is when a scoped round of its own last started.
+	scopedAt time.Time
+	leaking  bool // a bypass leak was recorded for the current run
 	// run is set for an ad-hoc "zatvor run" group (not in settings).
 	run *runState
 }
@@ -182,15 +187,17 @@ type Manager struct {
 	cat map[string]catalog.App
 	ctx context.Context
 
-	mu          sync.Mutex
-	p           settings.Protection
-	prev        *settings.Protection // Undo
-	groups      []*group
-	runs        map[string]*runRec // outcomes of ad-hoc runs by id
-	wantGroups  map[string]bool    // groups to probe alone at the next chance
-	runsDirty   bool
-	runsSaved   time.Time
-	pausedUntil time.Time
+	mu            sync.Mutex
+	p             settings.Protection
+	prev          *settings.Protection // Undo
+	groups        []*group
+	runs          map[string]*runRec // outcomes of ad-hoc runs by id
+	wantGroups    map[string]bool    // groups to probe alone at the next chance
+	runsDirty     bool
+	runsSaved     time.Time
+	regularRounds int // rounds that were not scoped (tests)
+	scopedRounds  int // scoped rounds (tests)
+	pausedUntil   time.Time
 
 	trusted    bool
 	gatewayMAC string
@@ -243,6 +250,9 @@ type Manager struct {
 func New(d Deps) *Manager {
 	if d.Catalog == nil {
 		d.Catalog = catalog.Load()
+	}
+	if d.Hold == nil {
+		d.Hold = DefaultHold
 	}
 	if d.Bypass == nil {
 		d.Bypass = DefaultBypass
@@ -381,6 +391,11 @@ func (m *Manager) nextWake(now time.Time) time.Time {
 	if m.inflight == 0 && len(m.probeNeed()) > 0 {
 		ts = append(ts, m.nextProbe)
 	}
+	for id := range m.wantGroups {
+		if g := m.find(id); g != nil {
+			ts = append(ts, g.scopedAt.Add(scopedEvery))
+		}
+	}
 	w := earliest(far, ts...)
 	if !w.After(now) {
 		w = now.Add(time.Millisecond)
@@ -435,16 +450,14 @@ func (m *Manager) adopt(now time.Time, procs []ptable.Proc) {
 		}
 	}
 	m.d.Freezer.Hold(m.held...)
+	for id, ids := range adopted {
+		if strings.HasPrefix(id, "run:") && m.find(id) == nil {
+			m.adoptLostRun(now, id, ids)
+		}
+	}
 	m.applyProcs(now, procs)
 	for id := range adopted {
 		g := m.find(id)
-		if g == nil && strings.HasPrefix(id, "run:") {
-			// A run whose record is lost: never resumed without a verdict
-			// (T11-3); it stays frozen and untouched.
-			m.held = append(m.held, adopted[id]...)
-			m.d.Freezer.Hold(adopted[id]...)
-			continue
-		}
 		if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
 			// Protection is not active for it: nothing keeps it frozen.
 			m.resume(g, id, now)
@@ -1017,6 +1030,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 			}
 			if g.run != nil && n > 0 {
 				g.run.rec.closed = true // "zatvor run" exits 75
+				m.saveRuns(now, true)   // a restart before the CLI reads it keeps it
 			}
 			if names := g.runningNames(m.cat); n > 0 && len(names) > 0 {
 				m.d.Record(history.Event{At: now, Kind: history.KindClosed, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
@@ -1074,15 +1088,27 @@ func (m *Manager) maybeProbe(now time.Time) {
 	case !trouble:
 		m.troubleSince = time.Time{}
 	}
-	if m.inflight == 0 && m.ctx != nil && len(m.wantGroups) > 0 {
+	// A regular round that is due goes first, so a run's checks never delay
+	// the groups' own cadence; a scoped round waits for its turn.
+	regularDue := len(need) > 0 && (m.wantProbe || !now.Before(m.nextProbe))
+	if m.inflight == 0 && m.ctx != nil && len(m.wantGroups) > 0 && !regularDue {
 		var only []*group
 		for id := range m.wantGroups {
-			if g := m.find(id); g != nil && g.fsm.View().State != fsm.StateOff && g.fsm.View().State != fsm.StatePaused {
-				only = append(only, g)
+			g := m.find(id)
+			if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
+				delete(m.wantGroups, id)
+				continue
 			}
+			if now.Sub(g.scopedAt) < scopedEvery {
+				continue // at most one scoped round per group per scopedEvery
+			}
+			only = append(only, g)
+			delete(m.wantGroups, id)
 		}
-		clear(m.wantGroups)
 		if len(only) > 0 {
+			for _, g := range only {
+				g.scopedAt = now
+			}
 			m.startRound(now, only, true)
 			return
 		}
@@ -1156,6 +1182,9 @@ func (m *Manager) startRound(now time.Time, need []*group, scoped bool) {
 	m.inflight++
 	if !scoped {
 		m.wantProbe = false
+		m.regularRounds++
+	} else {
+		m.scopedRounds++
 	}
 	ctx, ps, results := m.ctx, m.d.Probe, m.results
 	go func() {

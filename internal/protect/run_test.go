@@ -4,11 +4,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/probe"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
 	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
@@ -75,6 +77,8 @@ func TestStartRunProtectsTreeAndFinishesWhenChildExits(t *testing.T) {
 	}
 }
 
+// T11-10: the CLI vanishing does not end a run: it is protected until its
+// processes are gone.
 func TestRunGroupRemovedWhenCLIGone(t *testing.T) {
 	h := runHarness(t)
 	hd, err := h.m.StartRun(spec(h, ""))
@@ -84,12 +88,21 @@ func TestRunGroupRemovedWhenCLIGone(t *testing.T) {
 	h.waitState(hd.Group, fsm.StateOK, 15*time.Second)
 	h.tbl.set(child(60, 50)) // the CLI is gone, the child runs on
 	h.run(scanSlow)
-	st, _ := h.m.RunStatus(hd.ID)
-	if !st.Done || st.Closed {
-		t.Fatalf("status %+v", st)
+	if st, _ := h.m.RunStatus(hd.ID); st.Done {
+		t.Fatalf("the run ended with its CLI while its process runs: %+v", st)
 	}
-	if h.ctl.get(h.ctl.suspends, 60) != 0 {
-		t.Fatal("the child was frozen")
+	// Still protected: a bad exit now freezes it.
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Degraded })
+	h.waitState(hd.Group, fsm.StateSuspect, 15*time.Second)
+	if h.ctl.get(h.ctl.suspends, 60) != 1 {
+		t.Fatal("the orphaned run is not protected")
+	}
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Connected })
+	h.waitState(hd.Group, fsm.StateOK, 30*time.Second)
+	h.tbl.set() // the child exits: now the group is removed
+	h.run(scanSlow)
+	if st, _ := h.m.RunStatus(hd.ID); !st.Done || st.Closed {
+		t.Fatalf("status %+v", st)
 	}
 }
 
@@ -333,7 +346,9 @@ func TestRunTreeBelongsToRunGroupOnly(t *testing.T) {
 	}
 }
 
-// T11-6: children of a launcher that exited stay held.
+// T11-6, T11-8: children of a launcher that exited stay held, when they were
+// created before it exited; one created after is no child of it, and the
+// handle of the exited process is released one scan after its exit.
 func TestRunHoldsChildrenOfExitedLauncher(t *testing.T) {
 	h := runHarness(t)
 	hd, err := h.m.StartRun(spec(h, ""))
@@ -341,30 +356,188 @@ func TestRunHoldsChildrenOfExitedLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.waitState(hd.Group, fsm.StateOK, 15*time.Second)
-	// The root exits; its child (created just before) is now an orphan whose
-	// parent is gone, and a grandchild follows.
+	root := proc(60, "").ID
+	exit := h.clk.Now().Add(time.Second)
+	h.holds.exitAt(root, exit)
+	// The root exits; its child, created before that, outlives it. A process
+	// that names the root's PID as parent but was created after the exit is
+	// a stranger (the PID was reused), and so are its children.
 	kid := child(62, 60)
-	kid.ID.Created = h.clk.Now().Add(-time.Second)
-	h.tbl.set(proc(50, cliExe), kid)
-	h.run(scanSlow)
+	kid.ID.Created = exit.Add(-500 * time.Millisecond)
+	stranger := child(63, 60)
+	stranger.ID.Created = exit.Add(time.Second)
+	strangerKid := child(64, 63)
+	strangerKid.ID.Created = exit.Add(2 * time.Second)
+	h.tbl.set(proc(50, cliExe), kid, stranger, strangerKid)
+	h.run(2 * scanSlow)
 	if st, _ := h.m.RunStatus(hd.ID); st.Done {
 		t.Fatal("the run ended while an orphaned child of the launcher runs")
 	}
 	if g := h.group(hd.Group); g.Apps[0].Procs != 1 {
-		t.Fatalf("held processes %d, want 1", g.Apps[0].Procs)
+		t.Fatalf("held processes %d, want 1 (the stranger and its child are not the run's)", g.Apps[0].Procs)
 	}
-	// A process that reuses the exited root's PID long after is no child.
-	late := child(63, 60)
-	late.ID.Created = h.clk.Now().Add(time.Minute)
-	h.tbl.set(proc(50, cliExe), kid, late)
-	h.run(scanSlow)
-	if g := h.group(hd.Group); g.Apps[0].Procs != 1 {
-		t.Fatalf("held processes %d, want 1 (a late process is not a child)", g.Apps[0].Procs)
+	opened, closed := h.holds.counts()
+	if opened < 2 || closed < 1 {
+		t.Fatalf("holds opened %d, closed %d: the exited root's handle was not released", opened, closed)
 	}
 	h.tbl.set(proc(50, cliExe))
 	h.run(scanSlow)
 	if st, _ := h.m.RunStatus(hd.ID); !st.Done {
 		t.Fatal("the run did not end when nothing was left")
+	}
+	if o, c := h.holds.counts(); o != c {
+		t.Fatalf("holds opened %d, closed %d: a handle leaked", o, c)
+	}
+}
+
+// Without a hold nothing is adopted from an exited process (fail closed to
+// strangers): the OS cannot prove the PID was not reused.
+func TestRunAdoptsNothingWithoutHold(t *testing.T) {
+	h := runHarness(t)
+	h.holds.denied = true
+	hd, err := h.m.StartRun(spec(h, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := child(62, 60)
+	kid.ID.Created = h.clk.Now().Add(-time.Second)
+	h.tbl.set(proc(50, cliExe), kid)
+	h.run(scanSlow)
+	if st, _ := h.m.RunStatus(hd.ID); !st.Done {
+		t.Fatal("a child of a process that could not be held was adopted")
+	}
+}
+
+// T11-9: a run's address checks (a --wait poll every 500 ms against a group
+// whose verdict stays unknown) are throttled to one scoped round per group per
+// scopedEvery and never reduce the other groups' regular rounds.
+func TestScopedRoundsAreThrottledAndDoNotStarveRegularOnes(t *testing.T) {
+	measure := func(poll bool) (regular, scoped int) {
+		other := settings.Group{ID: "other", Name: "other", Apps: []settings.AppRef{{Catalog: "claude"}}, Rule: nlRule()}
+		h := newHarness(t, protOnly(pathGroup("busy", claudeExe), other))
+		h.pr.setTrace("claude.ai", &probe.TraceResult{Status: probe.StatusUnknown}) // other: unknown for ever
+		h.tbl.set(proc(100, claudeExe))
+		h.start()
+		h.waitState("busy", fsm.StateOK, 15*time.Second)
+		h.m.mu.Lock()
+		reg0, sc0 := h.m.regularRounds, h.m.scopedRounds
+		h.m.mu.Unlock()
+		for i := 0; i < 120; i++ { // 30 s of fake time
+			if poll && i%2 == 0 {
+				h.m.RunCheck("other") // pending: the group is idle and unknown
+			}
+			h.run(250 * time.Millisecond)
+		}
+		h.m.mu.Lock()
+		defer h.m.mu.Unlock()
+		return h.m.regularRounds - reg0, h.m.scopedRounds - sc0
+	}
+	quiet, _ := measure(false)
+	busy, scoped := measure(true)
+	if quiet < 4 {
+		t.Fatalf("quiet baseline made only %d regular rounds", quiet)
+	}
+	if busy < quiet {
+		t.Fatalf("regular rounds fell from %d to %d while a run polled", quiet, busy)
+	}
+	if scoped == 0 || scoped > 30/2+1 {
+		t.Fatalf("%d scoped rounds in 30 s, want between 1 and %d (one per %v)", scoped, 30/2+1, scopedEvery)
+	}
+}
+
+// T11-10 (N5): a run whose record is lost is adopted into an orphan group
+// that stays frozen, is visible, and closes per the timer.
+func TestLostRunRecordIsAdoptedIntoOrphanGroup(t *testing.T) {
+	dir := t.TempDir()
+	jpath := filepath.Join(dir, "freezes.json")
+	ctl := newControl()
+	a := child(60, 50)
+	prev, err := freezer.New(ctl, jpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fr, _ := prev.Freeze("run:lost", []ptable.Proc{a}); len(fr) != 1 {
+		t.Fatal("setup freeze")
+	}
+	ctl2 := newControl()
+	h := newHarness(t, tunnelMode(), func(h *harness, d *Deps) {
+		h.ctl, h.pc = ctl2, ctl2
+		fz, err := freezer.New(ctl2, jpath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Freezer = fz
+		d.RunsPath = filepath.Join(dir, "runs.json") // missing: the record is lost
+	})
+	h.tbl.set(proc(50, cliExe), a)
+	h.start()
+	g := h.group("run:lost")
+	if g.State != fsm.StateSuspect || g.Apps[0].Procs != 1 {
+		t.Fatalf("orphan group %+v, want suspect holding the process", g)
+	}
+	h.run(10 * time.Second)
+	if ctl2.get(ctl2.resumes, 60) != 0 {
+		t.Fatal("resumed without a verdict")
+	}
+	h.run(60 * time.Second)
+	if ctl2.get(ctl2.closes, 60) != 1 {
+		t.Fatalf("closes %d, want 1 after the close timer", ctl2.get(ctl2.closes, 60))
+	}
+}
+
+// N6: the closed flag is in runs.json as soon as it is set.
+func TestClosedFlagIsPersistedWhenSet(t *testing.T) {
+	rpath := filepath.Join(t.TempDir(), "runs.json")
+	h := newHarness(t, tunnelMode(), func(h *harness, d *Deps) { d.RunsPath = rpath })
+	h.tbl.set(proc(50, cliExe), child(60, 50))
+	h.start()
+	hd, err := h.m.StartRun(spec(h, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.waitState(hd.Group, fsm.StateOK, 15*time.Second)
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Degraded })
+	h.waitState(hd.Group, fsm.StateSuspect, 15*time.Second)
+	h.run(61 * time.Second)
+	b, _ := os.ReadFile(rpath)
+	if !strings.Contains(string(b), `"closed": true`) {
+		t.Fatalf("runs.json after the close: %s", b)
+	}
+}
+
+// N7: trimming never drops a live process (the root included).
+func TestTrackTrimmingKeepsLiveEntries(t *testing.T) {
+	h := runHarness(t)
+	hd, err := h.m.StartRun(spec(h, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	g := h.m.find(hd.Group)
+	root := g.run.tracked[0]
+	now := h.clk.Now()
+	var procs []ptable.Proc
+	for i := range maxTracked + 50 { // dead entries first, then live ones
+		id := sysapi.ProcID{PID: 100000 + i, Created: t0.Add(-time.Hour)}
+		g.run.tracked = append(g.run.tracked, match.Seen{ID: id, At: now})
+		if i%2 == 1 {
+			procs = append(procs, ptable.Proc{ID: id, PPID: 1})
+		}
+	}
+	procs = append(procs, proc(60, childExe))
+	procs[len(procs)-1].PPID = 50
+	h.m.track(g, now, procs, nil)
+	if !slices.ContainsFunc(g.run.tracked, func(s match.Seen) bool { return s.ID == root.ID }) {
+		t.Fatal("the live root was trimmed away")
+	}
+	for _, p := range procs {
+		if !slices.ContainsFunc(g.run.tracked, func(s match.Seen) bool { return s.ID == p.ID }) {
+			t.Fatalf("live entry %d was trimmed", p.ID.PID)
+		}
+	}
+	if len(g.run.tracked) > maxTracked+len(procs) {
+		t.Fatalf("tracked %d, not trimmed", len(g.run.tracked))
 	}
 }
 

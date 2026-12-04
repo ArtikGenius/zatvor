@@ -362,15 +362,23 @@ type Seen struct {
 	At time.Time     `json:"at"`
 }
 
+// Exit is a tracked process the daemon holds a handle of that has exited,
+// with the exit time the OS recorded.
+type Exit struct {
+	ID sysapi.ProcID
+	At time.Time
+}
+
 // Held returns the processes of procs that belong to an ad-hoc run that has
 // seen the processes in seen: every alive one of them, every descendant of
-// those, and every process whose parent is a seen process that has exited
-// (an intermediate launcher that died between two scans), when the process
-// was created after that parent and no later than slack after the parent was
-// last seen: a child cannot be created after its parent exited, so a process
-// that appears later than that with the same PID as parent is no child of it.
-// Own processes are left out (the walk still passes through them).
-func Held(procs []ptable.Proc, seen []Seen, slack time.Duration, own Own) []ptable.Proc {
+// those, and every process whose parent is one of exited (a launcher that
+// died between two scans) and that was created after that parent and before
+// it exited. The caller holds a handle on each exited process until then,
+// so its PID cannot have been reused: a process naming that PID as parent
+// and created within the parent's lifetime is certainly its child, and one
+// created after the exit is not. Own processes are left out (the walk still
+// passes through them).
+func Held(procs []ptable.Proc, seen []Seen, exited []Exit, own Own) []ptable.Proc {
 	byPID := map[int]int{}
 	children := map[int][]int{}
 	for i, p := range procs {
@@ -396,12 +404,12 @@ func Held(procs []ptable.Proc, seen []Seen, slack time.Duration, own Own) []ptab
 			push(i)
 		}
 	}
-	for _, s := range seen {
-		if alive[s.ID] || s.ID.Created.IsZero() {
+	for _, e := range exited {
+		if alive[e.ID] || e.ID.Created.IsZero() || e.At.IsZero() {
 			continue
 		}
 		for i, p := range procs {
-			if p.PPID == s.ID.PID && p.ID.Created.After(s.ID.Created) && !p.ID.Created.After(s.At.Add(slack)) {
+			if p.PPID == e.ID.PID && p.ID.Created.After(e.ID.Created) && p.ID.Created.Before(e.At) {
 				push(i)
 			}
 		}

@@ -309,6 +309,7 @@ type harness struct {
 	gateway string
 	gwErr   error
 	own     match.Own
+	holds   *fakeHolds
 }
 
 type hopt func(*harness, *Deps)
@@ -319,6 +320,7 @@ func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
 		eng: &fakeEngine{st: connected("p1", nlIP.String(), "NL")}, net: make(chan netwatch.Event, 8),
 		dir: t.TempDir(), gwErr: netwatch.ErrNoGateway}
 	h.pc = h.ctl
+	h.holds = &fakeHolds{h: h}
 	cur := p
 	d := Deps{
 		Settings: func() settings.Protection { return cur },
@@ -345,6 +347,7 @@ func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
 			}
 			return out
 		},
+		Hold:       h.holds.hold,
 		Gateway:    func() (string, error) { return h.gateway, h.gwErr },
 		Home:       h.dir,
 		UserEnv:    func(string) string { return "" },
@@ -470,3 +473,69 @@ func (h *harness) history(kind string) []history.Event {
 	}
 	return out
 }
+
+// ---- fake process holds (T11-8) ----
+
+// fakeHolds holds processes of the fake table: a hold sees its process exit
+// when it leaves the table, at the time the test set with exitAt (else when
+// first asked).
+type fakeHolds struct {
+	h      *harness
+	mu     sync.Mutex
+	exits  map[sysapi.ProcID]time.Time
+	opened int
+	closed int
+	denied bool // Hold fails (the OS cannot hold it)
+}
+
+func (f *fakeHolds) exitAt(id sysapi.ProcID, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.exits == nil {
+		f.exits = map[sysapi.ProcID]time.Time{}
+	}
+	f.exits[id] = at
+}
+
+func (f *fakeHolds) hold(id sysapi.ProcID) (ProcHold, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.denied {
+		return nil, ErrHoldUnsupported
+	}
+	f.opened++
+	return &fakeHold{f: f, id: id}, nil
+}
+
+func (f *fakeHolds) counts() (opened, closed int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opened, f.closed
+}
+
+type fakeHold struct {
+	f  *fakeHolds
+	id sysapi.ProcID
+}
+
+func (k *fakeHold) Exited() (time.Time, bool) {
+	k.f.h.tbl.mu.Lock()
+	alive := slices.ContainsFunc(k.f.h.tbl.procs, func(p ptable.Proc) bool { return sameID(p.ID, k.id) })
+	k.f.h.tbl.mu.Unlock()
+	if alive {
+		return time.Time{}, false
+	}
+	k.f.mu.Lock()
+	defer k.f.mu.Unlock()
+	if k.f.exits == nil {
+		k.f.exits = map[sysapi.ProcID]time.Time{}
+	}
+	at, ok := k.f.exits[k.id]
+	if !ok {
+		at = k.f.h.clk.Now()
+		k.f.exits[k.id] = at
+	}
+	return at, true
+}
+
+func (k *fakeHold) Close() { k.f.mu.Lock(); k.f.closed++; k.f.mu.Unlock() }

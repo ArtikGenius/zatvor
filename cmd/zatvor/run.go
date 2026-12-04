@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -45,6 +46,9 @@ var childControl sysapi.ProcessControl = freeze.Control{}
 // runStatusWait is how long run waits for the daemon's answer about its
 // child; the answer only reads memory, so this is generous.
 const runStatusWait = 5 * time.Second
+
+// statusRetry is how long run keeps asking when the daemon does not answer.
+var statusRetry = 30 * time.Second
 
 // cmdRun is "zatvor run [--group NAME] [--wait SECONDS] -- COMMAND [ARGS...]":
 // the command runs as an ad-hoc protected group of the daemon.
@@ -179,25 +183,60 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 		code = 1
 	}
 
+	// A Ctrl+C that came before this point was the command's (it may have
+	// handled it and gone on): it must not end the wait below.
+	select {
+	case <-ic.hit:
+	default:
+	}
+
 	// The command may have left processes behind (a launcher, a program that
 	// starts itself again): the daemon holds them in the group, so wait for
-	// them too (T11-6). Ctrl+C ends the wait.
+	// them too (T11-6). Ctrl+C now ends the wait. A failed read (the daemon
+	// restarting) is tried again for statusRetry; the run is restored by the
+	// daemon, so giving up early would leave the processes to chance (T11-10).
 	st, err := runStatusOf(dirs, reg.ID)
 	told := false
-	for err == nil && !st.Done {
-		if !told {
-			fmt.Fprintln(stderr, "zatvor run: ждём дочерние процессы…")
-			told = true
+	failingSince := time.Time{}
+	for !(err == nil && st.Done) {
+		if err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+				break // the daemon does not know the run (any more)
+			}
+			if failingSince.IsZero() {
+				failingSince = time.Now()
+			}
+			if time.Since(failingSince) > statusRetry {
+				break
+			}
+		} else {
+			failingSince = time.Time{}
+			if !told {
+				fmt.Fprintln(stderr, "zatvor run: ждём дочерние процессы…")
+				told = true
+			}
 		}
+		interrupted := false
 		select {
 		case <-ic.hit:
-			err = errWaitEnded
+			interrupted = true
 		case <-time.After(500 * time.Millisecond):
-			st, err = runStatusOf(dirs, reg.ID)
 		}
+		if interrupted {
+			err = errWaitEnded
+			break
+		}
+		st, err = runStatusOf(dirs, reg.ID)
 	}
 	// Did the daemon close any of them in freeze? It sets the flag before it
 	// ends a process, so the status read after the exit is enough.
+	if err != nil && !errors.Is(err, errWaitEnded) {
+		var ae *apiError
+		if !(errors.As(err, &ae) && ae.Status == http.StatusNotFound) {
+			fmt.Fprintf(stderr, "zatvor run: could not ask the daemon whether it closed the command: %v\n", err)
+		}
+	}
 	if err == nil || errors.Is(err, errWaitEnded) {
 		if err != nil {
 			st, err = runStatusOf(dirs, reg.ID)
@@ -206,9 +245,6 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 			fmt.Fprintln(stderr, "zatvor run: the daemon closed the command: its traffic did not leave through an allowed address")
 			return exitClosedInFreeze
 		}
-	}
-	if err != nil && !errors.Is(err, errWaitEnded) {
-		fmt.Fprintf(stderr, "zatvor run: could not ask the daemon whether it closed the command: %v\n", err)
 	}
 	return code
 }

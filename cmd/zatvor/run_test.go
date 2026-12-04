@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -35,6 +36,10 @@ func TestHelperChild(t *testing.T) {
 		os.Exit(n)
 	case mode == "sleep":
 		time.Sleep(30 * time.Second)
+	case mode == "intsleep":
+		// Survives Ctrl+C (the CLI forwards it) and ends by itself.
+		signal.Ignore(os.Interrupt)
+		time.Sleep(800 * time.Millisecond)
 	}
 	os.Exit(0)
 }
@@ -366,5 +371,53 @@ func TestRunNotSupportedOnThisOS(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("the command was started")
+	}
+}
+
+// T11-10 (N4): a failed status read (the daemon restarting) does not end the
+// wait for the child processes; it is tried again.
+func TestRunRetriesStatusReads(t *testing.T) {
+	withCreated(t)
+	t.Setenv("ZATVOR_TEST_HELPER", "exit4")
+	var n int
+	var mu sync.Mutex
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"POST /v1/run/check": serve(200, `{"allowed":true}`),
+		"POST /v1/run":       serve(200, okReg),
+		"GET /v1/run/x": func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			n++
+			c := n
+			mu.Unlock()
+			switch {
+			case c <= 2:
+				writeJSON(w, 500, `{"code":"internal","message":"internal error"}`)
+			case c == 3:
+				writeJSON(w, 200, `{"id":"x","done":false,"closed":false}`)
+			default:
+				writeJSON(w, 200, `{"id":"x","done":true,"closed":true}`)
+			}
+		},
+	})
+	code, _, errOut := runCLI(t, f.dataDir)
+	if code != 75 || strings.Contains(errOut, "could not ask") {
+		t.Fatalf("run = %d %q, want 75 after the retries", code, errOut)
+	}
+}
+
+func TestRunGivesUpAskingAfterStatusRetry(t *testing.T) {
+	withCreated(t)
+	t.Setenv("ZATVOR_TEST_HELPER", "exit6")
+	old := statusRetry
+	statusRetry = time.Second
+	t.Cleanup(func() { statusRetry = old })
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"POST /v1/run/check": serve(200, `{"allowed":true}`),
+		"POST /v1/run":       serve(200, okReg),
+		"GET /v1/run/x":      serve(500, `{"code":"internal","message":"internal error"}`),
+	})
+	code, _, errOut := runCLI(t, f.dataDir)
+	if code != 6 || !strings.Contains(errOut, "could not ask") {
+		t.Fatalf("run = %d %q, want the child's 6 and a note", code, errOut)
 	}
 }
