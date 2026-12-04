@@ -23,6 +23,9 @@ type ProbeSet interface {
 	Country(netip.Addr) string
 	// SystemProxyURL is the system proxy for an HTTPS URL, "" for direct.
 	SystemProxyURL() string
+	// Proxied reports whether the IPv6 checks of p leave through a proxy
+	// (probe.ProxiedIPv6, T9-5).
+	Proxied(ctx context.Context, p PathSpec) bool
 }
 
 // Probes is the real ProbeSet over package probe.
@@ -72,6 +75,10 @@ func (r Probes) Country(a netip.Addr) string {
 		return ""
 	}
 	return r.CountryOf(a)
+}
+
+func (r Probes) Proxied(ctx context.Context, p PathSpec) bool {
+	return r.path(p).Proxied(ctx, probe.IPv6Services[0])
 }
 
 func (Probes) SystemProxyURL() string {

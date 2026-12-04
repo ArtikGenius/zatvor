@@ -339,6 +339,15 @@ func (f *Freezer) Hold(ids ...sysapi.ProcID) {
 	}
 }
 
+// Release ends Hold for ids.
+func (f *Freezer) Release(ids ...sysapi.ProcID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.held = slices.DeleteFunc(f.held, func(h sysapi.ProcID) bool {
+		return slices.ContainsFunc(ids, func(id sysapi.ProcID) bool { return sameProc(h, id) })
+	})
+}
+
 func (f *Freezer) isHeld(id sysapi.ProcID) bool {
 	return slices.ContainsFunc(f.held, func(h sysapi.ProcID) bool { return sameProc(h, id) })
 }

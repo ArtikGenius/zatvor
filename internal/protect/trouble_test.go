@@ -1,7 +1,9 @@
 package protect
 
 import (
+	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -120,6 +122,7 @@ func TestDNSConfigVerdictClearedOnModeSwitch(t *testing.T) {
 // IPv6 check that stays unknown is unknown for the verdict, never ok.
 func TestIPv6UnknownIsNotOK(t *testing.T) {
 	h := newHarness(t, protOnly(pathGroup("claude", claudeExe)))
+	h.pr.direct = map[PathKind]bool{PathSystem: true} // no system proxy: a direct path
 	h.pr.ip6 = probe.StatusUnknown
 	h.tbl.set(proc(100, claudeExe))
 	h.start()
@@ -186,5 +189,158 @@ func TestAdoptUnverifiedLeftAlone(t *testing.T) {
 	es, err := freezer.Load(jpath)
 	if err != nil || len(es) != 1 || es[0].ID.PID != 100 || !es[0].ID.Created.Equal(a.ID.Created) {
 		t.Fatalf("journal %+v %v, want the entry kept", es, err)
+	}
+}
+
+// TestIPv4OnlyExitKeepsAppsRunning (T9-5): behind a VPN exit without IPv6
+// the IPv6 probe through our proxy has no answers; with IPv4 ok on that
+// path there is no IPv6 egress to leak, so the group stays ok.
+func TestIPv4OnlyExitKeepsAppsRunning(t *testing.T) {
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.run(2 * time.Minute)
+	if g := h.group("claude"); g.State != fsm.StateOK {
+		t.Fatalf("IPv4-only exit: %+v, want ok", g)
+	}
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 0 {
+		t.Fatalf("suspends %d, want none", n)
+	}
+	// Protection-only behind an HTTP proxy: the same.
+	h2 := newHarness(t, protOnly(pathGroup("claude", claudeExe)))
+	h2.tbl.set(proc(100, claudeExe))
+	h2.start()
+	h2.waitState("claude", fsm.StateOK, 15*time.Second)
+	h2.run(30 * time.Second)
+	if g := h2.group("claude"); g.State != fsm.StateOK || h2.ctl.get(h2.ctl.suspends, 100) != 0 {
+		t.Fatalf("protection-only behind a proxy: %+v", g)
+	}
+	if v := h2.m.View(); v.Checks.IPv6.Status != "none" {
+		t.Fatalf("ipv6 check %+v, want none", v.Checks.IPv6)
+	}
+}
+
+// TestUnknownInOKGroupRetriesFast (T9-6.1): one unknown verdict in a group
+// that is still ok is looked at again on the trouble cadence (2 s), not the
+// mode's 60 s.
+func TestUnknownInOKGroupRetriesFast(t *testing.T) {
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.run(5 * time.Second)
+	n := h.roundsDone()
+	h.pr.mu.Lock()
+	delete(h.pr.ip4, PathSystem) // the next IP check is unknown
+	h.pr.mu.Unlock()
+	for i := 0; h.roundsDone() == n; i++ {
+		if i > 300 {
+			t.Fatal("no round in 75 s")
+		}
+		h.run(scanFast)
+	}
+	if g := h.group("claude"); g.State != fsm.StateOK {
+		t.Fatalf("after one unknown: %+v, want still ok", g)
+	}
+	h.run(troubleFast + scanFast)
+	if got := h.roundsDone(); got < n+2 {
+		t.Fatalf("rounds %d 2.25 s after the first unknown, want the second look (%d)", got, n+2)
+	}
+}
+
+// TestAdoptRetriedAfterFailedSnapshot (T9-6.2): when the first process
+// table read fails, the journal is adopted at the next good scan; the View
+// says so meanwhile, and the adopted processes are resumed after an ok.
+func TestAdoptRetriedAfterFailedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	jpath := filepath.Join(dir, "freezes.json")
+	a := proc(100, claudeExe)
+	prev, err := freezer.New(newControl(), jpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev.Freeze("claude", []ptable.Proc{a})
+	h := newHarness(t, protOnly(pathGroup("claude", claudeExe)), func(h *harness, d *Deps) {
+		fz, err := freezer.New(h.ctl, jpath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Freezer = fz
+	})
+	gate := make(chan struct{})
+	h.setGate(gate)
+	h.tbl.set(a)
+	h.tbl.fail = 1
+	h.startNoSettle()
+	h.settle()
+	h.run(scanFast)
+	if g := h.group("claude"); g.State != fsm.StateSuspect || g.Reason != "restart" {
+		t.Fatalf("after the retried adoption: %+v", g)
+	}
+	h.setGate(nil)
+	close(gate)
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	if n := h.ctl.get(h.ctl.resumes, 100); n != 1 {
+		t.Fatalf("adopted process resumed %d times, want 1", n)
+	}
+	h.tbl.fail = 0
+	// Shown while pending.
+	h2 := newHarness(t, protOnly(pathGroup("claude", claudeExe)))
+	h2.tbl.fail = 1 << 30
+	h2.start()
+	if v := h2.m.View(); !slices.Contains(v.Warnings, "adopt_pending") {
+		t.Fatalf("warnings %v, want adopt_pending", v.Warnings)
+	}
+}
+
+// TestSuspendFailureNotLooped (T9-6.3): a process the freezer cannot
+// suspend (not access denied) is shown as not frozen; the group does not
+// freeze, note and close again every minute for it.
+func TestSuspendFailureNotLooped(t *testing.T) {
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
+	h.ctl.failSuspend = map[int]error{100: errors.New("suspend failed")}
+	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.run(scanFast)
+	if a := h.group("claude").Apps; len(a) != 1 || a[0].Status != StatusFreezeFailed {
+		t.Fatalf("apps %+v, want freeze_failed", a)
+	}
+	h.run(5 * time.Minute)
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 1 {
+		t.Fatalf("suspend tried %d times in one episode, want 1", n)
+	}
+	if fr := h.history("frozen"); len(fr) != 1 {
+		t.Fatalf("frozen history %d events, want 1", len(fr))
+	}
+	if a := h.group("claude").Apps; a[0].Status != StatusFreezeFailed {
+		t.Fatalf("apps %+v after 5 min, want freeze_failed", a)
+	}
+}
+
+// TestConfigureKeepsDNSConfigVerdict (T9-6.4): a configuration change
+// re-runs the DNS config analysis at once, so no round in flight can see a
+// cleared verdict and resume a dns_config group.
+func TestConfigureKeepsDNSConfigVerdict(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", `C:\Users\u\AppData\Local`)
+	g := settings.Group{ID: "claude", Name: "Claude", Apps: []settings.AppRef{{Catalog: "claude"}}, Rule: nlRule()}
+	p := tunnelMode(g)
+	h := newHarness(t, p)
+	h.eng.set(func(s *engine.State) { s.Ports.Mixed = 20800 })
+	h.eng.cfg = cfgJSON(`{"domainStrategy":"IPIfNonMatch","rules":[{"domain":["domain:chatgpt.com"],"outboundTag":"proxy"},{"network":"tcp,udp","outboundTag":"direct"}]}`, "")
+	h.tbl.set(proc(100, `C:\Users\u\AppData\Local\AnthropicClaude\claude.exe`))
+	h.start()
+	h.waitState("claude", fsm.StateSuspect, 15*time.Second)
+	h.stop() // no loop pass between the change and the check
+	p.CloseAfterSec = 120
+	if err := h.m.Configure(p); err != nil {
+		t.Fatal(err)
+	}
+	h.m.mu.Lock()
+	dns := h.m.groups[0].dns
+	h.m.mu.Unlock()
+	if dns != "bad" {
+		t.Fatalf("after Configure the DNS verdict is %q, want bad at once", dns)
 	}
 }

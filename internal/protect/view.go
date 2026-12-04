@@ -16,6 +16,9 @@ const (
 	StatusClosed     = "closed"
 	StatusElevated   = "elevated" // R3.8: cannot be suspended, never counted as protected
 	StatusBypass     = "bypass"   // D4: goes around the system proxy
+	// StatusFreezeFailed: the freeze of a process failed (not access
+	// denied); it runs, and is not tried again in this episode.
+	StatusFreezeFailed = "freeze_failed"
 )
 
 // View warnings (stable codes the UI words).
@@ -23,6 +26,9 @@ const (
 	warningTrustedProxyMode = "trusted_proxy_mode" // a trusted network while our proxy mode is on (K22)
 	warningDNSResolver      = "dns_resolver"       // whoami: the resolver is not in the exit country (D5: warning only)
 	warningGiveUp           = "giveup"             // the supervisor gave up and left apps frozen
+	// adopt_pending: the process table could not be read at start; what
+	// the previous run froze stays frozen, untouched, until it can be.
+	warningAdoptPending = "adopt_pending"
 	// own_unknown: our web-view folder is unknown, so a user rule could
 	// match our own web view (K1); freezing is not stopped by it. The daemon
 	// always derives the folder, so this shows only if that ever fails.

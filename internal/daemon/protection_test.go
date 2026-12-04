@@ -88,9 +88,10 @@ func (stubProbes) Trace(_ context.Context, _ protect.PathSpec, _ string, gen uin
 func (stubProbes) Resolver(context.Context, uint64) probe.DNSResult {
 	return probe.DNSResult{Status: probe.StatusUnknown}
 }
-func (stubProbes) TimeZone() string          { return "" }
-func (stubProbes) Country(netip.Addr) string { return "" }
-func (stubProbes) SystemProxyURL() string    { return "" }
+func (stubProbes) TimeZone() string                               { return "" }
+func (stubProbes) Country(netip.Addr) string                      { return "" }
+func (stubProbes) SystemProxyURL() string                         { return "" }
+func (stubProbes) Proxied(context.Context, protect.PathSpec) bool { return true }
 
 // TestProtectionWired: the API reaches the manager, a configuration is
 // saved to settings.json and undone, PUT /v1/settings leaves protection

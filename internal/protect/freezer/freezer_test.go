@@ -626,4 +626,11 @@ func TestHoldLeavesEntryAlone(t *testing.T) {
 	if got := entryPIDs(journal(t, path), "g"); !slices.Equal(got, []int{100}) {
 		t.Fatalf("journal g = %v, want the held 100 kept", got)
 	}
+	f.Release(a.ID)
+	if err := f.Resume("g"); err != nil {
+		t.Fatal(err)
+	}
+	if got := entryPIDs(journal(t, path), "g"); len(got) != 0 {
+		t.Fatalf("journal g after release and resume = %v, want empty", got)
+	}
 }

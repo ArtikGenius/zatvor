@@ -451,8 +451,8 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 // ownProcs is Zatvor's own set (K1, D1): the directory of the running
 // zatvord, our web-view data folder, and the exact processes of this
 // daemon, its supervisor and its Xray. Each counts only with the creation
-// time read while it was surely ours (a zero one matches nothing), so a
-// reused PID is never taken for ours. The processes "zatvor run" starts
+// time read while it was surely ours, so a reused PID is never taken for
+// ours (a zero one matches only a snapshot entry without a creation time). The processes "zatvor run" starts
 // are not ours.
 func ownProcs(exe string, env func(string) string, procs ...sysapi.ProcID) match.Own {
 	o := match.Own{WebViewDataDir: webViewDataDir(env)}
@@ -470,7 +470,7 @@ func ownProcs(exe string, env func(string) string, procs ...sysapi.ProcID) match
 // supervisorProc pins the supervisor's PID to its creation time. The
 // supervisor started this daemon, so it is older: a process under that
 // PID that is not older is another one (the supervisor is gone), and the
-// PID is kept without a creation time, which matches nothing.
+// PID is kept without a creation time (see ownProcs).
 func supervisorProc(pid int, self time.Time) sysapi.ProcID {
 	if pid <= 0 {
 		return sysapi.ProcID{}

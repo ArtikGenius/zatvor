@@ -79,8 +79,9 @@ func (*switchProbes) Trace(_ context.Context, _ protect.PathSpec, _ string, gen 
 func (*switchProbes) Resolver(context.Context, uint64) probe.DNSResult {
 	return probe.DNSResult{Status: probe.StatusUnknown}
 }
-func (*switchProbes) TimeZone() string       { return "" }
-func (*switchProbes) SystemProxyURL() string { return "" }
+func (*switchProbes) TimeZone() string                               { return "" }
+func (*switchProbes) SystemProxyURL() string                         { return "" }
+func (*switchProbes) Proxied(context.Context, protect.PathSpec) bool { return true }
 func (*switchProbes) Country(a netip.Addr) string {
 	if a == sysNL {
 		return "NL"

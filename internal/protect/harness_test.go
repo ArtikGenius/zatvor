@@ -2,6 +2,7 @@ package protect
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -73,12 +74,17 @@ type fakeTable struct {
 	mu        sync.Mutex
 	procs     []ptable.Proc
 	snapshots int
+	fail      int // the next fail snapshots fail
 }
 
 func (f *fakeTable) Snapshot() ([]ptable.Proc, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.snapshots++
+	if f.fail > 0 {
+		f.fail--
+		return nil, errors.New("process table unavailable")
+	}
 	return slices.Clone(f.procs), nil
 }
 
@@ -97,6 +103,7 @@ type fakeControl struct {
 	mu                        sync.Mutex
 	suspends, resumes, closes map[int]int
 	calls                     []string
+	failSuspend               map[int]error
 }
 
 func newControl() *fakeControl {
@@ -108,7 +115,7 @@ func (c *fakeControl) Suspend(id sysapi.ProcID) error {
 	defer c.mu.Unlock()
 	c.suspends[id.PID]++
 	c.calls = append(c.calls, "suspend")
-	return nil
+	return c.failSuspend[id.PID]
 }
 
 func (c *fakeControl) Resume(id sysapi.ProcID) error {
@@ -170,7 +177,12 @@ type fakeProbes struct {
 	gate    chan struct{} // when set, IP waits for a value
 	ipCalls int
 	proxy   string
-	ip6     probe.Status // the IPv6 status ("" is none: no IPv6 route)
+	// ip6 overrides the raw IPv6 status. By default it is what a real
+	// probe gives behind an IPv4-only exit: unknown with no answers on a
+	// proxied path (the proxy answers 502, or 200 and closes), none on a
+	// direct one (the OS has no IPv6 route).
+	ip6    probe.Status
+	direct map[PathKind]bool // path kinds that resolve to no proxy
 }
 
 func newProbes() *fakeProbes {
@@ -194,7 +206,11 @@ func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64)
 	f.paths = append(f.paths, p)
 	if family == 6 {
 		st := f.ip6
-		if st == "" {
+		switch {
+		case st != "":
+		case f.isProxied(p):
+			st = probe.StatusUnknown
+		default:
 			st = probe.StatusNone
 		}
 		return probe.Result{Gen: gen, Status: st}
@@ -224,7 +240,15 @@ func (f *fakeProbes) TimeZone() string               { return "NL" }
 func (f *fakeProbes) Country(a netip.Addr) string    { return countryOf(a) }
 func (f *fakeProbes) SystemProxyURL() string         { f.mu.Lock(); defer f.mu.Unlock(); return f.proxy }
 func (f *fakeProbes) setIP(k PathKind, a netip.Addr) { f.mu.Lock(); f.ip4[k] = a; f.mu.Unlock() }
-func (f *fakeProbes) calls() int                     { f.mu.Lock(); defer f.mu.Unlock(); return f.ipCalls }
+func (f *fakeProbes) isProxied(p PathSpec) bool      { return p.Kind != PathDirect && !f.direct[p.Kind] }
+
+func (f *fakeProbes) Proxied(_ context.Context, p PathSpec) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.isProxied(p)
+}
+
+func (f *fakeProbes) calls() int { f.mu.Lock(); defer f.mu.Unlock(); return f.ipCalls }
 func (f *fakeProbes) setTrace(host string, r *probe.TraceResult) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
