@@ -414,6 +414,9 @@ func (h *harness) settle() {
 		}
 		time.Sleep(200 * time.Microsecond)
 	}
+	h.m.mu.Lock()
+	h.t.Logf("not idle: started=%v blocked=%v armed-now=%v inflight=%d scopedLive=%d results=%d kick=%d net=%d want=%v nextScan-now=%v nextProbe-now=%v", h.m.started, h.m.blocked, h.m.armedAt.Sub(h.clk.Now()), h.m.inflight, h.m.scopedLive, len(h.m.results), len(h.m.kick), len(h.net), h.m.wantGroups, h.m.nextScan.Sub(h.clk.Now()), h.m.nextProbe.Sub(h.clk.Now()))
+	h.m.mu.Unlock()
 	h.t.Fatal("the manager did not settle")
 }
 

@@ -425,6 +425,7 @@ func TestScopedRoundsAreThrottledAndDoNotStarveRegularOnes(t *testing.T) {
 		for i := 0; i < 120; i++ { // 30 s of fake time
 			if poll && i%2 == 0 {
 				h.m.RunCheck("other") // pending: the group is idle and unknown
+				h.settle()
 			}
 			h.run(250 * time.Millisecond)
 		}
@@ -602,9 +603,11 @@ func TestSlowScopedRoundDoesNotDelayRegularRounds(t *testing.T) {
 		for i := 0; i < 240; i++ { // 60 s of fake time
 			if poll && i%2 == 0 {
 				h.m.RunCheck("slow") // a --wait poll
+				h.settle()
 			}
 			h.clk.Advance(250 * time.Millisecond)
 			time.Sleep(3 * time.Millisecond) // the loop and the probe goroutines run
+			h.settle()
 		}
 		h.m.mu.Lock()
 		defer h.m.mu.Unlock()
@@ -655,6 +658,7 @@ func TestScopedCadenceStepsToTroubleSlow(t *testing.T) {
 		h.m.mu.Unlock()
 		for i := 0; i < int(d/(250*time.Millisecond)); i++ {
 			h.m.RunCheck("slow")
+			h.settle() // the loop has seen the request before the clock moves
 			h.run(250 * time.Millisecond)
 		}
 		h.m.mu.Lock()
