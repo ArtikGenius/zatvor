@@ -19,6 +19,10 @@ const (
 	// (a run's address checks), like the trouble cadence.
 	scopedEvery = 2 * time.Second
 
+	// wakeFloor is the least sleep of the loop, so a pending request can
+	// never make it spin.
+	wakeFloor = 50 * time.Millisecond
+
 	troubleFast    = 2 * time.Second  // trouble: probes every 2 s ...
 	troubleFastFor = time.Minute      // ... for the first minute ...
 	troubleSlow    = 10 * time.Second // ... then every 10 s (K24)

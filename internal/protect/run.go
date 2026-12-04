@@ -300,7 +300,7 @@ func (m *Manager) holdRuns(now time.Time, procs []ptable.Proc, own match.Own) (t
 		if trees == nil {
 			trees = map[*group][]ptable.Proc{}
 		}
-		exited := m.syncHolds(g, now)
+		exited := m.syncHolds(g, now, procs)
 		for _, p := range match.Held(procs, g.run.tracked, exited, match.Own{}) {
 			claimed[p.ID.PID] = true
 		}
@@ -318,13 +318,17 @@ func (m *Manager) holdRuns(now time.Time, procs []ptable.Proc, own match.Own) (t
 // syncHolds notices the exits of held processes, releases the handles of
 // the ones noticed at an earlier scan, and returns the exited ones whose
 // orphans this scan collects (T11-8).
-func (m *Manager) syncHolds(g *group, now time.Time) []match.Exit {
+func (m *Manager) syncHolds(g *group, now time.Time, procs []ptable.Proc) []match.Exit {
 	var out []match.Exit
 	for id, hp := range g.run.holds {
 		switch {
 		case hp.noticed.IsZero():
-			if at, ex := hp.h.Exited(); ex {
-				hp.exitAt, hp.noticed = at, now
+			// Noticed only once the snapshot too has lost the process, so
+			// its orphans are collected from the same view (T11-11).
+			if !slices.ContainsFunc(procs, func(p ptable.Proc) bool { return sameID(p.ID, id) }) {
+				if at, ex := hp.h.Exited(); ex {
+					hp.exitAt, hp.noticed = at, now
+				}
 			}
 		case hp.noticed.Before(now):
 			hp.h.Close()

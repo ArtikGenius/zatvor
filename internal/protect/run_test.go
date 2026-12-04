@@ -573,3 +573,124 @@ func TestRunIDsAreUnique(t *testing.T) {
 		h.m.runs[id] = &runRec{id: id}
 	}
 }
+
+// slowScopedHarness: "fast" is a running group, "slow" an idle catalog group
+// whose traces never answer within 10 s, so every scoped round of it runs
+// into the timeout (T11-11).
+func slowScopedHarness(t *testing.T, slow bool) *harness {
+	t.Helper()
+	other := settings.Group{ID: "slow", Name: "slow", Apps: []settings.AppRef{{Catalog: "claude"}}, Rule: nlRule()}
+	h := newHarness(t, protOnly(pathGroup("fast", cursorExe), other))
+	h.pr.setTrace("claude.ai", &probe.TraceResult{Status: probe.StatusUnknown})
+	if slow {
+		h.slowTraces("claude.ai", 10*time.Second)
+	}
+	h.tbl.set(proc(100, cursorExe))
+	h.start()
+	h.waitState("fast", fsm.StateOK, 15*time.Second)
+	return h
+}
+
+// T11-11: a scoped round that runs into the 10 s probe timeout does not hold
+// another group's regular rounds back.
+func TestSlowScopedRoundDoesNotDelayRegularRounds(t *testing.T) {
+	measure := func(poll bool) int {
+		h := slowScopedHarness(t, true)
+		h.m.mu.Lock()
+		reg0 := h.m.regularRounds
+		h.m.mu.Unlock()
+		for i := 0; i < 240; i++ { // 60 s of fake time
+			if poll && i%2 == 0 {
+				h.m.RunCheck("slow") // a --wait poll
+			}
+			h.clk.Advance(250 * time.Millisecond)
+			time.Sleep(3 * time.Millisecond) // the loop and the probe goroutines run
+		}
+		h.m.mu.Lock()
+		defer h.m.mu.Unlock()
+		return h.m.regularRounds - reg0
+	}
+	quiet := measure(false)
+	busy := measure(true)
+	if quiet < 8 {
+		t.Fatalf("quiet baseline made only %d regular rounds in 60 s", quiet)
+	}
+	if busy < quiet-1 {
+		t.Fatalf("regular rounds fell from %d to %d while a slow scoped round ran", quiet, busy)
+	}
+}
+
+// T11-11: a scoped round in flight (and a request waiting) never makes the
+// loop wake sooner than the floor.
+func TestNextWakeDoesNotSpinWhileScopedRoundInFlight(t *testing.T) {
+	h := slowScopedHarness(t, false)
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	now := h.clk.Now()
+	h.m.nextScan = now.Add(scanSlow)
+	h.m.nextProbe = now.Add(ipEveryOnly)
+	g := h.m.find("slow")
+	g.scopedFlight = true
+	h.m.wantGroups["slow"] = true
+	if w := h.m.nextWake(now); w.Sub(now) < scanSlow {
+		t.Fatalf("woke in %v with a scoped round in flight, want %v", w.Sub(now), scanSlow)
+	}
+	// A request that is due, but a scan sooner than the floor away, still
+	// cannot make the loop spin.
+	g.scopedFlight = false
+	g.scopedAt = now.Add(-time.Hour)
+	h.m.nextScan = now
+	if w := h.m.nextWake(now); w.Sub(now) < wakeFloor {
+		t.Fatalf("woke in %v, floor is %v", w.Sub(now), wakeFloor)
+	}
+}
+
+// T11-11: repeated requests follow the trouble cadence: 2 s for the first
+// minute, then 10 s.
+func TestScopedCadenceStepsToTroubleSlow(t *testing.T) {
+	h := slowScopedHarness(t, false)
+	count := func(d time.Duration) int {
+		h.m.mu.Lock()
+		s0 := h.m.scopedRounds
+		h.m.mu.Unlock()
+		for i := 0; i < int(d/(250*time.Millisecond)); i++ {
+			h.m.RunCheck("slow")
+			h.run(250 * time.Millisecond)
+		}
+		h.m.mu.Lock()
+		defer h.m.mu.Unlock()
+		return h.m.scopedRounds - s0
+	}
+	first := count(troubleFastFor)
+	if first < 20 || first > 31 {
+		t.Fatalf("%d scoped rounds in the first minute, want about 30 (every %v)", first, scopedEvery)
+	}
+	later := count(100 * time.Second)
+	if later < 8 || later > 12 {
+		t.Fatalf("%d scoped rounds in the next 100 s, want about 10 (every %v)", later, troubleSlow)
+	}
+}
+
+// T11-11: an exit is noticed only when the scan's own snapshot has lost the
+// process too; otherwise its orphans would be looked for in a view that still
+// lists the parent, and the handle released before they are collected.
+func TestRunNoticesExitOnlyWhenSnapshotLostTheProcess(t *testing.T) {
+	h := runHarness(t)
+	hd, err := h.m.StartRun(spec(h, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.waitState(hd.Group, fsm.StateOK, 15*time.Second)
+	root := proc(60, "")
+	h.tbl.set(proc(50, cliExe)) // the root has exited now, the older snapshot below still lists it
+	h.m.mu.Lock()
+	defer h.m.mu.Unlock()
+	g := h.m.find(hd.Group)
+	now := h.clk.Now()
+	if ex := h.m.syncHolds(g, now, []ptable.Proc{proc(50, cliExe), root}); len(ex) != 0 {
+		t.Fatalf("exit noticed from a snapshot that still lists the process: %+v", ex)
+	}
+	if ex := h.m.syncHolds(g, now, []ptable.Proc{proc(50, cliExe)}); len(ex) != 1 || ex[0].ID != root.ID {
+		t.Fatalf("exit not collected once the snapshot lost the process: %+v", ex)
+	}
+}

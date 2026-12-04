@@ -127,9 +127,13 @@ type group struct {
 	verdict   rules.Verdict // the last verdict fed
 	// verdictGen is the generation of verdict.
 	verdictGen uint64
-	// scopedAt is when a scoped round of its own last started.
-	scopedAt time.Time
-	leaking  bool // a bypass leak was recorded for the current run
+	// scopedAt is when a scoped round of its own last started; scopedSince
+	// is when the current run of requests began (the trouble cadence is
+	// counted from it, T11-11); scopedFlight is set while that round runs.
+	scopedAt     time.Time
+	scopedSince  time.Time
+	scopedFlight bool
+	leaking      bool // a bypass leak was recorded for the current run
 	// run is set for an ad-hoc "zatvor run" group (not in settings).
 	run *runState
 }
@@ -197,6 +201,8 @@ type Manager struct {
 	runsSaved     time.Time
 	regularRounds int // rounds that were not scoped (tests)
 	scopedRounds  int // scoped rounds (tests)
+	scopedLive    int // scoped rounds in flight (tests)
+	wakes         int // nextWake calls (tests)
 	pausedUntil   time.Time
 
 	trusted    bool
@@ -386,19 +392,22 @@ func (m *Manager) poke() {
 }
 
 func (m *Manager) nextWake(now time.Time) time.Time {
+	m.wakes++
 	far := now.Add(scanSlow)
 	ts := []time.Time{m.nextScan}
 	if m.inflight == 0 && len(m.probeNeed()) > 0 {
 		ts = append(ts, m.nextProbe)
 	}
 	for id := range m.wantGroups {
-		if g := m.find(id); g != nil {
-			ts = append(ts, g.scopedAt.Add(scopedEvery))
+		// A group whose scoped round is in flight wakes the loop when the
+		// result arrives, not before (T11-11).
+		if g := m.find(id); g != nil && !g.scopedFlight {
+			ts = append(ts, g.scopedAt.Add(scopedGap(g, now)))
 		}
 	}
 	w := earliest(far, ts...)
-	if !w.After(now) {
-		w = now.Add(time.Millisecond)
+	if floor := now.Add(wakeFloor); w.Before(floor) {
+		w = floor
 	}
 	return w
 }
@@ -1088,29 +1097,25 @@ func (m *Manager) maybeProbe(now time.Time) {
 	case !trouble:
 		m.troubleSince = time.Time{}
 	}
-	// A regular round that is due goes first, so a run's checks never delay
-	// the groups' own cadence; a scoped round waits for its turn.
-	regularDue := len(need) > 0 && (m.wantProbe || !now.Before(m.nextProbe))
-	if m.inflight == 0 && m.ctx != nil && len(m.wantGroups) > 0 && !regularDue {
-		var only []*group
+	// Scoped rounds have their own gate, one per group, and never share the
+	// regular one: a scoped round in flight does not hold a regular round
+	// that falls due, and the other way round (T11-11).
+	if m.ctx != nil && len(m.wantGroups) > 0 {
 		for id := range m.wantGroups {
 			g := m.find(id)
 			if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
 				delete(m.wantGroups, id)
 				continue
 			}
-			if now.Sub(g.scopedAt) < scopedEvery {
-				continue // at most one scoped round per group per scopedEvery
+			if g.scopedFlight || now.Sub(g.scopedAt) < scopedGap(g, now) {
+				continue // one round in flight, and the trouble cadence
 			}
-			only = append(only, g)
+			if g.scopedSince.IsZero() || now.Sub(g.scopedAt) > 2*troubleSlow {
+				g.scopedSince = now // a new run of requests
+			}
 			delete(m.wantGroups, id)
-		}
-		if len(only) > 0 {
-			for _, g := range only {
-				g.scopedAt = now
-			}
-			m.startRound(now, only, true)
-			return
+			g.scopedAt, g.scopedFlight = now, true
+			m.startRound(now, []*group{g}, true)
 		}
 	}
 	if len(need) == 0 || m.inflight > 0 || m.ctx == nil {
@@ -1120,6 +1125,15 @@ func (m *Manager) maybeProbe(now time.Time) {
 		return
 	}
 	m.startRound(now, need, false)
+}
+
+// scopedGap is the least time between two scoped rounds of g: the trouble
+// cadence, 2 s for the first minute of requests and 10 s after.
+func scopedGap(g *group, now time.Time) time.Duration {
+	if g.scopedSince.IsZero() || now.Sub(g.scopedSince) < troubleFastFor {
+		return scopedEvery
+	}
+	return troubleSlow
 }
 
 func (m *Manager) groupPaths(g *group) []PathSpec {
@@ -1179,12 +1193,13 @@ func (m *Manager) startRound(now time.Time, need []*group, scoped bool) {
 	}
 	m.seq++
 	r.seq = m.seq
-	m.inflight++
 	if !scoped {
+		m.inflight++
 		m.wantProbe = false
 		m.regularRounds++
 	} else {
 		m.scopedRounds++
+		m.scopedLive++
 	}
 	ctx, ps, results := m.ctx, m.d.Probe, m.results
 	go func() {
@@ -1246,7 +1261,16 @@ func (m *Manager) onResult(now time.Time, res roundResult) {
 	// trouble cadence: 2 s, then 10 s; never back to back (T9-3).
 	want := m.wantProbe
 	missing, unknown := false, false
-	m.inflight--
+	if res.scoped {
+		m.scopedLive--
+		for id := range res.gens {
+			if g := m.find(id); g != nil {
+				g.scopedFlight = false
+			}
+		}
+	} else {
+		m.inflight--
+	}
 	m.rounds++
 	m.sysProxy = res.sysProxy
 	m.updateChecks(now, res)

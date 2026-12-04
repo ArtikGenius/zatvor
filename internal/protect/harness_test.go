@@ -177,6 +177,11 @@ type fakeProbes struct {
 	gate    chan struct{} // when set, IP waits for a value
 	ipCalls int
 	proxy   string
+	// slowHost: a trace of this host answers only after slow of fake
+	// time (a probe that runs into its timeout); clk is that clock.
+	slowHost string
+	slow     time.Duration
+	clk      *fakeClock
 	// ip6 overrides the raw IPv6 status. By default it is what a real
 	// probe gives behind an IPv4-only exit: unknown with no answers on a
 	// proxied path (the proxy answers 502, or 200 and closes), none on a
@@ -222,8 +227,17 @@ func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64)
 	return probe.Result{Gen: gen, Status: probe.StatusOK, Answers: []rules.Answer{{Service: "a", Addr: a}, {Service: "b", Addr: a}, {Service: "c", Addr: a}}}
 }
 
-func (f *fakeProbes) Trace(_ context.Context, p PathSpec, host string, gen uint64) probe.TraceResult {
+func (f *fakeProbes) Trace(ctx context.Context, p PathSpec, host string, gen uint64) probe.TraceResult {
 	f.mu.Lock()
+	if f.slowHost == host && f.clk != nil {
+		wait := f.clk.After(f.slow)
+		f.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	if r, ok := f.trace[host]; ok {
 		r.Gen = gen
@@ -407,11 +421,11 @@ func (h *harness) settle() {
 // queued; a probe in flight counts unless the test holds probes at a gate.
 func (h *harness) idle() bool {
 	h.pr.mu.Lock()
-	gated := h.pr.gate != nil
+	gated := h.pr.gate != nil || h.pr.slowHost != ""
 	h.pr.mu.Unlock()
 	h.m.mu.Lock()
 	defer h.m.mu.Unlock()
-	return h.m.started && h.m.blocked && h.m.armedAt.After(h.clk.Now()) && (gated || h.m.inflight == 0) &&
+	return h.m.started && h.m.blocked && h.m.armedAt.After(h.clk.Now()) && (gated || h.m.inflight == 0 && h.m.scopedLive == 0) &&
 		len(h.m.results) == 0 && len(h.m.kick) == 0 && len(h.net) == 0
 }
 
@@ -429,6 +443,15 @@ func (h *harness) waitRounds(n int) {
 		time.Sleep(200 * time.Microsecond)
 	}
 	h.t.Fatalf("only %d probe rounds, want %d", h.m.rounds, n)
+}
+
+// slowTraces makes the traces of host take d of fake time (a probe that
+// runs into its timeout). A slow probe is in flight across settles, so the
+// harness does not wait for it.
+func (h *harness) slowTraces(host string, d time.Duration) {
+	h.pr.mu.Lock()
+	h.pr.slowHost, h.pr.slow, h.pr.clk = host, d, h.clk
+	h.pr.mu.Unlock()
 }
 
 func (h *harness) setGate(g chan struct{}) { h.pr.mu.Lock(); h.pr.gate = g; h.pr.mu.Unlock() }
