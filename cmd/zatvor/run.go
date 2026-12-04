@@ -7,9 +7,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/ArtikGenius/zatvor/internal/appdir"
+	"github.com/ArtikGenius/zatvor/internal/proc/freeze"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
@@ -24,6 +28,8 @@ const (
 	// exitClosedInFreeze (75): the daemon closed the command in freeze
 	// (the exit address was not allowed and protection closed it).
 	exitClosedInFreeze = 75
+	// exitInterrupted (130): Ctrl+C before the command started.
+	exitInterrupted = 130
 	// exitNoCommand (127): the command could not be started.
 	exitNoCommand = 127
 )
@@ -31,6 +37,10 @@ const (
 // processCreated reads a process's creation time (a seam for tests; the
 // daemon's process table only exists on Windows today).
 var processCreated = ptable.Created
+
+// childControl suspends, resumes and ends the command this CLI started, on
+// its verified handle. A seam so tests wrap it with a guard.
+var childControl sysapi.ProcessControl = freeze.Control{}
 
 // runStatusWait is how long run waits for the daemon's answer about its
 // child; the answer only reads memory, so this is generous.
@@ -78,6 +88,10 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 	if err != nil {
 		return unavailable("%v; the command was not started", err)
 	}
+	// Interrupts are caught from here on: before the command is resumed one
+	// ends the run (and the suspended child), after that it reaches the child.
+	ic := watchInterrupts()
+	defer ic.stop()
 	deadline := time.Now().Add(time.Duration(*wait) * time.Second)
 	for {
 		var dec protect.RunDecision
@@ -87,14 +101,27 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 		if dec.Allowed {
 			break
 		}
-		if !time.Now().Before(deadline) {
-			return unavailable("%s; the command was not started", runReason(dec))
+		// A bad address or an unknown group does not get better by waiting;
+		// an unverified one, a tunnel still coming up or a pause may.
+		if final := dec.Reason == "exit_not_allowed" || dec.Reason == "no_group"; final || !time.Now().Before(deadline) {
+			hint := ""
+			if dec.Pending && *wait == 0 {
+				hint = " (try --wait 10)"
+			}
+			return unavailable("%s; the command was not started%s", runReason(dec), hint)
 		}
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ic.hit:
+			return exitInterrupted
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 
 	self, err := processCreated(os.Getpid())
 	if err != nil {
+		if errors.Is(err, ptable.ErrUnsupported) {
+			return unavailable("zatvor run is not supported on this OS yet")
+		}
 		return unavailable("cannot read this process's creation time: %v", err)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -107,6 +134,7 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 		fmt.Fprintf(stderr, "zatvor run: cannot start %q: %v\n", argv[0], err)
 		return exitNoCommand
 	}
+	ic.cmd.Store(cmd)
 	// The child's handle stays open in cmd.Process until Wait, so its PID
 	// cannot be reused and its creation time is the child's own.
 	created, err := processCreated(cmd.Process.Pid)
@@ -126,14 +154,20 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 		_ = cmd.Wait()
 		return unavailable("the command could not be put under protection: %v; it was stopped", err)
 	}
+	select {
+	case <-ic.hit: // interrupted before the command ever ran
+		killChild(cmd, id)
+		_ = cmd.Wait()
+		fmt.Fprintln(stderr, "zatvor run: interrupted before the command started; it was stopped")
+		return exitInterrupted
+	default:
+	}
 	if err := resumeChild(cmd, id); err != nil {
 		killChild(cmd, id)
 		_ = cmd.Wait()
 		return unavailable("cannot let the command start: %v; it was stopped", err)
 	}
-	stop := handleInterrupts(cmd)
 	werr := cmd.Wait()
-	stop()
 	code := 0
 	var ee *exec.ExitError
 	switch {
@@ -145,21 +179,87 @@ func cmdRun(args []string, env func(string) string, stdin io.Reader, stdout, std
 		code = 1
 	}
 
-	// Did the daemon close it in freeze? It sets the flag before it ends
-	// the process, so one read after the exit is enough.
-	sc, err := connect(dirs, runStatusWait)
-	if err == nil {
-		var st protect.RunStatus
-		if err = sc.getJSON("GET", "/v1/run/"+reg.ID, &st); err == nil && st.Closed {
+	// The command may have left processes behind (a launcher, a program that
+	// starts itself again): the daemon holds them in the group, so wait for
+	// them too (T11-6). Ctrl+C ends the wait.
+	st, err := runStatusOf(dirs, reg.ID)
+	told := false
+	for err == nil && !st.Done {
+		if !told {
+			fmt.Fprintln(stderr, "zatvor run: ждём дочерние процессы…")
+			told = true
+		}
+		select {
+		case <-ic.hit:
+			err = errWaitEnded
+		case <-time.After(500 * time.Millisecond):
+			st, err = runStatusOf(dirs, reg.ID)
+		}
+	}
+	// Did the daemon close any of them in freeze? It sets the flag before it
+	// ends a process, so the status read after the exit is enough.
+	if err == nil || errors.Is(err, errWaitEnded) {
+		if err != nil {
+			st, err = runStatusOf(dirs, reg.ID)
+		}
+		if err == nil && st.Closed {
 			fmt.Fprintln(stderr, "zatvor run: the daemon closed the command: its traffic did not leave through an allowed address")
 			return exitClosedInFreeze
 		}
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errWaitEnded) {
 		fmt.Fprintf(stderr, "zatvor run: could not ask the daemon whether it closed the command: %v\n", err)
 	}
 	return code
 }
+
+// errWaitEnded: the user interrupted the wait for the child processes.
+var errWaitEnded = errors.New("wait ended")
+
+// runStatusOf asks the daemon about a run.
+func runStatusOf(dirs appdir.Dirs, id string) (protect.RunStatus, error) {
+	var st protect.RunStatus
+	c, err := connect(dirs, runStatusWait)
+	if err != nil {
+		return st, err
+	}
+	err = c.getJSON("GET", "/v1/run/"+id, &st)
+	return st, err
+}
+
+// interrupts catches Ctrl+C (and termination) for the whole run, from before
+// the command starts. hit says one arrived; after Start the signal also goes
+// to the child where the OS does not do that itself (forwardSignal).
+type interrupts struct {
+	sig  chan os.Signal
+	hit  chan struct{}
+	cmd  atomic.Pointer[exec.Cmd]
+	done chan struct{}
+}
+
+func watchInterrupts() *interrupts {
+	ic := &interrupts{sig: make(chan os.Signal, 4), hit: make(chan struct{}, 1), done: make(chan struct{})}
+	signal.Notify(ic.sig, interruptSignals...)
+	go func() {
+		for {
+			select {
+			case s := <-ic.sig:
+				select {
+				case ic.hit <- struct{}{}:
+				default:
+				}
+				if c := ic.cmd.Load(); c != nil {
+					forwardSignal(c, s)
+				}
+			case <-ic.done:
+				return
+			}
+		}
+	}()
+	return ic
+}
+
+func (ic *interrupts) stop() { signal.Stop(ic.sig); close(ic.done) }
 
 // runReason is the one-line reason a command is not allowed.
 func runReason(d protect.RunDecision) string {

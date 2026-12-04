@@ -91,6 +91,8 @@ type Deps struct {
 	// file. Empty: not used.
 	GiveUpPath string
 	ExitsPath  string
+	// RunsPath is runs.json, the live "zatvor run" groups (T11-3).
+	RunsPath string
 	// OnChange is told every new View (the daemon publishes the SSE event;
 	// the API coalesces it). Called with the manager's lock held: it must
 	// not block or call back.
@@ -120,7 +122,9 @@ type group struct {
 	ev        evidence
 	dns       rules.Verdict // D5 analysis of its services; "" when not analysed
 	verdict   rules.Verdict // the last verdict fed
-	leaking   bool          // a bypass leak was recorded for the current run
+	// verdictGen is the generation of verdict.
+	verdictGen uint64
+	leaking    bool // a bypass leak was recorded for the current run
 	// run is set for an ad-hoc "zatvor run" group (not in settings).
 	run *runState
 }
@@ -156,8 +160,11 @@ type round struct {
 	groupTraces map[string][]traceKey
 	paths       []PathSpec
 	traces      []traceKey
-	dns         bool
-	seq         uint64
+	// scoped: a round for the groups named at the registration or check of
+	// a "zatvor run" only; it does not move the regular cadence (M6).
+	scoped bool
+	dns    bool
+	seq    uint64
 }
 
 type roundResult struct {
@@ -180,6 +187,9 @@ type Manager struct {
 	prev        *settings.Protection // Undo
 	groups      []*group
 	runs        map[string]*runRec // outcomes of ad-hoc runs by id
+	wantGroups  map[string]bool    // groups to probe alone at the next chance
+	runsDirty   bool
+	runsSaved   time.Time
 	pausedUntil time.Time
 
 	trusted    bool
@@ -258,7 +268,7 @@ func New(d Deps) *Manager {
 	if d.Save == nil {
 		d.Save = func(settings.Protection) error { return nil }
 	}
-	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{}, runs: map[string]*runRec{},
+	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{}, runs: map[string]*runRec{}, wantGroups: map[string]bool{},
 		results: make(chan roundResult, 4), kick: make(chan struct{}, 1), routeDue: true, dnsDue: true}
 	for _, a := range d.Catalog {
 		m.cat[a.ID] = a
@@ -383,6 +393,7 @@ func (m *Manager) nextWake(now time.Time) time.Time {
 func (m *Manager) begin(now time.Time) {
 	m.checkGateway(now)
 	m.loadGiveUp()
+	m.loadRuns(now)
 	procs, err := m.d.Table.Snapshot()
 	if err != nil {
 		// Nothing can be verified: every journal entry stays frozen and is
@@ -427,6 +438,13 @@ func (m *Manager) adopt(now time.Time, procs []ptable.Proc) {
 	m.applyProcs(now, procs)
 	for id := range adopted {
 		g := m.find(id)
+		if g == nil && strings.HasPrefix(id, "run:") {
+			// A run whose record is lost: never resumed without a verdict
+			// (T11-3); it stays frozen and untouched.
+			m.held = append(m.held, adopted[id]...)
+			m.d.Freezer.Hold(adopted[id]...)
+			continue
+		}
 		if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
 			// Protection is not active for it: nothing keeps it frozen.
 			m.resume(g, id, now)
@@ -528,18 +546,19 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 			exp = append(exp, settings.Group{ID: appKey(gi, ai), Apps: []settings.AppRef{a}})
 		}
 	}
-	trees := match.Match(procs, exp, m.d.Catalog, own)
+	runTrees, claimed := m.holdRuns(now, procs, own)
+	rest := procs
+	if len(claimed) > 0 {
+		// A run's tree belongs to its run group only (T11-4).
+		rest = slices.DeleteFunc(slices.Clone(procs), func(p ptable.Proc) bool { return claimed[p.ID.PID] })
+	}
+	trees := match.Match(rest, exp, m.d.Catalog, own)
 	for gi, g := range m.groups {
 		g.appProcs = make([][]ptable.Proc, len(g.cfg.Apps))
 		g.procs = nil
 		if g.run != nil {
-			tree := match.Descendants(procs, g.run.members, own)
+			tree := runTrees[g]
 			g.appProcs[0], g.procs = tree, tree
-			g.run.members = g.run.members[:0]
-			for _, p := range tree {
-				g.run.members = append(g.run.members, p.ID)
-			}
-			g.run.seen = g.run.seen || len(tree) > 0
 		}
 		for ai := range g.cfg.Apps {
 			if g.run != nil {
@@ -1055,13 +1074,26 @@ func (m *Manager) maybeProbe(now time.Time) {
 	case !trouble:
 		m.troubleSince = time.Time{}
 	}
+	if m.inflight == 0 && m.ctx != nil && len(m.wantGroups) > 0 {
+		var only []*group
+		for id := range m.wantGroups {
+			if g := m.find(id); g != nil && g.fsm.View().State != fsm.StateOff && g.fsm.View().State != fsm.StatePaused {
+				only = append(only, g)
+			}
+		}
+		clear(m.wantGroups)
+		if len(only) > 0 {
+			m.startRound(now, only, true)
+			return
+		}
+	}
 	if len(need) == 0 || m.inflight > 0 || m.ctx == nil {
 		return
 	}
 	if !m.wantProbe && now.Before(m.nextProbe) {
 		return
 	}
-	m.startRound(now, need)
+	m.startRound(now, need, false)
 }
 
 func (m *Manager) groupPaths(g *group) []PathSpec {
@@ -1078,9 +1110,9 @@ func (m *Manager) groupPaths(g *group) []PathSpec {
 	return out
 }
 
-func (m *Manager) startRound(now time.Time, need []*group) {
-	routeDue := m.routeDue || !now.Before(m.nextRoute)
-	r := round{gens: map[string]uint64{}, groupPaths: map[string][]PathSpec{}, groupTraces: map[string][]traceKey{}}
+func (m *Manager) startRound(now time.Time, need []*group, scoped bool) {
+	routeDue := !scoped && (m.routeDue || !now.Before(m.nextRoute))
+	r := round{scoped: scoped, gens: map[string]uint64{}, groupPaths: map[string][]PathSpec{}, groupTraces: map[string][]traceKey{}}
 	for _, g := range need {
 		gen := g.fsm.View().Gen
 		r.gens[g.cfg.ID] = gen
@@ -1115,14 +1147,16 @@ func (m *Manager) startRound(now time.Time, need []*group) {
 	if routeDue {
 		m.routeDue, m.nextRoute = false, now.Add(routeEvery)
 	}
-	if m.dnsDue || !now.Before(m.nextDNS) {
+	if !scoped && (m.dnsDue || !now.Before(m.nextDNS)) {
 		r.dns = true
 		m.dnsDue, m.nextDNS = false, now.Add(dnsEvery)
 	}
 	m.seq++
 	r.seq = m.seq
 	m.inflight++
-	m.wantProbe = false
+	if !scoped {
+		m.wantProbe = false
+	}
 	ctx, ps, results := m.ctx, m.d.Probe, m.results
 	go func() {
 		res := runRound(ctx, ps, r)
@@ -1210,11 +1244,14 @@ func (m *Manager) onResult(now time.Time, res roundResult) {
 			missing = true
 			continue
 		}
-		g.verdict = v
+		g.verdict, g.verdictGen = v, gen
 		unknown = unknown || v == rules.Unknown
 		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: v, Reason: why}), now)
 	}
 	m.wantProbe = want
+	if res.scoped && !missing && !unknown {
+		return // the regular cadence is not moved by a round of its own
+	}
 	// An unknown verdict puts the next round on the trouble cadence, also
 	// for a group that is still ok (K13's second look, T9-6).
 	since := m.troubleSince
@@ -1492,6 +1529,15 @@ func (m *Manager) apply(np settings.Protection) {
 	}
 	for _, g := range runs {
 		g.fsm.Configure(m.closeAfter(), m.p.KeepFrozen)
+		if g.run.ref != "" {
+			// A run follows its group's rule while it runs (M5); a removed
+			// group leaves it with the rule it had.
+			if i := slices.IndexFunc(m.p.Groups, func(gc settings.Group) bool { return gc.ID == g.run.ref }); i >= 0 &&
+				!reflect.DeepEqual(g.cfg.Rule, m.p.Groups[i].Rule) {
+				g.cfg.Rule = m.p.Groups[i].Rule
+				m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.NetChange, At: now}), now)
+			}
+		}
 		if old.Enabled != m.p.Enabled {
 			kind := fsm.Disable
 			if m.p.Enabled {

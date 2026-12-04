@@ -5,6 +5,7 @@ package match
 import (
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect/catalog"
@@ -343,6 +344,73 @@ func Descendants(procs []ptable.Proc, roots []sysapi.ProcID, own Own) []ptable.P
 				in[c] = true
 				stack = append(stack, c)
 			}
+		}
+	}
+	var out []ptable.Proc
+	for i, p := range procs {
+		if in[i] && !own.IsOwn(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Seen is a process an ad-hoc run has held: its identity and when a scan
+// last saw it alive.
+type Seen struct {
+	ID sysapi.ProcID `json:"id"`
+	At time.Time     `json:"at"`
+}
+
+// Held returns the processes of procs that belong to an ad-hoc run that has
+// seen the processes in seen: every alive one of them, every descendant of
+// those, and every process whose parent is a seen process that has exited
+// (an intermediate launcher that died between two scans), when the process
+// was created after that parent and no later than slack after the parent was
+// last seen: a child cannot be created after its parent exited, so a process
+// that appears later than that with the same PID as parent is no child of it.
+// Own processes are left out (the walk still passes through them).
+func Held(procs []ptable.Proc, seen []Seen, slack time.Duration, own Own) []ptable.Proc {
+	byPID := map[int]int{}
+	children := map[int][]int{}
+	for i, p := range procs {
+		byPID[p.ID.PID] = i
+	}
+	for i, p := range procs {
+		if pi, ok := byPID[p.PPID]; ok && pi != i && linked(procs[pi], p) {
+			children[pi] = append(children[pi], i)
+		}
+	}
+	in := make([]bool, len(procs))
+	var stack []int
+	push := func(i int) {
+		if !in[i] {
+			in[i] = true
+			stack = append(stack, i)
+		}
+	}
+	alive := map[sysapi.ProcID]bool{}
+	for _, s := range seen {
+		if i, ok := byPID[s.ID.PID]; ok && !s.ID.Created.IsZero() && procs[i].ID.Created.Equal(s.ID.Created) {
+			alive[s.ID] = true
+			push(i)
+		}
+	}
+	for _, s := range seen {
+		if alive[s.ID] || s.ID.Created.IsZero() {
+			continue
+		}
+		for i, p := range procs {
+			if p.PPID == s.ID.PID && p.ID.Created.After(s.ID.Created) && !p.ID.Created.After(s.At.Add(slack)) {
+				push(i)
+			}
+		}
+	}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, c := range children[n] {
+			push(c)
 		}
 	}
 	var out []ptable.Proc

@@ -2,15 +2,20 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 // TestHelperChild is the command "zatvor run" starts in the tests below: the
@@ -40,8 +45,50 @@ func helperArgs() []string {
 	return []string{"--", os.Args[0], "-test.run=^TestHelperChild$"}
 }
 
+// guardedControl acts only on a process this test process started: a direct
+// child of it (verified in the process table by PID, creation time and
+// parent) whose image is this test binary. Anything else is refused.
+type guardedControl struct{ inner sysapi.ProcessControl }
+
+func (g guardedControl) check(id sysapi.ProcID) error {
+	procs, err := ptable.New().Snapshot()
+	if err != nil {
+		return err
+	}
+	for _, p := range procs {
+		if p.ID.PID == id.PID && p.ID.Created.Equal(id.Created) {
+			if p.PPID == os.Getpid() && strings.EqualFold(filepath.Clean(p.Image), filepath.Clean(os.Args[0])) {
+				return nil
+			}
+			return fmt.Errorf("guardedControl: pid %d is not a child of this test", id.PID)
+		}
+	}
+	return fmt.Errorf("guardedControl: pid %d not found", id.PID)
+}
+func (g guardedControl) Suspend(id sysapi.ProcID) error {
+	if err := g.check(id); err != nil {
+		return err
+	}
+	return g.inner.Suspend(id)
+}
+func (g guardedControl) Resume(id sysapi.ProcID) error {
+	if err := g.check(id); err != nil {
+		return err
+	}
+	return g.inner.Resume(id)
+}
+func (g guardedControl) Terminate(id sysapi.ProcID) error {
+	if err := g.check(id); err != nil {
+		return err
+	}
+	return g.inner.Terminate(id)
+}
+
 func withCreated(t *testing.T) {
 	t.Helper()
+	oldControl := childControl
+	childControl = guardedControl{oldControl}
+	t.Cleanup(func() { childControl = oldControl })
 	old := processCreated
 	// Where the OS can say (Windows), the real creation time is used: the
 	// CLI then resumes its child through the verified-handle check.
@@ -211,5 +258,113 @@ func TestRunWaitsUntilAllowed(t *testing.T) {
 	mu.Unlock()
 	if code, _, _ := runCLI(t, f.dataDir); code != 69 {
 		t.Fatalf("no wait: %d, want 69", code)
+	}
+}
+
+func TestRunWaitsForChildProcessesThenPassesCode(t *testing.T) {
+	withCreated(t)
+	t.Setenv("ZATVOR_TEST_HELPER", "exit3")
+	var n int
+	var mu sync.Mutex
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"POST /v1/run/check": serve(200, `{"allowed":true}`),
+		"POST /v1/run":       serve(200, okReg),
+		"GET /v1/run/x": func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			n++
+			done := n >= 3 // the launcher's children are alive for two reads
+			mu.Unlock()
+			writeJSON(w, 200, `{"id":"x","done":`+strconv.FormatBool(done)+`,"closed":false}`)
+		},
+	})
+	start := time.Now()
+	code, _, errOut := runCLI(t, f.dataDir)
+	if code != 3 || !strings.Contains(errOut, "ждём дочерние процессы…") || time.Since(start) < 900*time.Millisecond {
+		t.Fatalf("run = %d %q after %v, want 3 after waiting", code, errOut, time.Since(start))
+	}
+	if strings.Count(errOut, "ждём") != 1 {
+		t.Fatalf("the waiting notice repeated: %q", errOut)
+	}
+}
+
+// A child of the command closed in freeze after the root exited is still 75.
+func TestRunClosedLaterByDaemonIs75(t *testing.T) {
+	withCreated(t)
+	t.Setenv("ZATVOR_TEST_HELPER", "exit0")
+	var n int
+	var mu sync.Mutex
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"POST /v1/run/check": serve(200, `{"allowed":true}`),
+		"POST /v1/run":       serve(200, okReg),
+		"GET /v1/run/x": func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			n++
+			done := n >= 2
+			mu.Unlock()
+			writeJSON(w, 200, `{"id":"x","done":`+strconv.FormatBool(done)+`,"closed":`+strconv.FormatBool(done)+`}`)
+		},
+	})
+	if code, _, errOut := runCLI(t, f.dataDir); code != 75 {
+		t.Fatalf("run = %d %q, want 75", code, errOut)
+	}
+}
+
+// T11-2 at the CLI: a bad address is final, an unverified one is waited for.
+func TestRunAddressVerdict(t *testing.T) {
+	withCreated(t)
+	t.Setenv("ZATVOR_TEST_HELPER", "exit0")
+	var n int
+	var mu sync.Mutex
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"POST /v1/run/check": func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			n++
+			c := n
+			mu.Unlock()
+			switch {
+			case strings.Contains(string(b), "frozen"):
+				writeJSON(w, 200, `{"allowed":false,"reason":"exit_not_allowed","message":"the exit address is not allowed for this group right now"}`)
+			case c < 3:
+				writeJSON(w, 200, `{"allowed":false,"pending":true,"reason":"address_unverified","message":"the exit address is not verified yet"}`)
+			default:
+				writeJSON(w, 200, `{"allowed":true}`)
+			}
+		},
+		"POST /v1/run":  serve(200, okReg),
+		"GET /v1/run/x": serve(200, `{"id":"x","done":true,"closed":false}`),
+	})
+	start := time.Now()
+	if code, _, errOut := runCLI(t, f.dataDir, "--group", "frozen", "--wait", "5"); code != 69 || !strings.Contains(errOut, "not allowed") || time.Since(start) > 2*time.Second {
+		t.Fatalf("bad address: %d %q after %v, want an immediate 69", code, errOut, time.Since(start))
+	}
+	mu.Lock()
+	n = 0
+	mu.Unlock()
+	if code, _, errOut := runCLI(t, f.dataDir, "--group", "g"); code != 69 || !strings.Contains(errOut, "--wait") {
+		t.Fatalf("unverified without --wait: %d %q, want 69 with a hint", code, errOut)
+	}
+	mu.Lock()
+	n = 0
+	mu.Unlock()
+	if code, _, errOut := runCLI(t, f.dataDir, "--group", "g", "--wait", "5"); code != 0 {
+		t.Fatalf("unverified with --wait: %d %q, want it to wait and run", code, errOut)
+	}
+}
+
+func TestRunNotSupportedOnThisOS(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("supported here")
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	t.Setenv("ZATVOR_TEST_HELPER", "exit0")
+	t.Setenv("ZATVOR_TEST_MARKER", marker)
+	f := newRunAPI(t, `{"allowed":true}`, 200, okReg, false)
+	code, _, errOut := runCLI(t, f.dataDir)
+	if code != 69 || !strings.Contains(errOut, "zatvor run is not supported on this OS yet") {
+		t.Fatalf("run = %d %q", code, errOut)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the command was started")
 	}
 }

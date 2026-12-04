@@ -15,7 +15,14 @@ import (
 
 // Name is the lock name of the daemon: "Zatvor", for the mutex
 // Local\Zatvor-<user SID>. It is per user and per session, not per data dir.
-func Name(appdir.Dirs) string { return "Zatvor" }
+//
+// Only a test sets TestInstanceEnv; see there.
+func Name(appdir.Dirs) string {
+	if n := testName(); n != "" {
+		return n
+	}
+	return "Zatvor"
+}
 
 // acquire creates the named mutex Local\<name>-<current user SID>. The
 // mutex exists while a handle to it is open: the handle is kept until

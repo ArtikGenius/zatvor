@@ -228,7 +228,7 @@ func TestRunFreezesAndCloses75(t *testing.T) {
 	if st, body := run.call("PUT", "/v1/protection", p); st != 200 {
 		t.Fatalf("put = %d %s", st, body)
 	}
-	w := testguard.StartWrapper(t, cli, "run", "--data-dir", r.dirs.Data, "--group", "work", "--", childBin, "-counter", counter)
+	w := testguard.StartWrapper(t, cli, "run", "--data-dir", r.dirs.Data, "--group", "work", "--wait", "30", "--", childBin, "-counter", counter)
 	w.WaitChild(t)
 	waitCounter(t, counter, 0) // registered, then resumed
 	runGroup := func() (protect.GroupView, bool) {

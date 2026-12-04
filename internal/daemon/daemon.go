@@ -434,6 +434,7 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 		UserEnv:    protect.UserEnv,
 		GiveUpPath: GiveUpMarker(o.Dirs, o.Mode),
 		ExitsPath:  filepath.Join(o.Dirs.Data, protect.ExitsFile),
+		RunsPath:   RunsFileFor(o.Dirs, o.Mode),
 		OnChange:   func(v protect.View) { b.fan.publish(api.ProtectionEvent(v)) },
 		Logf:       d.logf,
 	}
@@ -840,4 +841,13 @@ func shortHash(s string) string {
 func writeAtomic(path string, data []byte) error {
 	// Replace, not Write: an empty state value over a non-empty file is legal.
 	return atomicfile.Replace(path, data, atomicfile.Options{})
+}
+
+// RunsFileFor is the file of live "zatvor run" groups for a mode: separate
+// per mode like the freeze journal, so safe mode never restores live runs.
+func RunsFileFor(dirs appdir.Dirs, mode safemode.Mode) string {
+	if mode == safemode.Live {
+		return filepath.Join(dirs.Data, protect.RunsFile)
+	}
+	return filepath.Join(dirs.Data, "safe-"+protect.RunsFile)
 }

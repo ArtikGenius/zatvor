@@ -156,6 +156,10 @@ func TestCheckNotAllowedIs1(t *testing.T) {
 		{"protection off is ignored", ok, `{"enabled":false,"mode":"tunnel","groups":[{"id":"g","name":"G","state":"suspect","apps":[{"procs":1}]}]}`, 200, 0, "ok"},
 		{"protection-only: no tunnel, groups decide", `{"code":"not_connected","message":"not connected"}`, `{"enabled":true,"mode":"protection-only","groups":[]}`, 409, 0, "no_tunnel"},
 		{"protection-only, frozen group", `{"code":"not_connected","message":"not connected"}`, strings.Replace(prot("suspect", 1), `"tunnel"`, `"protection-only"`, 1), 409, 1, "not_allowed"},
+		{"paused is 2, not 0", ok, `{"enabled":true,"mode":"tunnel","pausedUntil":"2026-12-03T12:15:00Z","groups":[{"id":"g","name":"G","state":"paused","apps":[{"procs":1}]}]}`, 200, 2, "unverified"},
+		{"paused without a tunnel is 2", `{"code":"not_connected","message":"not connected"}`, `{"enabled":true,"mode":"protection-only","pausedUntil":"2026-12-03T12:15:00Z","groups":[]}`, 409, 2, "unverified"},
+		{"trusted network is 2", ok, `{"enabled":true,"mode":"tunnel","trusted":true,"groups":[{"id":"g","name":"G","state":"off","apps":[{"procs":1}]}]}`, 200, 2, "unverified"},
+		{"paused with a frozen group is still 1", ok, `{"enabled":true,"mode":"tunnel","pausedUntil":"2026-12-03T12:15:00Z","groups":[{"id":"g","name":"G","state":"closed","apps":[{"procs":0}]}]}`, 200, 1, "not_allowed"},
 		{"tunnel mode not connected stays 1", `{"code":"not_connected","message":"not connected"}`, prot("ok", 1), 409, 1, "not_connected"},
 	}
 	for _, tc := range cases {

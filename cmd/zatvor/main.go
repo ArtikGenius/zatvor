@@ -466,7 +466,8 @@ func exitAddr(c checkJSON) string {
 
 // checkOut is the output of `check --json`. Result is ok, bad, unknown,
 // not_connected, not_allowed (a protection group's apps run through a
-// non-allowed address), checking (a group is not decided yet), no_tunnel
+// non-allowed address), checking (a group is not decided yet), unverified
+// (protection is paused or the network is trusted), no_tunnel
 // (protection-only mode: nothing to check), error or daemon_not_running;
 // Exit is the exit code.
 type checkOut struct {
@@ -514,6 +515,8 @@ func cmdCheck(args []string, env func(string) string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stdout, "traffic of a protected app does not leave through an allowed address")
 	case "checking":
 		fmt.Fprintln(stdout, "a protected app is still being checked")
+	case "unverified":
+		fmt.Fprintln(stdout, out.Error.Message)
 	case "daemon_not_running":
 		fmt.Fprintln(stderr, "zatvor: the daemon is not running")
 	default:
@@ -583,9 +586,21 @@ func withProtection(out checkOut, v protect.View) checkOut {
 			}
 		}
 	}
+	// Paused, or standing down on a trusted network: nothing is checked, so
+	// the address is not verified; never exit 0 for that (T11-5).
+	unverified := ""
+	switch {
+	case v.PausedUntil != nil:
+		unverified = "protection is paused: the exit address is not being checked"
+	case v.Trusted:
+		unverified = "trusted network: protection stands down and the exit address is not being checked"
+	}
 	switch {
 	case bad && out.Exit != exitBad:
 		out.Result, out.Exit = "not_allowed", exitBad
+	case unverified != "" && out.Exit != exitBad:
+		out.Result, out.Exit = "unverified", exitUnknown
+		out.Error = &issueJSON{"unverified", unverified}
 	case checking && out.Exit == exitOK:
 		out.Result, out.Exit = "checking", exitUnknown
 	}

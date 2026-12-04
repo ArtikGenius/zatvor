@@ -28,6 +28,15 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
+// TestMain gives this package's daemons (real zatvord processes and the
+// in-process ones) their own lock name: on Windows the instance lock is a
+// per-user mutex, and test packages run in parallel, so two of them
+// starting a daemon would otherwise collide (CI-3). Children inherit it.
+func TestMain(m *testing.M) {
+	os.Setenv(instance.TestInstanceEnv, fmt.Sprintf("zatvord-tests-%d", os.Getpid()))
+	os.Exit(m.Run())
+}
+
 func TestZatvordPrintsSafeMode(t *testing.T) {
 	goBin, err := exec.LookPath("go")
 	if err != nil {
@@ -541,5 +550,15 @@ func TestRevertOnlySafeRemovesRecordsOnly(t *testing.T) {
 	}
 	if es, err := freezer.Load(live); err != nil || len(es) != 1 {
 		t.Fatalf("live journal = %+v, %v; want untouched", es, err)
+	}
+}
+
+// CI-3: on Windows the package's daemons never use the product's mutex name.
+func TestDaemonsUseTheTestLockName(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the instance lock is a per-user mutex on Windows only")
+	}
+	if n := instance.Name(appdir.Layout(t.TempDir())); n == "Zatvor" || !strings.HasPrefix(n, "ZatvorTest-zatvord-tests-") {
+		t.Fatalf("lock name %q: the tests would collide with other packages on Local\\Zatvor-<SID>", n)
 	}
 }
