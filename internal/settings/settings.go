@@ -71,7 +71,8 @@ type Group struct {
 	Rule Rule     `json:"rule"`
 }
 
-// AppRef names one app; exactly one of Catalog, Path, Exe is set.
+// AppRef names one app; exactly one of Catalog, Path, Exe, Args is set
+// (protect.Validate).
 type AppRef struct {
 	Catalog string `json:"catalog,omitempty"`
 	Path    string `json:"path,omitempty"`

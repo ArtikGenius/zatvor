@@ -23,7 +23,10 @@ const (
 	warningTrustedProxyMode = "trusted_proxy_mode" // a trusted network while our proxy mode is on (K22)
 	warningDNSResolver      = "dns_resolver"       // whoami: the resolver is not in the exit country (D5: warning only)
 	warningGiveUp           = "giveup"             // the supervisor gave up and left apps frozen
-	warningWebViewUnknown   = "own_unknown"        // our web-view folder is unknown: nothing is frozen (K1)
+	// own_unknown: our web-view folder is unknown, so a user rule could
+	// match our own web view (K1); freezing is not stopped by it. The daemon
+	// always derives the folder, so this shows only if that ever fails.
+	warningWebViewUnknown = "own_unknown"
 )
 
 // View is the protection state for the API and the UI.
@@ -69,6 +72,9 @@ type AppView struct {
 	Name   string `json:"name"`
 	Status string `json:"status"`
 	Procs  int    `json:"procs"`
+	// Bypass: one of its processes has an established connection around
+	// the proxy (D4); shown with any status, frozen included.
+	Bypass bool `json:"bypass,omitempty"`
 }
 
 // CheckView is the latest result of one check.

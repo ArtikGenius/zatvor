@@ -68,8 +68,9 @@ type Deps struct {
 	// Net is the manager's netwatch channel (P2); nil: no events.
 	Net   <-chan netwatch.Event
 	Clock xrayrun.Clock
-	// Own names Zatvor's own processes (K1). A PID with a zero creation
-	// time is resolved from the snapshot it is used with.
+	// Own names Zatvor's own processes (K1). Each PID counts only with its
+	// creation time; one without matches nothing, so a reused PID is never
+	// taken for ours.
 	Own   func() match.Own
 	Probe ProbeSet
 	// Record adds a history event (the daemon's one Log and Notifier).
@@ -104,10 +105,14 @@ type group struct {
 	procs    []ptable.Proc   // of the last scan
 	appProcs [][]ptable.Proc // per app of cfg.Apps
 	elevated map[sysapi.ProcID]bool
-	ev       evidence
-	dns      rules.Verdict // D5 analysis of its services; "" when not analysed
-	verdict  rules.Verdict // the last verdict fed
-	leaking  bool          // a bypass leak was recorded for the current run
+	// closed are the journaled processes of the last close: still listed
+	// while they exit, never acted on again. Any other process seen while
+	// the group is closed is a new run (relaunched, or never frozen).
+	closed  []sysapi.ProcID
+	ev      evidence
+	dns     rules.Verdict // D5 analysis of its services; "" when not analysed
+	verdict rules.Verdict // the last verdict fed
+	leaking bool          // a bypass leak was recorded for the current run
 }
 
 // evidence is what the probes of one generation of a group found.
@@ -176,6 +181,7 @@ type Manager struct {
 	exits        map[string]string
 	giveUp       *GiveUpView
 	giveUpIDs    []sysapi.ProcID
+	held         []sysapi.ProcID // journal entries adopted unverified: left alone (T9-4)
 	snapErrShown bool
 
 	nextScan     time.Time
@@ -364,6 +370,20 @@ func (m *Manager) begin(now time.Time) {
 		m.d.Logf("protect: process table: %v", err)
 	}
 	adopted := m.d.Freezer.Adopt(alive)
+	for id, ids := range adopted {
+		var verified []sysapi.ProcID
+		for _, pid := range ids {
+			if err == nil && verifiedIn(procs, pid) {
+				verified = append(verified, pid)
+			} else {
+				m.held = append(m.held, pid)
+			}
+		}
+		if len(verified) == 0 {
+			delete(adopted, id)
+		}
+	}
+	m.d.Freezer.Hold(m.held...)
 	m.applyProcs(now, m.lastProcs)
 	for id := range adopted {
 		g := m.find(id)
@@ -377,11 +397,11 @@ func (m *Manager) begin(now time.Time) {
 	m.scan(now)
 }
 
-// aliveIn verifies a journal entry against a snapshot: the PID runs with
-// the same creation time. A snapshot entry whose creation time could not
-// be read (zero) cannot be compared; it is kept, since every action
-// re-checks the creation time on the handle it acts through and drops a
-// mismatch as gone.
+// aliveIn decides which journal entries the freezer keeps at adoption: a
+// PID that runs with the same creation time, or one whose creation time
+// could not be read (zero), which cannot be compared. Only the first kind
+// is verified (verifiedIn); the second stays journaled and is held, never
+// acted on (T9-4). A PID that is gone or now another process is dropped.
 func aliveIn(procs []ptable.Proc) func(sysapi.ProcID) bool {
 	return func(id sysapi.ProcID) bool {
 		for _, p := range procs {
@@ -391,6 +411,13 @@ func aliveIn(procs []ptable.Proc) func(sysapi.ProcID) bool {
 		}
 		return false
 	}
+}
+
+// verifiedIn: the PID runs with the journaled, non-zero creation time.
+func verifiedIn(procs []ptable.Proc, id sysapi.ProcID) bool {
+	return !id.Created.IsZero() && slices.ContainsFunc(procs, func(p ptable.Proc) bool {
+		return p.ID.PID == id.PID && p.ID.Created.Equal(id.Created)
+	})
 }
 
 func (m *Manager) find(id string) *group {
@@ -441,30 +468,12 @@ func (m *Manager) scan(now time.Time) {
 	m.nextScan = now.Add(scanEvery(m.anyNotOK()))
 }
 
-// ownFor fills in the creation time of own PIDs from procs.
-func (m *Manager) ownFor(procs []ptable.Proc) match.Own {
-	o := m.d.Own()
-	o.PIDs = slices.Clone(o.PIDs)
-	for i, id := range o.PIDs {
-		if !id.Created.IsZero() {
-			continue
-		}
-		for _, p := range procs {
-			if p.ID.PID == id.PID {
-				o.PIDs[i].Created = p.ID.Created
-				break
-			}
-		}
-	}
-	return o
-}
-
 // applyProcs matches procs to every app of every group (one pseudo-group
 // per app, in settings order, so the union per group is the group's
 // trees), feeds AppsRunning/AppsGone on a change, and freezes the new
 // processes of a frozen group at once (K6).
 func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
-	own := m.ownFor(procs)
+	own := m.d.Own()
 	var exp []settings.Group
 	for gi, g := range m.groups {
 		for ai, a := range g.cfg.Apps {
@@ -491,25 +500,47 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 				g.elevated[p.ID] = true
 			}
 		}
+		g.closed = slices.DeleteFunc(g.closed, func(id sysapi.ProcID) bool {
+			return !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return sameID(p.ID, id) })
+		})
 		running := len(g.procs) > 0
-		if running != g.running {
+		switch {
+		case running != g.running:
 			g.running = running
 			kind := fsm.AppsGone
 			if running {
 				kind = fsm.AppsRunning
 			}
 			m.do(g, g.fsm.Step(fsm.Input{Kind: kind, At: now}), now)
+		case running && g.fsm.View().State == fsm.StateClosed && len(g.targets()) > 0:
+			// A process seen after the close (relaunched, or one that was
+			// never frozen): the automaton decides again, from the verdict.
+			m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.AppsRunning, At: now}), now)
 		}
 		if running && g.fsm.View().State == fsm.StateSuspect {
 			// The automaton emits nothing for a process that starts while the
 			// group is frozen; the freezer skips the ones it froze already.
-			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.procs)
+			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.targets())
 			m.noteNotProtected(g, np)
 		}
 	}
 }
 
 func appKey(gi, ai int) string { return strconv.Itoa(gi) + "\x00" + strconv.Itoa(ai) }
+
+func sameID(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equal(b.Created) }
+
+// targets are the group's processes the freezer may act on: not the ones
+// the last close ended, and not elevated ones it cannot touch.
+func (g *group) targets() []ptable.Proc {
+	var out []ptable.Proc
+	for _, p := range g.procs {
+		if !slices.ContainsFunc(g.closed, func(id sysapi.ProcID) bool { return sameID(id, p.ID) }) && !g.elevated[p.ID] && !p.Elevated {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 func (m *Manager) noteNotProtected(g *group, np []freezer.NotProtected) {
 	for _, n := range np {
@@ -755,11 +786,13 @@ func (m *Manager) checkGiveUp() {
 	if m.giveUp == nil {
 		return
 	}
+	still := slices.Clone(m.held) // held: still journaled, outcome unknown
 	for _, ids := range m.d.Freezer.Frozen() {
-		for _, id := range ids {
-			if slices.ContainsFunc(m.giveUpIDs, func(x sysapi.ProcID) bool { return x.PID == id.PID && x.Created.Equal(id.Created) }) {
-				return
-			}
+		still = append(still, ids...)
+	}
+	for _, id := range still {
+		if slices.ContainsFunc(m.giveUpIDs, func(x sysapi.ProcID) bool { return sameID(x, id) }) {
+			return
 		}
 	}
 	if err := os.Remove(m.d.GiveUpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -793,7 +826,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 	for _, a := range acts {
 		switch a.Kind {
 		case fsm.Freeze:
-			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.procs)
+			_, np := m.d.Freezer.Freeze(g.cfg.ID, g.targets())
 			m.noteNotProtected(g, np)
 			if names := g.runningNames(m.cat); len(names) > 0 {
 				m.d.Record(history.Event{At: now, Kind: history.KindFrozen, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
@@ -801,6 +834,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 		case fsm.Resume:
 			m.resume(g, g.cfg.ID, now)
 		case fsm.Close:
+			g.closed = append(g.closed, m.d.Freezer.Frozen()[g.cfg.ID]...)
 			n, err := m.d.Freezer.Close(g.cfg.ID)
 			if err != nil {
 				m.d.Logf("protect: close group: %v", err)
@@ -902,7 +936,10 @@ func (m *Manager) startRound(now time.Time, need []*group) {
 				if !slices.Contains(r.groupTraces[g.cfg.ID], k) {
 					r.groupTraces[g.cfg.ID] = append(r.groupTraces[g.cfg.ID], k)
 				}
-				_, have := g.ev.traces[k]
+				// A failed trace is not evidence held: it is run again in the
+				// next round (T9-3).
+				t, have := g.ev.traces[k]
+				have = have && t.Status == probe.StatusOK && t.IP.IsValid()
 				if (routeDue || g.ev.gen != gen || !have) && !slices.Contains(r.traces, k) {
 					r.traces = append(r.traces, k)
 				}
@@ -974,6 +1011,11 @@ func runRound(ctx context.Context, ps ProbeSet, r round) roundResult {
 }
 
 func (m *Manager) onResult(now time.Time, res roundResult) {
+	// A probe at once is for events only (connect, network, wake, config).
+	// An unknown verdict's WantProbe, or missing evidence, waits for the
+	// trouble cadence: 2 s, then 10 s; never back to back (T9-3).
+	want := m.wantProbe
+	missing := false
 	m.inflight--
 	m.rounds++
 	m.sysProxy = res.sysProxy
@@ -996,42 +1038,54 @@ func (m *Manager) onResult(now time.Time, res roundResult) {
 				g.ev.traces[k] = t
 			}
 		}
-		v, ok := m.verdict(g, res.groupPaths[id], res.groupTraces[id])
+		v, why, ok := m.verdict(g, res.groupPaths[id], res.groupTraces[id])
 		if !ok {
-			m.wantProbe = true
+			missing = true
 			continue
 		}
 		g.verdict = v
-		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: v}), now)
+		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: v, Reason: why}), now)
 	}
-	m.nextProbe = now.Add(probeEvery(m.p.Mode, m.anyNotOK(), m.troubleSince, now))
+	m.wantProbe = want
+	every := probeEvery(m.p.Mode, m.anyNotOK(), m.troubleSince, now)
+	if missing {
+		every = min(every, troubleFast)
+	}
+	m.nextProbe = now.Add(every)
 }
 
-// verdict combines the evidence of g: every path's IPv4 answers, its IPv6
-// answers when there are any (no IPv6 answer at all means no IPv6 traffic
-// can leave either), every route trace (one source, Single), and the DNS
-// config analysis (only a bad one counts, D5). The allow decision is
-// rules.Evaluate's alone (T6-1). ok is false while evidence is missing.
-func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (rules.Verdict, bool) {
+// verdict combines the evidence of g: every path's IPv4 answers and its
+// IPv6 answers (status "none", no IPv6 route, is the only IPv6 result left
+// out; one without answers is unknown, T9-2), every route trace (one
+// source, Single), and the DNS config analysis (only a bad one counts, D5;
+// why is then fsm.ReasonDNSConfig unless the exit itself is bad). The
+// allow decision is rules.Evaluate's alone (T6-1). ok is false while
+// evidence is missing.
+func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (v rules.Verdict, why string, ok bool) {
 	base := m.observation()
-	v := rules.OK
+	v = rules.OK
 	for _, p := range paths {
 		pair, ok := g.ev.ip[p]
 		if !ok {
-			return "", false
+			return "", "", false
 		}
 		o := base
 		o.Family, o.Answers = 4, pair.v4.Answers
 		v = worse(v, rules.Evaluate(g.cfg.Rule, o))
-		if len(pair.v6.Answers) > 0 {
+		switch {
+		case len(pair.v6.Answers) > 0:
 			o.Family, o.Answers = 6, pair.v6.Answers
 			v = worse(v, rules.Evaluate(g.cfg.Rule, o))
+		case pair.v6.Status == probe.StatusNone:
+			// No IPv6 route: nothing leaves by IPv6.
+		default:
+			v = worse(v, rules.Unknown)
 		}
 	}
 	for _, k := range traces {
 		t, ok := g.ev.traces[k]
 		if !ok {
-			return "", false
+			return "", "", false
 		}
 		if t.Status != probe.StatusOK || !t.IP.IsValid() {
 			v = worse(v, rules.Unknown)
@@ -1052,13 +1106,13 @@ func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (rules.
 		}
 		v = worse(v, rules.Evaluate(g.cfg.Rule, o))
 	}
-	if g.dns == rules.Bad {
-		v = rules.Bad
-	}
 	if m.p.Mode == settings.ModeTunnel && m.eng.Phase != engine.Connected {
-		v = rules.Bad // our mode: no tunnel, no exit to allow
+		return rules.Bad, "", true // our mode: no tunnel, no exit to allow
 	}
-	return v, true
+	if g.dns == rules.Bad && v != rules.Bad {
+		return rules.Bad, fsm.ReasonDNSConfig, true
+	}
+	return v, "", true
 }
 
 // observation is the tunnel part of every observation.
@@ -1262,7 +1316,10 @@ func (m *Manager) apply(np settings.Protection) {
 		m.engKnown = false
 	}
 	m.checkGateway(now)
-	m.cfg, m.cfgCheck.Status = nil, "" // analyse the services again
+	m.cfg, m.cfgCheck = nil, CheckView{} // analyse the services again
+	for _, g := range m.groups {
+		g.dns = "" // a verdict of the old config or mode never counts
+	}
 	m.routeDue, m.wantProbe, m.nextScan = true, true, now
 	m.changed()
 }
@@ -1319,7 +1376,7 @@ func (m *Manager) view() View {
 				procs = g.appProcs[ai]
 			}
 			gv.Apps = append(gv.Apps, AppView{ID: appID(ref), Name: appName(ref, m.cat), Procs: len(procs),
-				Status: m.appStatus(g, fv.State, procs)})
+				Status: m.appStatus(g, fv.State, procs), Bypass: m.bypassing(procs)})
 		}
 		v.Groups = append(v.Groups, gv)
 		if up && g.verdict == rules.Bad {
@@ -1369,12 +1426,16 @@ func (m *Manager) appStatus(g *group, st fsm.State, procs []ptable.Proc) string 
 		return StatusNotRunning
 	case slices.ContainsFunc(procs, func(p ptable.Proc) bool { return g.elevated[p.ID] || p.Elevated }):
 		return StatusElevated
-	case slices.ContainsFunc(procs, func(p ptable.Proc) bool { return m.bypass[p.ID.PID] }):
-		return StatusBypass
 	case st == fsm.StateSuspect:
-		return StatusFrozen
+		return StatusFrozen // a frozen app with an old connection is frozen (AppView.Bypass says it)
+	case m.bypassing(procs):
+		return StatusBypass
 	}
 	return StatusRunning
+}
+
+func (m *Manager) bypassing(procs []ptable.Proc) bool {
+	return slices.ContainsFunc(procs, func(p ptable.Proc) bool { return m.bypass[p.ID.PID] })
 }
 
 func appID(ref settings.AppRef) string {
@@ -1411,9 +1472,7 @@ func (m *Manager) Apps() []AppInfo {
 	if err != nil {
 		procs = nil
 	}
-	m.mu.Lock()
-	own := m.ownFor(procs)
-	m.mu.Unlock()
+	own := m.d.Own()
 	out := make([]AppInfo, 0, len(m.d.Catalog))
 	for _, a := range m.d.Catalog {
 		trees := match.Match(procs, []settings.Group{{ID: a.ID, Apps: []settings.AppRef{{Catalog: a.ID}}}}, m.d.Catalog, own)

@@ -43,6 +43,7 @@ func TestPutProtectionValidates(t *testing.T) {
 		{g(`{"catalog":"claude","exe":"x.exe"}`, nl), 422, "bad_app"},
 		{g(`{"path":"C:\\\\a.exe","exe":"a.exe"}`, nl), 422, "bad_app"},
 		{g(`{}`, nl), 422, "bad_app"},
+		{g(`{"exe":"a.exe","args":"--x"}`, nl), 422, "bad_app"},
 		{g(`{"exe":"a.exe"}`, `{"cidrs":["300.1.1.1/8"]}`), 422, "bad_rule"},
 		{g(`{"exe":"a.exe"}`, `{"countries":["Russia"]}`), 422, "bad_rule"},
 		{`{"mode":"vpn"}`, 400, "bad_request"},

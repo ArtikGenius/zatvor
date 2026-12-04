@@ -17,14 +17,13 @@ const codeBadRequest = "bad_request"
 // maxCloseAfterSec bounds the close timer setting.
 const maxCloseAfterSec = 3600
 
-// minArgsLen is the shortest command-line rule accepted alone: a shorter
-// substring would match nearly every process on the machine.
+// minArgsLen is the shortest command-line rule: a shorter substring would
+// match nearly every process on the machine.
 const minArgsLen = 3
 
 // Validate checks a protection configuration before it is saved:
-//   - an app names exactly one of Catalog, Path, Exe (Args may narrow a
-//     Path or Exe rule, or stand alone); a Catalog id must exist; anything
-//     else is bad_app;
+//   - an app names exactly one of Catalog, Path, Exe, Args; a Catalog id
+//     must exist; anything else is bad_app;
 //   - every CIDR parses and every country is a two-letter ISO code
 //     (bad_rule);
 //   - mode, group ids, close timer and trusted MACs are well formed
@@ -76,24 +75,23 @@ func validate(p settings.Protection, cat []catalog.App) error {
 }
 
 func validateApp(a settings.AppRef, ids map[string]bool) string {
-	if a.Catalog != "" {
-		if a.Path != "" || a.Exe != "" || a.Args != "" {
-			return "a catalog app has no path, exe or args of its own"
+	set := 0
+	for _, f := range []string{a.Catalog, a.Path, a.Exe, a.Args} {
+		if f != "" {
+			set++
 		}
-		if !ids[a.Catalog] {
-			return "no such catalog app"
-		}
-		return ""
 	}
 	switch {
-	case a.Path != "" && a.Exe != "":
-		return "set path or exe, not both"
-	case a.Path == "" && a.Exe == "" && a.Args == "":
+	case set == 0:
 		return "nothing to match"
+	case set > 1:
+		return "set exactly one of catalog, path, exe, args"
+	case a.Catalog != "" && !ids[a.Catalog]:
+		return "no such catalog app"
 	case a.Exe != "" && strings.ContainsAny(a.Exe, `\/`):
 		return "exe is a file name without a folder"
-	case a.Path == "" && a.Exe == "" && len(strings.TrimSpace(a.Args)) < minArgsLen:
-		return "a command-line rule alone is too short"
+	case a.Args != "" && len(strings.TrimSpace(a.Args)) < minArgsLen:
+		return "a command-line rule is too short"
 	}
 	return ""
 }

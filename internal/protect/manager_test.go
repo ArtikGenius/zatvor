@@ -377,10 +377,12 @@ func TestConfigureValidates(t *testing.T) {
 		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Catalog: "claude", Exe: "x.exe"}}, Rule: nlRule()}),
 		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Path: `C:\a.exe`, Exe: "a.exe"}}, Rule: nlRule()}),
 		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{}}, Rule: nlRule()}),
+		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Exe: "a.exe", Args: "--x"}}, Rule: nlRule()}),
+		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Path: `C:\a.exe`, Args: "--x"}}, Rule: nlRule()}),
 		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Exe: "a.exe"}}, Rule: settings.Rule{CIDRs: []string{"10.0.0.0/33"}}}),
 		protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Exe: "a.exe"}}, Rule: settings.Rule{Countries: []string{"Netherlands"}}}),
 	}
-	codes := []string{CodeBadApp, CodeBadApp, CodeBadApp, CodeBadApp, CodeBadRule, CodeBadRule}
+	codes := []string{CodeBadApp, CodeBadApp, CodeBadApp, CodeBadApp, CodeBadApp, CodeBadApp, CodeBadRule, CodeBadRule}
 	for i, p := range bad {
 		err := h.m.Configure(p)
 		var pe *Error
@@ -391,7 +393,7 @@ func TestConfigureValidates(t *testing.T) {
 	if len(h.saved) != 0 {
 		t.Fatal("an invalid configuration was saved")
 	}
-	ok := protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Exe: "a.exe", Args: "--x"}, {Args: "serve"}},
+	ok := protOnly(settings.Group{ID: "g", Apps: []settings.AppRef{{Exe: "a.exe"}, {Path: `C:\b.exe`}, {Args: "serve"}},
 		Rule: settings.Rule{Countries: []string{"nl"}, CIDRs: []string{"203.0.113.0/24", "2001:db8::/32"}}})
 	if err := Validate(ok); err != nil {
 		t.Fatalf("valid: %v", err)
@@ -463,20 +465,21 @@ func TestCloseAfterTimeoutAndKeep(t *testing.T) {
 
 func TestOwnProcessesNeverFrozen(t *testing.T) {
 	ownExe := `C:\Program Files\Zatvor\zatvord.exe`
-	h := newHarness(t, tunnelMode(pathGroup("z", ownExe)))
-	own := proc(50, ownExe)
+	h := newHarness(t, tunnelMode(pathGroup("z", ownExe), pathGroup("claude", claudeExe)))
+	own, mine := proc(50, ownExe), proc(80, claudeExe)
+	reused, unknown := proc(60, claudeExe), proc(70, claudeExe)
+	// An own PID counts only with the creation time it had when it was
+	// ours: one that differs, or none, never makes another process ours.
 	h.own = match.Own{InstallDir: `C:\Program Files\Zatvor`, WebViewDataDir: `C:\Users\u\AppData\Local\dev.zatvor.ui\EBWebView`,
-		PIDs: []sysapi.ProcID{{PID: 50}}}
+		PIDs: []sysapi.ProcID{{PID: 50}, {PID: 60, Created: reused.ID.Created.Add(-time.Minute)}, {PID: 70}, mine.ID}}
 	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })
-	h.tbl.set(own)
+	h.tbl.set(own, mine, reused, unknown)
 	h.start()
 	h.run(scanFast)
-	if h.ctl.get(h.ctl.suspends, 50) != 0 {
-		t.Fatal("our own process was frozen")
-	}
-	// A PID without a creation time is resolved from the snapshot.
-	if o := h.m.ownFor([]ptable.Proc{own}); len(o.PIDs) != 1 || !o.PIDs[0].Created.Equal(own.ID.Created) {
-		t.Fatalf("own PIDs %+v", o.PIDs)
+	for pid, want := range map[int]int{50: 0, 80: 0, 60: 1, 70: 1} {
+		if n := h.ctl.get(h.ctl.suspends, pid); n != want {
+			t.Errorf("pid %d: suspends %d, want %d", pid, n, want)
+		}
 	}
 }
 
@@ -574,6 +577,12 @@ func TestDNSConfigBadFreezes(t *testing.T) {
 	h.waitState("claude", fsm.StateSuspect, 15*time.Second)
 	if v := h.m.View(); v.Checks.DNSConfig.Status != "bad" {
 		t.Fatalf("dns config check %+v", v.Checks.DNSConfig)
+	}
+	if g := h.group("claude"); g.Reason != "dns_config" {
+		t.Fatalf("group %+v, want reason dns_config", g)
+	}
+	if fr := h.history("frozen"); len(fr) == 0 || fr[0].Reason != "dns_config" {
+		t.Fatalf("frozen history %+v", fr)
 	}
 }
 

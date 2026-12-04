@@ -170,6 +170,7 @@ type fakeProbes struct {
 	gate    chan struct{} // when set, IP waits for a value
 	ipCalls int
 	proxy   string
+	ip6     probe.Status // the IPv6 status ("" is none: no IPv6 route)
 }
 
 func newProbes() *fakeProbes {
@@ -192,7 +193,11 @@ func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64)
 	f.ipCalls++
 	f.paths = append(f.paths, p)
 	if family == 6 {
-		return probe.Result{Gen: gen, Status: probe.StatusNone}
+		st := f.ip6
+		if st == "" {
+			st = probe.StatusNone
+		}
+		return probe.Result{Gen: gen, Status: st}
 	}
 	a, ok := f.ip4[p.Kind]
 	if !ok {
@@ -219,6 +224,16 @@ func (f *fakeProbes) TimeZone() string               { return "NL" }
 func (f *fakeProbes) Country(a netip.Addr) string    { return countryOf(a) }
 func (f *fakeProbes) SystemProxyURL() string         { f.mu.Lock(); defer f.mu.Unlock(); return f.proxy }
 func (f *fakeProbes) setIP(k PathKind, a netip.Addr) { f.mu.Lock(); f.ip4[k] = a; f.mu.Unlock() }
+func (f *fakeProbes) calls() int                     { f.mu.Lock(); defer f.mu.Unlock(); return f.ipCalls }
+func (f *fakeProbes) setTrace(host string, r *probe.TraceResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r == nil {
+		delete(f.trace, host)
+		return
+	}
+	f.trace[host] = *r
+}
 func (f *fakeProbes) usedPaths() []PathSpec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -327,14 +342,21 @@ func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
 }
 
 func (h *harness) start() *harness {
+	h.startNoSettle()
+	h.settle()
+	return h
+}
+
+// startNoSettle starts the loop without waiting for it to settle.
+func (h *harness) startNoSettle() {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.done = make(chan struct{})
 	go func() { defer close(h.done); h.m.Run(ctx) }()
 	h.stop = func() { cancel(); <-h.done }
 	h.t.Cleanup(h.stop)
-	h.settle()
-	return h
 }
+
+func (h *harness) roundsDone() int { h.m.mu.Lock(); defer h.m.mu.Unlock(); return h.m.rounds }
 
 // settle waits until the loop is blocked on a timer that is not due, with
 // no probe in flight and nothing queued.
