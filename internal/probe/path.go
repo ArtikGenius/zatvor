@@ -125,6 +125,18 @@ func (p Path) Proxied(ctx context.Context, rawURL string) bool {
 	return err == nil && u != nil
 }
 
+// ProxiedAll reports whether requests to every URL of urls leave through a
+// proxy on this path (a bypass or PAC entry that sends one of them direct
+// makes it false). An empty list is not proxied.
+func (p Path) ProxiedAll(ctx context.Context, urls []string) bool {
+	for _, u := range urls {
+		if !p.Proxied(ctx, u) {
+			return false
+		}
+	}
+	return len(urls) > 0
+}
+
 // hasRoute reports whether the path says it can reach family (4 or 6).
 func (p Path) hasRoute(ctx context.Context, family int) bool {
 	if p.routes != nil {

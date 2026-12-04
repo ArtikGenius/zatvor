@@ -102,3 +102,20 @@ func TestProxiedIPv6KeepsUnknown(t *testing.T) {
 		t.Fatal("an unusable proxy counts as proxied")
 	}
 }
+
+// TestProxiedAllCoversEveryIPv6Service: a bypass entry for one IPv6
+// service host makes the path not proxied for the IPv6 check.
+func TestProxiedAllCoversEveryIPv6Service(t *testing.T) {
+	ctx := context.Background()
+	all := systemProxyPath(&fakeWinHTTP{cfg: ieConfig{Proxy: "p.test:8080"}})
+	if !all.ProxiedAll(ctx, IPv6Services) {
+		t.Fatal("a system proxy for every host is not proxied")
+	}
+	some := systemProxyPath(&fakeWinHTTP{cfg: ieConfig{Proxy: "p.test:8080", Bypass: "*.icanhazip.com"}})
+	if !some.Proxied(ctx, IPv6Services[0]) || some.ProxiedAll(ctx, IPv6Services) {
+		t.Fatal("a bypassed IPv6 service host still counts as proxied")
+	}
+	if Direct().ProxiedAll(ctx, IPv6Services) || all.ProxiedAll(ctx, nil) {
+		t.Fatal("direct or an empty list counts as proxied")
+	}
+}
