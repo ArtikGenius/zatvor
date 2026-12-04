@@ -47,6 +47,20 @@ func IPFirstAgree(ctx context.Context, p Path, family int, services []string, ge
 	return ask(ctx, p, family, services, gen, true)
 }
 
+// ProxiedIPv6 is the IPv6 result of a path that goes through a proxy
+// (T9-5). With IPv4 ok on that path and no IPv6 answer, the proxy has no
+// IPv6 egress (an HTTP proxy then answers 502, or 200 and closes, which is
+// not a recognised "unreachable"), and the app's IPv6 goes through the same
+// proxy: nothing can leave by IPv6, so it is none. A direct path keeps its
+// result, where none comes from the OS route check; so does a path whose
+// IPv4 is not ok.
+func ProxiedIPv6(v4, v6 Result, proxied bool) Result {
+	if proxied && v4.Status == StatusOK && v6.Status == StatusUnknown && len(v6.Answers) == 0 {
+		v6.Status = StatusNone
+	}
+	return v6
+}
+
 // routeCheckLimit bounds the route check made after the answers are in.
 const routeCheckLimit = 2 * time.Second
 

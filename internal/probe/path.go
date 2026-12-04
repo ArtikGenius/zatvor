@@ -107,6 +107,24 @@ func (p Path) ProxyFor(rawURL string) (*url.URL, error) {
 	return p.proxy(req)
 }
 
+// Proxied reports whether a request to rawURL leaves through a proxy on
+// this path: a dialer (SOCKS, an inbound), or a proxy the setting resolves
+// to for rawURL. A proxy that cannot be resolved counts as not proxied.
+func (p Path) Proxied(ctx context.Context, rawURL string) bool {
+	if p.dial != nil {
+		return true
+	}
+	if p.proxy == nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return false
+	}
+	u, err := p.proxy(req)
+	return err == nil && u != nil
+}
+
 // hasRoute reports whether the path says it can reach family (4 or 6).
 func (p Path) hasRoute(ctx context.Context, family int) bool {
 	if p.routes != nil {
