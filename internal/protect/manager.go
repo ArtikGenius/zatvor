@@ -127,13 +127,22 @@ type group struct {
 	verdict   rules.Verdict // the last verdict fed
 	// verdictGen is the generation of verdict.
 	verdictGen uint64
-	// scopedAt is when a scoped round of its own last started; scopedSince
-	// is when the current run of requests began (the trouble cadence is
-	// counted from it, T11-11); scopedFlight is set while that round runs.
-	scopedAt     time.Time
-	scopedSince  time.Time
-	scopedFlight bool
-	leaking      bool // a bypass leak was recorded for the current run
+	// scopedAt is when a round for a request of its own last started;
+	// scopedSince is when the current run of requests began (the trouble
+	// cadence is counted from it, T11-11).
+	scopedAt    time.Time
+	scopedSince time.Time
+	// flight is the seq of the one round of g in flight, regular or scoped
+	// (0: none); applied is the seq of the newest round applied to g. A
+	// round started before it is never applied (T11-12).
+	flight  uint64
+	applied uint64
+	// A regular round that left g out while g's own round ran owes g what
+	// that round was for: routeOwed, its route traces; probeOwed, a round
+	// at once after an event (T11-12).
+	routeOwed bool
+	probeOwed bool
+	leaking   bool // a bypass leak was recorded for the current run
 	// run is set for an ad-hoc "zatvor run" group (not in settings).
 	run *runState
 }
@@ -202,7 +211,6 @@ type Manager struct {
 	regularRounds int // rounds that were not scoped (tests)
 	scopedRounds  int // scoped rounds (tests)
 	scopedLive    int // scoped rounds in flight (tests)
-	wakes         int // nextWake calls (tests)
 	pausedUntil   time.Time
 
 	trusted    bool
@@ -218,6 +226,9 @@ type Manager struct {
 	lastProcs []ptable.Proc
 	bypass    map[int]bool
 	sysProxy  string
+	// checkSeq is the seq of the newest round each part of the checks
+	// comes from: a round that started earlier never overwrites it (T11-12).
+	checkSeq struct{ ip, route, dns, env uint64 }
 
 	checks       Checks
 	netGen       uint64
@@ -392,16 +403,15 @@ func (m *Manager) poke() {
 }
 
 func (m *Manager) nextWake(now time.Time) time.Time {
-	m.wakes++
 	far := now.Add(scanSlow)
 	ts := []time.Time{m.nextScan}
-	if m.inflight == 0 && len(m.probeNeed()) > 0 {
+	// A group whose round is in flight wakes the loop when the result
+	// arrives, not before (T11-11, T11-12).
+	if m.inflight == 0 && slices.ContainsFunc(m.probeNeed(), notInFlight) {
 		ts = append(ts, m.nextProbe)
 	}
 	for id := range m.wantGroups {
-		// A group whose scoped round is in flight wakes the loop when the
-		// result arrives, not before (T11-11).
-		if g := m.find(id); g != nil && !g.scopedFlight {
+		if g := m.find(id); g != nil && g.flight == 0 {
 			ts = append(ts, g.scopedAt.Add(scopedGap(g, now)))
 		}
 	}
@@ -1097,35 +1107,56 @@ func (m *Manager) maybeProbe(now time.Time) {
 	case !trouble:
 		m.troubleSince = time.Time{}
 	}
-	// Scoped rounds have their own gate, one per group, and never share the
-	// regular one: a scoped round in flight does not hold a regular round
-	// that falls due, and the other way round (T11-11).
-	if m.ctx != nil && len(m.wantGroups) > 0 {
-		for id := range m.wantGroups {
-			g := m.find(id)
-			if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
-				delete(m.wantGroups, id)
-				continue
+	if m.ctx == nil {
+		return
+	}
+	// A group has at most one round in flight, regular or scoped (T11-12).
+	// A regular round that falls due leaves out the groups whose own round
+	// runs, so that round never holds the others back (T11-11); what the
+	// round was for is owed to them.
+	if len(need) > 0 && m.inflight == 0 && (m.wantProbe || !now.Before(m.nextProbe)) {
+		free := slices.DeleteFunc(slices.Clone(need), func(g *group) bool { return g.flight != 0 })
+		if len(free) > 0 {
+			event, routeDue := m.wantProbe, m.routeDue || !now.Before(m.nextRoute)
+			for _, g := range need {
+				if g.flight != 0 {
+					g.routeOwed = g.routeOwed || routeDue
+					g.probeOwed = g.probeOwed || event
+				} else if m.wantGroups[g.cfg.ID] {
+					delete(m.wantGroups, g.cfg.ID) // this round answers the request
+					g.requestStarted(now)
+				}
 			}
-			if g.scopedFlight || now.Sub(g.scopedAt) < scopedGap(g, now) {
-				continue // one round in flight, and the trouble cadence
-			}
-			if g.scopedSince.IsZero() || now.Sub(g.scopedAt) > 2*troubleSlow {
-				g.scopedSince = now // a new run of requests
-			}
-			delete(m.wantGroups, id)
-			g.scopedAt, g.scopedFlight = now, true
-			m.startRound(now, []*group{g}, true)
+			m.startRound(now, free, false)
 		}
 	}
-	if len(need) == 0 || m.inflight > 0 || m.ctx == nil {
-		return
+	// Scoped rounds have no shared gate: the regular one is not theirs, and
+	// a request waits only for its own group's round (T11-11).
+	for id := range m.wantGroups {
+		g := m.find(id)
+		if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
+			delete(m.wantGroups, id)
+			continue
+		}
+		if g.flight != 0 || now.Sub(g.scopedAt) < scopedGap(g, now) {
+			continue // one round in flight, and the trouble cadence
+		}
+		delete(m.wantGroups, id)
+		g.requestStarted(now)
+		m.startRound(now, []*group{g}, true)
 	}
-	if !m.wantProbe && now.Before(m.nextProbe) {
-		return
-	}
-	m.startRound(now, need, false)
 }
+
+// requestStarted notes that a round answering a request for g starts now.
+func (g *group) requestStarted(now time.Time) {
+	if g.scopedSince.IsZero() || now.Sub(g.scopedAt) > 2*troubleSlow {
+		g.scopedSince = now // a new run of requests
+	}
+	g.scopedAt = now
+}
+
+// notInFlight: no round of g runs.
+func notInFlight(g *group) bool { return g.flight == 0 }
 
 // scopedGap is the least time between two scoped rounds of g: the trouble
 // cadence, 2 s for the first minute of requests and 10 s after.
@@ -1178,7 +1209,7 @@ func (m *Manager) startRound(now time.Time, need []*group, scoped bool) {
 				// next round (T9-3).
 				t, have := g.ev.traces[k]
 				have = have && t.Status == probe.StatusOK && t.IP.IsValid()
-				if (routeDue || g.ev.gen != gen || !have) && !slices.Contains(r.traces, k) {
+				if (routeDue || g.routeOwed || g.ev.gen != gen || !have) && !slices.Contains(r.traces, k) {
 					r.traces = append(r.traces, k)
 				}
 			}
@@ -1193,6 +1224,9 @@ func (m *Manager) startRound(now time.Time, need []*group, scoped bool) {
 	}
 	m.seq++
 	r.seq = m.seq
+	for _, g := range need {
+		g.flight, g.routeOwed = r.seq, false
+	}
 	if !scoped {
 		m.inflight++
 		m.wantProbe = false
@@ -1263,22 +1297,30 @@ func (m *Manager) onResult(now time.Time, res roundResult) {
 	missing, unknown := false, false
 	if res.scoped {
 		m.scopedLive--
-		for id := range res.gens {
-			if g := m.find(id); g != nil {
-				g.scopedFlight = false
-			}
-		}
 	} else {
 		m.inflight--
 	}
 	m.rounds++
-	m.sysProxy = res.sysProxy
 	m.updateChecks(now, res)
 	for id, gen := range res.gens {
 		g := m.find(id)
-		if g == nil || g.fsm.View().Gen != gen {
+		if g == nil {
+			continue
+		}
+		if g.flight == res.seq {
+			g.flight = 0
+			if g.probeOwed { // an event came while this round ran
+				g.probeOwed = false
+				m.wantGroups[id] = true
+			}
+		}
+		if res.seq <= g.applied {
+			continue // a round that started later was applied already (T11-12)
+		}
+		if g.fsm.View().Gen != gen {
 			continue // a newer generation began after this round started (K14)
 		}
+		g.applied = res.seq
 		if g.ev.gen != gen || g.ev.ip == nil {
 			g.ev = evidence{gen: gen, ip: map[PathSpec]ipPair{}, traces: map[traceKey]probe.TraceResult{}}
 		}
@@ -1293,16 +1335,25 @@ func (m *Manager) onResult(now time.Time, res roundResult) {
 			}
 		}
 		v, why, ok := m.verdict(g, res.groupPaths[id], res.groupTraces[id])
-		if !ok {
-			missing = true
+		if ok {
+			g.verdict, g.verdictGen = v, gen
+			m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: v, Reason: why}), now)
+		}
+		if res.scoped {
+			// A round of its own moves only this group's schedule: a group
+			// the regular rounds probe takes its second look in a round of
+			// its own on the trouble cadence; an idle one waits for the
+			// next request (T11-12).
+			if (!ok || v == rules.Unknown) && slices.Contains(m.probeNeed(), g) {
+				m.wantGroups[id] = true
+			}
 			continue
 		}
-		g.verdict, g.verdictGen = v, gen
-		unknown = unknown || v == rules.Unknown
-		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: v, Reason: why}), now)
+		missing = missing || !ok
+		unknown = unknown || ok && v == rules.Unknown
 	}
 	m.wantProbe = want
-	if res.scoped && !missing && !unknown {
+	if res.scoped {
 		return // the regular cadence is not moved by a round of its own
 	}
 	// An unknown verdict puts the next round on the trouble cadence, also
@@ -1395,6 +1446,22 @@ func (m *Manager) observation() rules.Observation {
 }
 
 func (m *Manager) updateChecks(now time.Time, res roundResult) {
+	// Each part comes from the newest round started that has it.
+	newer := func(last *uint64) bool {
+		if res.seq <= *last {
+			return false
+		}
+		*last = res.seq
+		return true
+	}
+	if newer(&m.checkSeq.env) {
+		m.sysProxy = res.sysProxy
+		tz := CheckView{Status: "unknown", Country: res.tz, Value: res.tz, At: now, Gen: m.netGen}
+		if res.tz != "" {
+			tz.Status = "ok"
+		}
+		m.checks.TimeZone = tz
+	}
 	var first *ipPair
 	for _, p := range res.paths {
 		if pair, ok := res.ip[p]; ok && (first == nil || p.Kind == PathSystem) {
@@ -1402,11 +1469,11 @@ func (m *Manager) updateChecks(now time.Time, res roundResult) {
 			first = &pp
 		}
 	}
-	if first != nil {
+	if first != nil && newer(&m.checkSeq.ip) {
 		m.checks.Tunnel = m.ipCheck(first.v4, now)
 		m.checks.IPv6 = m.ipCheck(first.ipv6(), now)
 	}
-	if len(res.tr) > 0 {
+	if len(res.tr) > 0 && newer(&m.checkSeq.route) {
 		var tv []TraceView
 		for _, k := range res.traces {
 			t := res.tr[k]
@@ -1418,18 +1485,13 @@ func (m *Manager) updateChecks(now time.Time, res roundResult) {
 		}
 		m.checks.Route = tv
 	}
-	if r := res.resolver; r != nil {
+	if r := res.resolver; r != nil && newer(&m.checkSeq.dns) {
 		c := CheckView{Status: string(r.Status), At: now, Gen: m.netGen}
 		if r.Resolver.IsValid() {
 			c.Value, c.Country = r.Resolver.String(), m.d.Probe.Country(r.Resolver)
 		}
 		m.checks.DNS = c
 	}
-	tz := CheckView{Status: "unknown", Country: res.tz, Value: res.tz, At: now, Gen: m.netGen}
-	if res.tz != "" {
-		tz.Status = "ok"
-	}
-	m.checks.TimeZone = tz
 }
 
 func (m *Manager) ipCheck(r probe.Result, now time.Time) CheckView {

@@ -633,14 +633,14 @@ func TestNextWakeDoesNotSpinWhileScopedRoundInFlight(t *testing.T) {
 	h.m.nextScan = now.Add(scanSlow)
 	h.m.nextProbe = now.Add(ipEveryOnly)
 	g := h.m.find("slow")
-	g.scopedFlight = true
+	g.flight = 1
 	h.m.wantGroups["slow"] = true
 	if w := h.m.nextWake(now); w.Sub(now) < scanSlow {
 		t.Fatalf("woke in %v with a scoped round in flight, want %v", w.Sub(now), scanSlow)
 	}
 	// A request that is due, but a scan sooner than the floor away, still
 	// cannot make the loop spin.
-	g.scopedFlight = false
+	g.flight = 0
 	g.scopedAt = now.Add(-time.Hour)
 	h.m.nextScan = now
 	if w := h.m.nextWake(now); w.Sub(now) < wakeFloor {

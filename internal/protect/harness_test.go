@@ -176,6 +176,7 @@ type fakeProbes struct {
 	paths   []PathSpec
 	gate    chan struct{} // when set, IP waits for a value
 	ipCalls int
+	traced  map[string]int // trace calls per host
 	proxy   string
 	// slowHost: a trace of this host answers only after slow of fake
 	// time (a probe that runs into its timeout); clk is that clock.
@@ -191,7 +192,7 @@ type fakeProbes struct {
 }
 
 func newProbes() *fakeProbes {
-	return &fakeProbes{ip4: map[PathKind]netip.Addr{PathSystem: nlIP, PathEnv: nlIP, PathDirect: nlIP}, trace: map[string]probe.TraceResult{}}
+	return &fakeProbes{ip4: map[PathKind]netip.Addr{PathSystem: nlIP, PathEnv: nlIP, PathDirect: nlIP}, trace: map[string]probe.TraceResult{}, traced: map[string]int{}}
 }
 
 func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64) probe.Result {
@@ -229,6 +230,7 @@ func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64)
 
 func (f *fakeProbes) Trace(ctx context.Context, p PathSpec, host string, gen uint64) probe.TraceResult {
 	f.mu.Lock()
+	f.traced[host]++
 	if f.slowHost == host && f.clk != nil {
 		wait := f.clk.After(f.slow)
 		f.mu.Unlock()
@@ -263,6 +265,11 @@ func (f *fakeProbes) Proxied(_ context.Context, p PathSpec) bool {
 }
 
 func (f *fakeProbes) calls() int { f.mu.Lock(); defer f.mu.Unlock(); return f.ipCalls }
+func (f *fakeProbes) traces(host string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.traced[host]
+}
 func (f *fakeProbes) setTrace(host string, r *probe.TraceResult) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
