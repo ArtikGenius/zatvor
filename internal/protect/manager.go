@@ -368,7 +368,10 @@ func (m *Manager) Run(ctx context.Context) {
 		m.maybeProbe(now)
 		m.publish()
 		wake := m.nextWake(now)
-		timer := m.d.Clock.After(wake.Sub(now))
+		// The wait is armed from the clock as it is now, not from the
+		// iteration's start: time that passed while it ran (a slow scan)
+		// would otherwise delay the wake by as much (CI-4).
+		timer := m.d.Clock.After(wake.Sub(m.d.Clock.Now()))
 		m.armedAt, m.blocked, m.started = wake, true, true
 		m.mu.Unlock()
 

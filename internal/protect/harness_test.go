@@ -75,10 +75,19 @@ type fakeTable struct {
 	procs     []ptable.Proc
 	snapshots int
 	fail      int // the next fail snapshots fail
+	// onSnap runs after each snapshot, on the manager's loop (a scan that
+	// takes time moves the fake clock from it).
+	onSnap func()
 }
 
 func (f *fakeTable) Snapshot() ([]ptable.Proc, error) {
 	f.mu.Lock()
+	hook := f.onSnap
+	defer func() {
+		if hook != nil {
+			hook()
+		}
+	}()
 	defer f.mu.Unlock()
 	f.snapshots++
 	if f.fail > 0 {
@@ -87,6 +96,8 @@ func (f *fakeTable) Snapshot() ([]ptable.Proc, error) {
 	}
 	return slices.Clone(f.procs), nil
 }
+
+func (f *fakeTable) setOnSnap(fn func()) { f.mu.Lock(); f.onSnap = fn; f.mu.Unlock() }
 
 func (f *fakeTable) set(ps ...ptable.Proc) { f.mu.Lock(); f.procs = ps; f.mu.Unlock() }
 func (f *fakeTable) add(p ptable.Proc)     { f.mu.Lock(); f.procs = append(f.procs, p); f.mu.Unlock() }

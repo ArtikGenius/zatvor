@@ -2,6 +2,7 @@ package protect
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,5 +225,50 @@ func TestDueRoundWaitsWhileEveryGroupIsInFlight(t *testing.T) {
 	h.m.maybeProbe(now)
 	if h.m.regularRounds != reg0 {
 		t.Fatal("a regular round started with every group in flight")
+	}
+}
+
+// CI-4: the loop arms its timer for the wake it computed even when the
+// clock moved during the iteration (a scan that took time, or a test that
+// advanced the fake clock while a poked loop was still running). It used
+// to arm the wait relative to the time read at the top of the iteration,
+// so it slept that much past the wake (TestRunAdoptsNothingWithoutHold
+// failed on a Windows runner: armed at now, never woken).
+func TestLoopWakesOnTimeWhenClockMovesDuringIteration(t *testing.T) {
+	h := newHarness(t, protOnly(pathGroup("claude", claudeExe)))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.run(3 * time.Second)
+	var hooked atomic.Bool
+	h.tbl.setOnSnap(func() {
+		if hooked.CompareAndSwap(false, true) {
+			h.clk.Advance(100 * time.Millisecond) // this scan took 100 ms
+		}
+	})
+	for i := 0; i < 40 && !hooked.Load(); i++ {
+		h.run(250 * time.Millisecond)
+	}
+	if !hooked.Load() {
+		t.Fatal("no scan in 10 s")
+	}
+	h.m.mu.Lock()
+	at := h.m.armedAt
+	h.m.mu.Unlock()
+	if d := at.Sub(h.clk.Now()); d > 0 {
+		h.clk.Advance(d) // exactly the wake the loop armed for
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.m.mu.Lock()
+		woke := h.m.armedAt.After(at) && h.m.blocked
+		h.m.mu.Unlock()
+		if woke {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the loop armed for %v did not wake when the clock reached it", at.Sub(t0))
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
