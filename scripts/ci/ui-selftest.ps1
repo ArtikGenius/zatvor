@@ -571,6 +571,11 @@ try {
         $c = Get-ThreadStates $copy.Id
         Check $frozen "K1: the disconnect froze the copy: $(Format-Threads $c) (seen $frozenMs ms after the disconnect was sent)"
         Check (-not (Test-Counting $copyCounter)) 'K1: the frozen copy does not run (its counter stands)'
+        # The freeze notice shows the popup (portable builds; the toast where an
+        # AUMID shortcut exists): the UI answered while the rule was frozen.
+        $results.k1PopupShownByFreezeNotice = [bool](Send-Cmd 'state').popupVisible
+        $results.k1FrozenSeenMs = $frozenMs
+        $summary.Add("| K1: the copy frozen after the disconnect (seen by polling its threads; our $($ownWv.Count) WebView2 processes: suspend counts 0) | $frozenMs ms | - |")
         $v = Get-ProtectionView
         $g = @($v.groups)[0]
         Check ("$($g.state)" -eq 'suspect' -and "$($g.apps[0].status)" -eq 'frozen' -and $g.apps[0].procs -eq 1) "K1: the group is frozen with the copy only (state $($g.state), reason $($g.reason), app $($g.apps[0].status), $($g.apps[0].procs) process(es))"
