@@ -249,6 +249,10 @@ function Test-PageReport($Pages, [string]$Label) {
 # visible after 800 ms, and returns pixelwatch's screen times.
 function Measure-PopupOpens([int]$Count, [string]$Tag, [int]$MaxSeconds) {
     $pixels = Join-Path $OutDir "pixels$Tag.jsonl"
+    # Start hidden: a notice (a freeze, for one) may have shown the popup, and
+    # popup-open toggles.
+    [void](Send-Cmd 'popup-hide')
+    Start-Sleep -Milliseconds 500
     $script:pw = Start-Process -FilePath $Pixelwatch -ArgumentList @('-watch', '-title', 'Zatvor', '-out', "`"$pixels`"", '-max', "${MaxSeconds}s") -PassThru -WindowStyle Hidden
     Start-Sleep -Seconds 2
     $samples = New-Object System.Collections.Generic.List[string]
@@ -282,6 +286,7 @@ function Test-Number($v) { $v -is [double] -or $v -is [int] -or $v -is [long] -o
 # ---- the testguard helper child: the only processes the protection steps let the daemon freeze ----
 # The helper writes the token this script made to its own handshake directory,
 # then counts in a file every 50 ms; it exits when its stdin (held here) closes.
+# It is built for the GUI subsystem (ci.yml), so it has no console host child.
 function Start-GuardChild([string]$Exe, [string[]]$ArgList) {
     $tok = [guid]::NewGuid().ToString('N')
     $dir = Join-Path $Work ('guard-' + [guid]::NewGuid().ToString('N'))
@@ -316,17 +321,53 @@ function Test-Counting([string]$Path) {
     Wait-For { (Read-Counter $Path) -gt $a } 2 "counter $(Split-Path -Leaf $Path) to move"
 }
 
-# Thread states from the process table (System.Diagnostics.Process reads them
-# with NtQuerySystemInformation; nothing is opened for writing): how many of
-# the process's threads wait suspended. A process frozen by NtSuspendProcess
-# has all of them suspended.
+# Thread suspend counts, read only: the thread list comes from the process
+# table (System.Diagnostics.Process reads it with NtQuerySystemInformation),
+# each thread's suspend count from NtQueryInformationThread(ThreadSuspendCount)
+# on a query-only handle. NtSuspendProcess (how the daemon freezes) raises the
+# count of every thread, also of one that waits in the kernel, which the wait
+# reason "Suspended" alone does not show. Held: threads with a count of 1 or
+# more; Unread: threads whose count could not be read (one that just exited);
+# WaitSuspended: threads the process table shows waiting suspended.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ThreadProbe {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenThread(uint access, bool inherit, uint tid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationThread(IntPtr h, int cls, out uint info, int len, IntPtr retLen);
+    const int ThreadSuspendCount = 35;
+    // The suspend count of thread tid, or -1 when it cannot be read.
+    public static int SuspendCount(uint tid) {
+        foreach (uint access in new uint[] { 0x0800, 0x0040 }) { // THREAD_QUERY_LIMITED_INFORMATION, THREAD_QUERY_INFORMATION
+            IntPtr h = OpenThread(access, false, tid);
+            if (h == IntPtr.Zero) continue;
+            uint n;
+            int st = NtQueryInformationThread(h, ThreadSuspendCount, out n, 4, IntPtr.Zero);
+            CloseHandle(h);
+            if (st == 0) return (int)n;
+        }
+        return -1;
+    }
+}
+'@
 function Get-ThreadStates([int]$ProcId) {
     $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
     if ($null -eq $p) { return $null }
     $threads = @($p.Threads)
-    $susp = @($threads | Where-Object { $_.ThreadState -eq [Diagnostics.ThreadState]::Wait -and $_.WaitReason -eq [Diagnostics.ThreadWaitReason]::Suspended }).Count
-    [pscustomobject]@{ Pid = $ProcId; Threads = $threads.Count; Suspended = $susp }
+    $held = 0; $unread = 0
+    foreach ($t in $threads) {
+        $n = [ThreadProbe]::SuspendCount([uint32]$t.Id)
+        if ($n -lt 0) { $unread++ } elseif ($n -gt 0) { $held++ }
+    }
+    $waitSusp = @($threads | Where-Object { $_.ThreadState -eq [Diagnostics.ThreadState]::Wait -and $_.WaitReason -eq [Diagnostics.ThreadWaitReason]::Suspended }).Count
+    [pscustomobject]@{ Pid = $ProcId; Threads = $threads.Count; Held = $held; Unread = $unread; WaitSuspended = $waitSusp }
 }
+# Frozen: every thread whose count could be read is held (and at least one was read).
+function Test-Frozen($S) { $null -ne $S -and ($S.Threads - $S.Unread) -ge 1 -and $S.Held -eq ($S.Threads - $S.Unread) }
+# Untouched: no thread held and none waiting suspended.
+function Test-Untouched($S) { $null -ne $S -and $S.Held -eq 0 -and $S.WaitSuspended -eq 0 }
+function Format-Threads($S) { "$($S.Held) of $($S.Threads) threads with a suspend count, $($S.Unread) unread, $($S.WaitSuspended) waiting suspended" }
 
 # Our own WebView2: the msedgewebview2.exe processes of the UI's tree.
 function Get-OwnWebViews([int]$UiPid) {
@@ -525,17 +566,18 @@ try {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $dc = Send-Cmd 'disconnect' 60
         Check ($null -ne $dc -and $dc.ok) "K1: disconnect through the UI core (phase $($dc.phase), code $($dc.code))"
-        $frozen = Wait-For { $c = Get-ThreadStates $copy.Id; $null -ne $c -and $c.Threads -gt 0 -and $c.Suspended -eq $c.Threads } 15 'the copy to be frozen'
+        $frozen = Wait-For { Test-Frozen (Get-ThreadStates $copy.Id) } 15 'the copy to be frozen'
+        $frozenMs = [math]::Round($sw.Elapsed.TotalMilliseconds)
         $c = Get-ThreadStates $copy.Id
-        Check $frozen "K1: the disconnect froze the copy: $($c.Suspended) of $($c.Threads) threads suspended ($([math]::Round($sw.Elapsed.TotalMilliseconds)) ms after the disconnect was sent)"
+        Check $frozen "K1: the disconnect froze the copy: $(Format-Threads $c) (seen $frozenMs ms after the disconnect was sent)"
         Check (-not (Test-Counting $copyCounter)) 'K1: the frozen copy does not run (its counter stands)'
         $v = Get-ProtectionView
         $g = @($v.groups)[0]
         Check ("$($g.state)" -eq 'suspect' -and "$($g.apps[0].status)" -eq 'frozen' -and $g.apps[0].procs -eq 1) "K1: the group is frozen with the copy only (state $($g.state), reason $($g.reason), app $($g.apps[0].status), $($g.apps[0].procs) process(es))"
         $ownStates = { foreach ($id in (Get-OwnWebViews $uiPid)) { Get-ThreadStates $id } }
         $own = @(& $ownStates | Where-Object { $null -ne $_ })
-        $own | ForEach-Object { Write-Host ("  our WebView2 {0,6}: {1} of {2} threads suspended" -f $_.Pid, $_.Suspended, $_.Threads) }
-        Check ($own.Count -ge 1 -and @($own | Where-Object { $_.Suspended -gt 0 }).Count -eq 0) "K1: none of our $($own.Count) WebView2 processes has a suspended thread"
+        $own | ForEach-Object { Write-Host ("  our WebView2 {0,6}: {1}" -f $_.Pid, (Format-Threads $_)) }
+        Check ($own.Count -ge 1 -and @($own | Where-Object { -not (Test-Untouched $_) }).Count -eq 0) "K1: none of our $($own.Count) WebView2 processes has a suspended thread (suspend counts all 0)"
         $results.k1OwnWebViews = @($own)
 
         $m = Measure-PopupOpens $FrozenOpens '-k1' 45
@@ -544,9 +586,9 @@ try {
         $summary.Add("| K1: popup open while a rule Exe msedgewebview2.exe holds a frozen copy, median of $($m.Measured) (min $($m.Min), max $($m.Max)) | $($m.Median) ms | <= $MaxPopupMedianMs ms |")
         $results.k1PopupMedianMs = $m.Median
         $own = @(& $ownStates | Where-Object { $null -ne $_ })
-        Check ($own.Count -ge 1 -and @($own | Where-Object { $_.Suspended -gt 0 }).Count -eq 0) "K1: after the opens, none of our $($own.Count) WebView2 processes has a suspended thread"
+        Check ($own.Count -ge 1 -and @($own | Where-Object { -not (Test-Untouched $_) }).Count -eq 0) "K1: after the opens, none of our $($own.Count) WebView2 processes has a suspended thread"
         $c = Get-ThreadStates $copy.Id
-        Check ($null -ne $c -and $c.Suspended -eq $c.Threads) "K1: the copy stayed frozen ($($c.Suspended) of $($c.Threads) threads suspended)"
+        Check (Test-Frozen $c) "K1: the copy stayed frozen ($(Format-Threads $c))"
         $foreign = Get-ForeignWebViews $uiPid $copy.Id $wvDir
         Check ($foreign.Count -eq 0) "K1: no foreign msedgewebview2.exe appeared while the rule was on ($($foreign -join '; '))"
 

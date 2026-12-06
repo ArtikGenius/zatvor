@@ -222,7 +222,9 @@ jobs:
         shell: pwsh
         run: |
           go build -tags systemtest -o testserver.exe ./tools/testserver
-          go build -o guard-child.exe ./internal/proc/testguard/child
+          # A GUI-subsystem build: no console, so no conhost.exe child of its
+          # own that a protection rule's process tree would take in.
+          go build "-ldflags=-H=windowsgui" -o guard-child.exe ./internal/proc/testguard/child
           Push-Location proto/ui
           go build -o ..\..\pixelwatch.exe ./pixelwatch
           Pop-Location
