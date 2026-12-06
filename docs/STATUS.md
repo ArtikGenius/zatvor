@@ -1,6 +1,8 @@
 # Status
 
-Stage 1b is merged to main (7f4b1a0). Stage 1c (UI and delivery) is done on branch `stage-1c`, pending acceptance with Artur. Stage 1a is complete and merged. Stage 0c is complete.
+Stage 2 (app protection on Windows) is done on branch `stage-2` and waits for Artur's check. Stage 1c (UI and delivery) was accepted on 2026-12-03 and is merged; stages 1b, 1a and 0c are complete.
+Plan of 2: [docs/superpowers/plans/2026-12-03-stage-2-app-protection.md](superpowers/plans/2026-12-03-stage-2-app-protection.md).
+What to check: [docs/checklists/stage-2.md](checklists/stage-2.md) (Russian: the portable safe build on his Windows PC, protection-only mode against his own VPN; nothing is frozen or closed there).
 Plan of 1c: [docs/superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md](superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md).
 What to check: [docs/checklists/stage-1c.md](checklists/stage-1c.md) (Russian: the portable safe build on his Windows PC, then home internet on his Mac).
 
@@ -92,6 +94,8 @@ See [docs/decisions/README.md](decisions/README.md).
 - [0012](decisions/0012-journal-and-revert.md) Journal and revert semantics
 - [0013](decisions/0013-devtool-routing-targets.md) Dev-tool routing targets
 - [0014](decisions/0014-ui-process-model.md) UI process model
+- [0015](decisions/0015-protection-engine.md) Protection engine: automaton, cadences, close policy, leak windows
+- [0016](decisions/0016-process-identity.md) Process identity, own processes, freeze journal
 
 ## Open follow-ups
 
@@ -174,12 +178,51 @@ Deferred minor review findings from 1c (final review triage, can wait):
 - Routing changes apply at the next connect; the UI offers "Переподключить".
 - Speed and traffic are in 1c, sampled only while a UI is subscribed.
 
+## Done in stage 2
+
+Windows app protection, in the order of the plan (Tasks 1 to 16):
+
+- `atomicfile`: one atomic temp-file, fsync and rename writer, now used by `daemon`, `api`, `settings`, `store`, `devtools`, `journal`, `geo/assets` and the new stores.
+- `settings` v3: `Protection` (mode, groups, rules, trusted networks, failover, `CloseAfterSec`, `KeepFrozen`, `OnQuit`) and `UIPrefs.HideIP`; `protect/rules` (country, CIDR and tunnel-only rules, tri-state verdicts, suggestions that never include the home address).
+- `protect/fsm`: the pure per-group automaton (idle, checking, ok, suspect, paused, closed, off) with a property test that every state has an exit ([0015](decisions/0015-protection-engine.md)).
+- `proc/ptable`, `protect/catalog`, `protect/match`: process table, the app catalog (Claude, Claude Code, Codex, Cursor, Gemini CLI, browsers, messengers, work apps), matching with the own-process exclusion ([0016](decisions/0016-process-identity.md)).
+- `protect/freezer`, `proc/freeze`: tree freeze, resume and close on verified handles through `sysapi.ProcessControl`, the freeze journal per mode, adopt, give-up and uninstall settling.
+- `probe`: IP per family (late answers count), route trace, `whoami.akamai.net` A query, time zone from CLDR `windowsZones`, probe paths (WinHTTP system proxy, environment proxy, via, direct).
+- `netwatch`: network change, sleep and wake events, the gateway MAC.
+- `engine`: 60 s health check, 128 KiB volume probe, network events and the failover hook.
+- `protect.Manager` and the API: cadences, bypass detection from the TCP table, DNS config analysis, pause, keep, close now, undo, trusted networks, `exits.json`, `zatvor run` groups; SSE `protection` and `notify`.
+- `history`: `history.jsonl` events, weekly statistics and quiet notifications (`blink`, `paused`, `closed`, `leak`, `failover`).
+- CLI: `zatvor run`, `allow`, `protection`, and `check` that covers allowed addresses.
+- UI: the paused popup, tray and notifications; first-run step 3 (what to protect); panels Программы, Разрешённые адреса, Сети, Проверка, Статистика и история; the settings (mode, keep frozen, failover, `OnQuit`, screen-share mode).
+- CI: protection system tests on Windows runners, the K1 selftest with our own WebView2 beside a protected copy, idle budgets. Two consecutive green runs (12 of 12 jobs): 47664437339 and 47666747956. Evidence: [docs/checklists/stage-2.md](checklists/stage-2.md).
+- Pitfalls K1 to K29 each name their test or the stage that owns them ([known-pitfalls](known-pitfalls.md)).
+
+## Rulings in stage 2
+
+- Pause (D2): protection off for 15 or 60 minutes after a warning and a confirmation; in memory only, a daemon restart ends it (P5).
+- Uninstall closes verified frozen apps regardless of `KeepFrozen` (T5-2): resuming would release protected apps without the tunnel.
+- `Protection.OnQuit` (owner, 2026-12-06): `close` (default), `keep` or `resume` for a user quit with frozen apps. Only `POST /v1/quit` applies it; a signal or service stop leaves apps frozen and journaled, which behaves like `keep`.
+- `probe.Result.Status` is reachability only; allow decisions are in `rules.Evaluate` (T6-1). Every rule kind needs two agreeing allowed answers; a single-source route trace decides alone (T2-1).
+- IPv6: "none" is ignored; on a proxied path no IPv6 answers while IPv4 is ok counts as "none"; IPv6 "unknown" counts for the verdict on a Direct path or when IPv4 is not ok (T9-2, T9-5). A network with broken native IPv6 can therefore freeze directly checked apps.
+- Trouble cadence 2 s for the first minute, then 10 s; unknown or failed probes repeat on it, never back to back (T9-3). Failed freezes retry with backoff (the next scan, then 1 s, 2 s, capped at 5 s) (T9-7).
+- `zatvor run` and `check` (T11-2 to T11-12): a current ok verdict is needed, `--wait` polls for it, exit 69 otherwise; the run group follows the whole process tree and lives until no tracked process is left; exit 75 when the daemon closed any of it in freeze; `check` with protection paused or off exits 2.
+- Journals are separate per mode: `freezes.json` (live) and `safe-freezes.json` (safe) (T5-1). The last confirmed exit country per profile is in `exits.json` (P3). Run groups are in `runs.json` (T11-3).
+- An engine event triggers an immediate protection scan (spec §7: tunnel loss needs no polling).
+- Budgets met on the runner: idle CPU 0.326 % and 0.328 % (below 0.5 %), peak private working set 39.4 and 39.2 MB (60 MB).
+
+## Not in stage 2
+
+- «Сообщить о проблеме» (report a problem from the window): a later stage.
+- TTY job control after resume (K4): stage 4, macOS and Linux (no terminal job control on Windows).
+- Polite close and a per-app network block: stage 3.
+- A real live check of the MSI build and of freezing on a real system with a real tunnel: blocked by the `liveGate` below; stage 2 freezing was verified on the CI runners only, on processes the tests spawned.
+
 ## Build modes and what is verified
 
 - MSI and macOS CLI: `live` builds; the portable zip: `safe-only` ([0004](decisions/0004-safe-mode-and-test-guard.md)). Off Windows `live` resolves to safe, so the Mac check changes nothing system-wide.
-- **Release blocker:** the live MSI build still requires `ZATVOR_ALLOW_LIVE=1` (daemon `liveGate`), although ADR 0004 says it needs none. The owner approved the fix on 2026-12-03 (`safemode.LiveBuild()`, `Options.LiveBuild`, Windows only) and deferred it to before the first public release. Until then an MSI-installed daemon refuses live without the variable; the CI test sets it on the runner only. The live MSI is not yet verified on a real system. Consequence for uninstall: without the variable `zatvord --revert-only --live` exits 4, so `uninstall-cleanup` falls back to `--revert-only --safe` (test-msi.ps1 scenario C runs this with the machine-level variable removed); a live journal left by an earlier run with the variable set is not reverted by the uninstall until the gate fix lands (recovery: set `ZATVOR_ALLOW_LIVE=1` for one command and run `zatvord.exe --revert-only --live`).
+- **Release blocker (still open at the end of stage 2):** the `liveGate` fix in `internal/daemon/daemon.go` is not done; the owner deferred it to before the first public release. The live MSI build still requires `ZATVOR_ALLOW_LIVE=1` (daemon `liveGate`), although ADR 0004 says it needs none. The owner approved the fix on 2026-12-03 (`safemode.LiveBuild()`, `Options.LiveBuild`, Windows only) and deferred it to before the first public release. Until then an MSI-installed daemon refuses live without the variable; the CI test sets it on the runner only. The live MSI is not yet verified on a real system. Consequence for uninstall: without the variable `zatvord --revert-only --live` exits 4, so `uninstall-cleanup` falls back to `--revert-only --safe` (test-msi.ps1 scenario C runs this with the machine-level variable removed); a live journal left by an earlier run with the variable set is not reverted by the uninstall until the gate fix lands (recovery: set `ZATVOR_ALLOW_LIVE=1` for one command and run `zatvord.exe --revert-only --live`).
 - Data: `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
-- Artur's main PC runs only the portable safe build; nothing of this stage is installed there.
+- Artur's main PC runs only the portable safe build; nothing of this stage is installed there. In stage 2 the safe build freezes and closes nothing: the recorder logs what it would have done, and his other VPN, system proxy, routes, DNS and adapters are not touched.
 
 ## Deferred from 1c
 

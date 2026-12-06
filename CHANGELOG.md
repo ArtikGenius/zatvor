@@ -4,6 +4,24 @@ All notable changes to Zatvor are recorded here.
 
 ## Unreleased
 
+### Stage 2 (app protection, Windows)
+
+- `protect`: apps the user chooses (Claude, Claude Code, Codex, Cursor, Gemini CLI, browsers, messengers, work apps, or any path, exe name or command-line fragment) are frozen, whole process tree at once, when the tunnel drops, the exit address leaves the allowed set or a protected service sees the wrong address. They resume only after a fresh positive check of the current network. Without an address back in 60 s they are closed while still frozen; "Не закрывать программы" keeps them frozen. One pure automaton per group, groups independent ([ADR 0015](docs/decisions/0015-protection-engine.md)).
+- Process identity: PID plus creation time re-checked on the handle that acts; Zatvor's own processes (install directory, our WebView2 data folder) are never touched; elevated apps are shown "не защищён: запущен от администратора"; a freeze journal with adopt after a crash, give-up and uninstall settling ([ADR 0016](docs/decisions/0016-process-identity.md)).
+- Modes: our tunnel, and "только защита" beside someone else's VPN (probes through the system proxy, `~/.claude/settings.json` or `HTTPS_PROXY`, whichever the app uses). Apps that ignore the proxy are shown "идёт мимо прокси".
+- Checks: IPv4 and IPv6 judged separately, late answers count, one allowed country agrees, tri-state results, stale network generations dropped, route trace through `/cdn-cgi/trace` of each protected service, a DNS config analysis (freeze) and a `whoami.akamai.net` A query (warning only), time-zone check, offline retry after 2 s. Cadences: scan 250 ms or 2 s, IP check 60 s (tunnel mode) or 5 s (protection only), route check 2 min, trouble 2 s for a minute then 10 s.
+- `engine`: 60 s tunnel check, 128 KiB volume probe after every connect and recovery (`tunnel_check_volume`), network and wake events, optional failover to a listed profile whose last confirmed exit country is allowed. An engine event starts a protection scan at once.
+- Allow-list: never auto-filled, the home address never suggested, IPv6 confirmed separately, last change undoable; trusted networks only from the panel with a confirmation.
+- Pause: protection off for 15 minutes or an hour after a warning, in memory only.
+- `Protection.OnQuit` setting: what a user quit does with frozen apps: `close` (default, like a give-up), `keep` or `resume` (after a warning). Applied by `POST /v1/quit` only; a signal or service stop leaves apps frozen like `keep`.
+- `history`: events, weekly VPN health, quiet notifications ("VPN моргнул на N с", the same leak at most once per 24 h).
+- CLI: `zatvor run [--group] [--wait] -- <command>` (exit 69 not allowed or no daemon, 75 closed in freeze), `zatvor allow`, `zatvor protection`, and `zatvor check` that covers allowed addresses.
+- UI: the paused popup with countdown and three choices, tray and notifications, first-run step "Что защищать", panels Программы, Разрешённые адреса, Сети, Проверка, Статистика и история, protection and `OnQuit` settings, screen-share mode that hides addresses.
+- Safe mode freezes nothing: the recorder writes `proc.suspend`, `proc.resume` and `proc.terminate` records, separate freeze journals per mode.
+- Windows runner tests with real processes the test spawned, idle budget checks (0.326 % CPU, 39.4 MB private working set) and the K1 selftest; two green runs, 47664437339 and 47666747956.
+- `docs`: ADRs 0015 and 0016; README "Что отправляет Zatvor" and "What Zatvor sends" gain the periodic tunnel check, the volume probe and the protection probes; stage 2 acceptance checklist (Russian); known pitfalls K1 to K29 name their tests.
+- Open: the `liveGate` fix (live MSI build needs no `ZATVOR_ALLOW_LIVE`) before the first public release; not in stage 2: "Сообщить о проблеме", TTY job control (stage 4), polite close and a per-app network block (stage 3).
+
 ### Stage 1c (UI and delivery)
 
 - `ui`: Tauri 2 tray popup and panel (overview, profiles and subscriptions, routing, settings, about), first run with the device warning, ru/en and dark/light. The Rust core is the only API client; the page never sees the token ([ADR 0014](docs/decisions/0014-ui-process-model.md)). Autostart is one HKLM `Run` value plus the `startAtLogin` setting.

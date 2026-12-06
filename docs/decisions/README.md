@@ -18,3 +18,5 @@ One file per decision: context, options, decision, consequences. Numbers are nev
 | [0012](0012-journal-and-revert.md) | Journal and revert semantics: write ahead, revert only what is still ours | accepted |
 | [0013](0013-devtool-routing-targets.md) | Dev-tool routing targets, projection, wrappers, state file | accepted |
 | [0014](0014-ui-process-model.md) | UI process model: Rust core is the only API client, HTTP only, autostart, quit | accepted |
+| [0015](0015-protection-engine.md) | Protection engine: automaton, probes, cadences, close policy, leak windows | accepted |
+| [0016](0016-process-identity.md) | Process identity: ProcID, verified handles, own processes, freeze journal and adopt | accepted |
