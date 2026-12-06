@@ -12,6 +12,14 @@
 //   - the handshake file in the directory Spawn recorded for it holds the
 //     token Spawn generated.
 //
+// It also accepts the grandchild such a child starts with -spawn: a running
+// direct child of a child that passes all of the above, younger than it,
+// with its own creation time, that wrote the same token to the
+// GrandchildDir subdirectory (the child gives it that directory); once
+// accepted so, it stays accepted by its PID and creation time after that
+// child is gone. And it accepts the helper child a wrapper of this test
+// started (StartWrapper).
+//
 // Any failure, including failure to read OS data, is a refusal. Another
 // process's environment is never read; the handshake file is used on every OS.
 //
@@ -63,7 +71,8 @@ type osInfo struct {
 
 type child struct {
 	token    string
-	dir      string // private handshake directory
+	dir      string    // private handshake directory
+	created  time.Time // its creation time (zero for a wrapper's)
 	cmd      *exec.Cmd
 	stdin    io.Closer
 	done     chan struct{} // closed after cmd.Wait returns
@@ -84,13 +93,22 @@ func handshakeFile(dir string) string { return filepath.Join(dir, "handshake") }
 // testguard/child, exists) with args, waits for its handshake and returns its
 // identity. The child is killed and its handshake file removed in t.Cleanup.
 // testguard/child flags: -counter <path> writes an incrementing counter to
-// path every 50 ms.
+// path every 50 ms; -spawn starts a grandchild (see Check) whose counter is
+// -grandchild-counter; -dial <host:port> keeps a TCP connection there open;
+// -life bounds its life (default 10 minutes).
 func Spawn(t *testing.T, name string, args ...string) ProcID {
 	t.Helper()
 	if name != "child" {
 		t.Fatalf("testguard.Spawn: unknown helper %q (only \"child\")", name)
 	}
-	bin := buildChild(t)
+	return SpawnBinary(t, buildChild(t), args...)
+}
+
+// SpawnBinary is Spawn with the helper binary ChildBinary built, so that
+// several children of one test share one image path (a rule that matches
+// the path matches them all, and nothing else).
+func SpawnBinary(t *testing.T, bin string, args ...string) ProcID {
+	t.Helper()
 
 	tok := make([]byte, 16)
 	if _, err := rand.Read(tok); err != nil {
@@ -131,6 +149,9 @@ func Spawn(t *testing.T, name string, args ...string) ProcID {
 	if err != nil {
 		t.Fatalf("testguard.Spawn: read own child %d: %v", pid, err)
 	}
+	mu.Lock()
+	c.created = info.created
+	mu.Unlock()
 	if err := waitHandshake(c); err != nil {
 		t.Fatalf("testguard.Spawn: %v", err)
 	}
@@ -150,9 +171,78 @@ func Check(id ProcID) error {
 	c := registry[id.PID]
 	mu.Unlock()
 	if c == nil {
+		mu.Lock()
+		g, known := grandkids[id.PID]
+		mu.Unlock()
+		if known && g.created.Equal(id.Created) {
+			return checkKnownGrandchild(id, g)
+		}
+		if info, err := procInfo(id.PID); err == nil {
+			mu.Lock()
+			parent := registry[info.ppid]
+			mu.Unlock()
+			if parent != nil {
+				return checkGrandchild(id, info, parent)
+			}
+		}
 		return checkWrapped(id)
 	}
 	return verify(id, c.token, c.dir)
+}
+
+// grandkid is a grandchild Check accepted while its parent was verified:
+// its identity (PID and creation time) is then known to be ours, so it
+// stays accepted after that parent is gone (a frozen grandchild is closed
+// after its parent), as long as it runs with that creation time and its
+// handshake holds.
+type grandkid struct {
+	created    time.Time
+	token, dir string
+}
+
+var grandkids = map[int]grandkid{}
+
+func checkKnownGrandchild(id ProcID, g grandkid) error {
+	info, err := procInfo(id.PID)
+	if err != nil {
+		return fmt.Errorf("testguard: refusing pid %d: %w", id.PID, err)
+	}
+	if !info.created.Equal(g.created) {
+		return fmt.Errorf("testguard: refusing pid %d: creation time differs (pid reused?)", id.PID)
+	}
+	return verifyHandshake(g.token, g.dir, id.PID)
+}
+
+// GrandchildDir is the subdirectory of a child's handshake directory where
+// the grandchild it starts with -spawn writes its own handshake
+// (testguard/child uses the same name).
+const GrandchildDir = "grandchild"
+
+// checkGrandchild accepts id when it is a running direct child of a child
+// this test spawned (that child itself passing every check of Spawn), with
+// its creation time, created after that child, and it wrote the child's
+// token to the grandchild handshake directory.
+func checkGrandchild(id ProcID, info osInfo, parent *child) error {
+	if !info.created.Equal(id.Created) {
+		return fmt.Errorf("testguard: refusing pid %d: creation time differs (pid reused?)", id.PID)
+	}
+	mu.Lock()
+	pid, created := parent.cmd.Process.Pid, parent.created
+	mu.Unlock()
+	if created.IsZero() || info.created.Before(created) {
+		return fmt.Errorf("testguard: refusing pid %d: not younger than its parent %d", id.PID, pid)
+	}
+	if err := verify(ProcID{PID: pid, Created: created}, parent.token, parent.dir); err != nil {
+		return fmt.Errorf("testguard: refusing pid %d: its parent is not this test's child: %w", id.PID, err)
+	}
+	dir := filepath.Join(parent.dir, GrandchildDir)
+	if err := verifyHandshake(parent.token, dir, id.PID); err != nil {
+		return err
+	}
+	mu.Lock()
+	grandkids[id.PID] = grandkid{created: id.Created, token: parent.token, dir: dir}
+	mu.Unlock()
+	return nil
 }
 
 // verify checks id against the OS and the handshake file in dir.

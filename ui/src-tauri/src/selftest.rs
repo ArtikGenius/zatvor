@@ -11,7 +11,9 @@
 //!
 //! Verbs: state, status, page, popup-open, popup-hide, panel-open (the tray's
 //! "Open panel" path), panel-hide, link <file> (import the share link in the
-//! file, then connect: the page's own API calls), quit (the tray's Quit).
+//! file, then connect: the page's own API calls), disconnect, protection (the
+//! protection state), protection-put <file> (save the protection settings in
+//! the file, as the panel does), quit (the tray's Quit).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -99,6 +101,9 @@ enum Cmd {
     PanelOpen,
     PanelHide,
     Link(PathBuf),
+    Disconnect,
+    Protection,
+    ProtectionPut(PathBuf),
     Quit,
 }
 
@@ -114,7 +119,10 @@ fn parse(line: &str) -> Option<Cmd> {
         ("panel-open", "") => Cmd::PanelOpen,
         ("panel-hide", "") => Cmd::PanelHide,
         ("quit", "") => Cmd::Quit,
+        ("disconnect", "") => Cmd::Disconnect,
+        ("protection", "") => Cmd::Protection,
         ("link", f) if !f.is_empty() => Cmd::Link(PathBuf::from(f)),
+        ("protection-put", f) if !f.is_empty() => Cmd::ProtectionPut(PathBuf::from(f)),
         _ => return None,
     })
 }
@@ -197,6 +205,15 @@ fn run(app: &AppHandle, c: Cmd) -> Value {
             json!({"ok": true})
         }
         Cmd::Link(file) => connect_link(&core, &file),
+        Cmd::Disconnect => match core.call("POST", "disconnect", None) {
+            Ok(s) => json!({"ok": true, "phase": s["phase"]}),
+            Err(e) => json!({"ok": false, "code": e["code"]}),
+        },
+        Cmd::Protection => match core.call("GET", "protection", None) {
+            Ok(v) => json!({"ok": true, "view": v}),
+            Err(e) => json!({"ok": false, "code": e["code"]}),
+        },
+        Cmd::ProtectionPut(file) => put_protection(&core, &file),
         // answered first by the loop, which then quits
         Cmd::Quit => json!({"ok": true}),
     }
@@ -221,6 +238,18 @@ fn connect_link(core: &Core, file: &Path) -> Value {
     }
 }
 
+/// Saves the protection settings in file (JSON, then deleted) with the
+/// panel's call. Answers the state's group count, or the error code.
+fn put_protection(core: &Core, file: &Path) -> Value {
+    let body = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let _ = std::fs::remove_file(file);
+    let Some(body) = body else { return json!({"ok": false, "step": "read"}) };
+    match core.call("PUT", "protection", Some(&body)) {
+        Ok(v) => json!({"ok": true, "groups": v["groups"].as_array().map_or(0, Vec::len)}),
+        Err(e) => json!({"ok": false, "step": "put", "code": e["code"]}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,7 +261,12 @@ mod tests {
         assert_eq!(parse("panel-open"), Some(Cmd::PanelOpen));
         assert_eq!(parse("link C:\\t\\a b.txt"), Some(Cmd::Link(PathBuf::from("C:\\t\\a b.txt"))));
         assert_eq!(parse("quit"), Some(Cmd::Quit));
-        for bad in ["", "link", "state x", "rm -rf", "popup-open now"] {
+        assert_eq!(parse("disconnect"), Some(Cmd::Disconnect));
+        assert_eq!(parse("protection"), Some(Cmd::Protection));
+        assert_eq!(parse("protection-put C:\\t\\p.json"), Some(Cmd::ProtectionPut(PathBuf::from("C:\\t\\p.json"))));
+        for bad in
+            ["", "link", "state x", "rm -rf", "popup-open now", "protection-put", "protection x", "disconnect now"]
+        {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
     }

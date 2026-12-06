@@ -11,11 +11,23 @@ private working set is at most 120 MB; 20 programmatic popup opens, measured
 from outside by pixelwatch (screen pixels), have a median of at most 150 ms;
 both pages report styles=ok and made no network request; a connect through the
 UI's own API calls to the test server reaches Connected with the tray showing
-Connected; a second zatvor-ui start and the tray's "Open panel" path open the
-panel; "quit" (the tray's Quit) reverts the proxy and leaves none of the
-processes of the UI's tree; no conhost.exe and no visible console window ever
-belongs to that tree. Processes are only ever picked by the UI's own PID and
-its descendants, never by name.
+Connected; K1 (stage 2, task 15): with a protection rule Exe
+"msedgewebview2.exe" and a copy of the testguard helper child under that name,
+a disconnect freezes the copy and none of our own WebView2 processes (thread
+states from the process table), and the popup still opens within 150 ms; a
+second zatvor-ui start and the tray's "Open panel" path open the panel; "quit"
+(the tray's Quit) reverts the proxy and leaves none of the processes of the
+UI's tree; no conhost.exe and no visible console window ever belongs to that
+tree. Then the idle budgets (spec section 12): zatvord started alone (no UI
+subscribed), connected, protection on with every group ok, 10 minutes idle:
+CPU below 0.5 % and private working set at most 60 MB, in the job summary.
+
+Processes are only ever picked by the UI's own PID and its descendants, or
+are the helper children this script started, never by name. The one look by
+name is read only: before the rule Exe "msedgewebview2.exe" is enabled, every
+msedgewebview2.exe on the runner is listed, and if any is neither our own
+WebView2 (--user-data-dir %LOCALAPPDATA%\dev.zatvor.ui\EBWebView) nor the
+copy, the step fails with a message instead of enabling the rule.
 
 .PARAMETER Msi
 The MSI built with `installer\build.ps1 -SelfTest`.
@@ -29,6 +41,10 @@ xray.exe for the test server.
 .PARAMETER Pixelwatch
 pixelwatch.exe (proto/ui/pixelwatch).
 
+.PARAMETER GuardChild
+The testguard helper child (internal/proc/testguard/child): the processes the
+protection steps let the daemon freeze are copies of it this script starts.
+
 .PARAMETER Version
 The version zatvord must report.
 
@@ -36,13 +52,14 @@ The version zatvord must report.
 Where the results, the job summary text and logs go (default: ui-selftest-out).
 
 .EXAMPLE
-scripts\ci\ui-selftest.ps1 -Msi dist\zatvor-0.1.0-dev.7.msi -Testserver testserver.exe -Xray xray.exe -Pixelwatch pixelwatch.exe -Version 0.1.0-dev.7
+scripts\ci\ui-selftest.ps1 -Msi dist\zatvor-0.1.0-dev.7.msi -Testserver testserver.exe -Xray xray.exe -Pixelwatch pixelwatch.exe -GuardChild guard-child.exe -Version 0.1.0-dev.7
 #>
 param(
     [Parameter(Mandatory)][string]$Msi,
     [Parameter(Mandatory)][string]$Testserver,
     [Parameter(Mandatory)][string]$Xray,
     [Parameter(Mandatory)][string]$Pixelwatch,
+    [Parameter(Mandatory)][string]$GuardChild,
     [Parameter(Mandatory)][string]$Version,
     [string]$OutDir = 'ui-selftest-out'
 )
@@ -57,6 +74,9 @@ $MaxPopupMedianMs = 150
 $MaxZatvordMB = 60 # spec section 12: zatvord memory after a connect, as PRIVATE working set (the same measure as the UI budget); the total working set, which also counts the shared pages of the executable and DLLs, is recorded beside it
 $HiddenSeconds = 50
 $Opens = 20
+$FrozenOpens = 10 # K1: popup opens while the rule Exe "msedgewebview2.exe" holds a frozen copy
+$MaxIdleCpuPercent = 0.5 # spec section 12: zatvord idle CPU, protection on, all ok, no UI subscribed
+$IdleMinutes = 10
 
 # The daemon's live gate, the same way installer/test-msi.ps1 sets it: runner
 # only, machine-level, removed in the finally block. Nothing shipped sets it.
@@ -72,6 +92,7 @@ $Msi = (Resolve-Path $Msi).Path
 $Testserver = (Resolve-Path $Testserver).Path
 $Xray = (Resolve-Path $Xray).Path
 $Pixelwatch = (Resolve-Path $Pixelwatch).Path
+$GuardChild = (Resolve-Path $GuardChild).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 # Not uploaded: the control directory and the test server's output hold the share link.
@@ -223,10 +244,153 @@ function Test-PageReport($Pages, [string]$Label) {
     Check ($r.root) "page '$Label': rendered its app"
 }
 
+# ---- popup opens, measured from outside by pixelwatch ----
+# Opens the popup Count times (the tray click's call), each time checks it is
+# visible after 800 ms, and returns pixelwatch's screen times.
+function Measure-PopupOpens([int]$Count, [string]$Tag, [int]$MaxSeconds) {
+    $pixels = Join-Path $OutDir "pixels$Tag.jsonl"
+    $script:pw = Start-Process -FilePath $Pixelwatch -ArgumentList @('-watch', '-title', 'Zatvor', '-out', "`"$pixels`"", '-max', "${MaxSeconds}s") -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 2
+    $samples = New-Object System.Collections.Generic.List[string]
+    $notVisible = 0
+    for ($i = 1; $i -le $Count; $i++) {
+        $r = Send-Cmd 'popup-open'
+        if ($null -eq $r -or -not $r.ok) { $failures.Add("popup open $i$Tag failed"); continue }
+        $samples.Add(('{"id":' + $i + ',"t0UnixNs":' + [string]$r.t0UnixNs + '}'))
+        Start-Sleep -Milliseconds 800
+        $s = Send-Cmd 'state'
+        if (-not $s.popupVisible) { $notVisible++ }
+        [void](Send-Cmd 'popup-hide')
+        Start-Sleep -Milliseconds 500
+    }
+    $metrics = Join-Path $OutDir "metrics$Tag.json"
+    $json = '{"samples":[' + ([string]::Join(',', $samples.ToArray())) + ']}'
+    [IO.File]::WriteAllText($metrics, $json, (New-Object Text.UTF8Encoding $false))
+    Check (Wait-For { $script:pw.HasExited } ($MaxSeconds + 30) 'pixelwatch to finish') "pixelwatch finished$Tag"
+    $screen = Join-Path $OutDir "screen$Tag.json"
+    & $Pixelwatch -analyze -metrics $metrics -pixels $pixels -out $screen | Out-Null
+    $sc = Get-Content -LiteralPath $screen -Raw | ConvertFrom-Json
+    $sc.samples | ForEach-Object { Write-Host ("  open {0,2}: {1}" -f $_.id, $_.screenMs) }
+    [pscustomobject]@{
+        Median = $sc.screenMsMedian; Min = $sc.screenMsMin; Max = $sc.screenMsMax; Measured = [int]$sc.measured
+        NotVisible = $notVisible; Complete = ($samples.Count -eq $Count)
+    }
+}
+# pwsh ConvertFrom-Json gives Int64 for a whole number (e.g. 40) and Double otherwise.
+function Test-Number($v) { $v -is [double] -or $v -is [int] -or $v -is [long] -or $v -is [decimal] }
+
+# ---- the testguard helper child: the only processes the protection steps let the daemon freeze ----
+# The helper writes the token this script made to its own handshake directory,
+# then counts in a file every 50 ms; it exits when its stdin (held here) closes.
+function Start-GuardChild([string]$Exe, [string[]]$ArgList) {
+    $tok = [guid]::NewGuid().ToString('N')
+    $dir = Join-Path $Work ('guard-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.CreateNoWindow = $true
+    $psi.Environment['ZATVOR_TEST_TOKEN'] = $tok
+    $psi.Environment['ZATVOR_GUARD_DIR'] = $dir
+    $p = [Diagnostics.Process]::Start($psi)
+    $hs = Join-Path $dir 'handshake'
+    $ok = Wait-For { (Test-Path -LiteralPath $hs) -and ("$(Get-Content -LiteralPath $hs -Raw -ErrorAction SilentlyContinue)".Trim() -eq $tok) } 30 'the helper child handshake'
+    if (-not $ok) { throw "the helper child $Exe did not start" }
+    $p
+}
+function Stop-GuardChild($P) {
+    if ($null -eq $P -or $P.HasExited) { return }
+    try { $P.StandardInput.Close() } catch {}
+    try { $P.Kill() } catch {}
+    [void]$P.WaitForExit(10000)
+}
+function Read-Counter([string]$Path) {
+    $t = "$(Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue)".Trim()
+    if ($t -match '^\d+$') { [int]$t } else { -1 }
+}
+# Whether a counter moves within 2 s (its process runs).
+function Test-Counting([string]$Path) {
+    $a = Read-Counter $Path
+    Wait-For { (Read-Counter $Path) -gt $a } 2 "counter $(Split-Path -Leaf $Path) to move"
+}
+
+# Thread states from the process table (System.Diagnostics.Process reads them
+# with NtQuerySystemInformation; nothing is opened for writing): how many of
+# the process's threads wait suspended. A process frozen by NtSuspendProcess
+# has all of them suspended.
+function Get-ThreadStates([int]$ProcId) {
+    $p = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+    if ($null -eq $p) { return $null }
+    $threads = @($p.Threads)
+    $susp = @($threads | Where-Object { $_.ThreadState -eq [Diagnostics.ThreadState]::Wait -and $_.WaitReason -eq [Diagnostics.ThreadWaitReason]::Suspended }).Count
+    [pscustomobject]@{ Pid = $ProcId; Threads = $threads.Count; Suspended = $susp }
+}
+
+# Our own WebView2: the msedgewebview2.exe processes of the UI's tree.
+function Get-OwnWebViews([int]$UiPid) {
+    $tree = Get-Tree $UiPid # an array returned as one object: enumerate it from a variable
+    , @($tree | Where-Object { "$($_.Name)" -eq 'msedgewebview2.exe' } | ForEach-Object { [int]$_.ProcessId })
+}
+# Read only: every msedgewebview2.exe on the runner that is neither one of
+# ours (its command line carries our --user-data-dir) nor the test copy. A
+# rule by that name must not be enabled while one runs: it would be frozen.
+function Get-ForeignWebViews([int]$UiPid, [int]$CopyPid, [string]$WvDir) {
+    $inTree = @{}
+    $tree = Get-Tree $UiPid
+    foreach ($p in $tree) { $inTree[[int]$p.ProcessId] = $true }
+    $flags = @(('--user-data-dir=' + $WvDir).ToLowerInvariant(), ('--user-data-dir="' + $WvDir + '"').ToLowerInvariant())
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'")) {
+        $id = [int]$p.ProcessId
+        if ($id -eq $CopyPid) { continue }
+        $cmd = "$($p.CommandLine)".ToLowerInvariant()
+        if (@($flags | Where-Object { $cmd.Contains($_) }).Count -gt 0) { continue }
+        $out.Add("pid $id (parent $($p.ParentProcessId), in the UI's tree: $($inTree.ContainsKey($id)), command line: $(if ($p.CommandLine) { 'without our --user-data-dir' } else { 'unreadable' }))")
+    }
+    , $out.ToArray()
+}
+function Get-ProtectionView {
+    $r = Send-Cmd 'protection'
+    if ($null -eq $r -or -not $r.ok) { return $null }
+    $r.view
+}
+function Set-Protection($Settings) {
+    $f = Join-Path $Work ([guid]::NewGuid().ToString('N') + '.json')
+    [IO.File]::WriteAllText($f, ($Settings | ConvertTo-Json -Depth 8 -Compress), (New-Object Text.UTF8Encoding $false))
+    Send-Cmd "protection-put $f"
+}
+function New-Protection([bool]$Enabled, $Groups) {
+    [ordered]@{ enabled = $Enabled; mode = 'tunnel'; keepFrozen = $false; onQuit = 'close'; closeAfterSec = 600; groups = @($Groups); trusted = @() }
+}
+
+# ---- the daemon alone (idle budgets): its own API with its token, no UI ----
+function Invoke-Daemon([string]$Method, [string]$Path, $Body) {
+    $info = Get-Content -LiteralPath (Join-Path $UserData 'run\api.json') -Raw | ConvertFrom-Json
+    $tok = "$(Get-Content -LiteralPath (Join-Path $UserData 'run\token') -Raw)".Trim()
+    $req = @{ Method = $Method; Uri = "http://127.0.0.1:$($info.port)/v1/$Path"; Headers = @{ Authorization = "Bearer $tok" }; TimeoutSec = 180; NoProxy = $true }
+    if ($null -ne $Body) { $req.Body = ($Body | ConvertTo-Json -Depth 8 -Compress); $req.ContentType = 'application/json' }
+    Invoke-RestMethod @req
+}
+# CPU time (s) and private working set (MB) summed over the zatvord images of a tree.
+function Get-ZatvordUsage([int]$RootPid) {
+    $tree = Get-Tree $RootPid # an array returned as one object: enumerate it from a variable
+    $ids = @($tree | Where-Object { "$($_.Name)" -eq 'zatvord.exe' } | ForEach-Object { [int]$_.ProcessId })
+    $cpu = 0.0
+    foreach ($id in $ids) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) { $cpu += $p.TotalProcessorTime.TotalSeconds } }
+    $perf = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $ids -contains [int]$_.IDProcess })
+    [pscustomobject]@{ Pids = $ids; CpuSeconds = $cpu; PrivateMB = [math]::Round((($perf | Measure-Object -Property WorkingSetPrivate -Sum).Sum) / 1MB, 1) }
+}
+
 $ts = $null
 $ui = $null
 $pw = $null
 $arpCode = $null
+$copy = $null      # the K1 copy of the helper child
+$k1On = $false     # the K1 rule is enabled (turned off again in finally if a check threw)
+$idle = $null      # zatvord started alone for the idle budgets
+$idleChild = $null # the helper child the idle budgets' group protects
 try {
     Set-RunnerLiveGate $true
     $before = Get-ProxySnapshot
@@ -282,42 +446,18 @@ try {
     $summary.Add("| hidden private working set (UI tree, $($perf.Count) processes) | $sumMB MB | <= $MaxWorkingSetMB MB |")
 
     # ---- 20 popup opens, measured from outside by pixelwatch ----
-    $pixels = Join-Path $OutDir 'pixels.jsonl'
-    $pw = Start-Process -FilePath $Pixelwatch -ArgumentList @('-watch', '-title', 'Zatvor', '-out', "`"$pixels`"", '-max', '60s') -PassThru -WindowStyle Hidden
-    Start-Sleep -Seconds 2
-    $samples = New-Object System.Collections.Generic.List[string]
-    $notVisible = 0
-    for ($i = 1; $i -le $Opens; $i++) {
-        $r = Send-Cmd 'popup-open'
-        if ($null -eq $r -or -not $r.ok) { $failures.Add("popup open $i failed"); continue }
-        $samples.Add(('{"id":' + $i + ',"t0UnixNs":' + [string]$r.t0UnixNs + '}'))
-        Start-Sleep -Milliseconds 800
-        $s = Send-Cmd 'state'
-        if (-not $s.popupVisible) { $notVisible++ }
-        [void](Send-Cmd 'popup-hide')
-        Start-Sleep -Milliseconds 500
-    }
-    Check ($notVisible -eq 0) "the popup was visible 800 ms after each of $Opens opens ($notVisible were not)"
-    if ($i -eq $Opens + 1 -and $samples.Count -eq $Opens) {
+    $m = Measure-PopupOpens $Opens '' 60
+    Check ($m.NotVisible -eq 0) "the popup was visible 800 ms after each of $Opens opens ($($m.NotVisible) were not)"
+    if ($m.Complete) {
         Test-PageReport ((Send-Cmd 'page').pages) 'popup'
     }
-    $metrics = Join-Path $OutDir 'metrics.json'
-    $json = '{"samples":[' + ([string]::Join(',', $samples.ToArray())) + ']}'
-    [IO.File]::WriteAllText($metrics, $json, (New-Object Text.UTF8Encoding $false))
-    Check (Wait-For { $pw.HasExited } 90 'pixelwatch to finish') 'pixelwatch finished'
-    $screen = Join-Path $OutDir 'screen.json'
-    & $Pixelwatch -analyze -metrics $metrics -pixels $pixels -out $screen | Out-Null
-    $sc = Get-Content -LiteralPath $screen -Raw | ConvertFrom-Json
-    $median = $sc.screenMsMedian
-    $measured = [int]$sc.measured
+    $median = $m.Median
     $results.popupMedianMs = $median
-    $results.popupMinMs = $sc.screenMsMin
-    $results.popupMaxMs = $sc.screenMsMax
-    $results.popupMeasured = $measured
-    $sc.samples | ForEach-Object { Write-Host ("  open {0,2}: {1}" -f $_.id, $_.screenMs) }
-    # pwsh ConvertFrom-Json gives Int64 for a whole number (e.g. 40) and Double otherwise.
-    Check (($median -is [double] -or $median -is [int] -or $median -is [long] -or $median -is [decimal]) -and $measured -ge ($Opens - 2) -and [double]$median -le $MaxPopupMedianMs) "popup open median $median ms <= $MaxPopupMedianMs ms ($measured of $Opens measured; min $($sc.screenMsMin), max $($sc.screenMsMax))"
-    $summary.Add("| popup open from hidden, median of $measured (min $($sc.screenMsMin), max $($sc.screenMsMax)) | $median ms | <= $MaxPopupMedianMs ms |")
+    $results.popupMinMs = $m.Min
+    $results.popupMaxMs = $m.Max
+    $results.popupMeasured = $m.Measured
+    Check ((Test-Number $median) -and $m.Measured -ge ($Opens - 2) -and [double]$median -le $MaxPopupMedianMs) "popup open median $median ms <= $MaxPopupMedianMs ms ($($m.Measured) of $Opens measured; min $($m.Min), max $($m.Max))"
+    $summary.Add("| popup open from hidden, median of $($m.Measured) (min $($m.Min), max $($m.Max)) | $median ms | <= $MaxPopupMedianMs ms |")
 
     # ---- connect through the UI's API calls to the test server ----
     $ts = Start-TestServer
@@ -351,6 +491,72 @@ try {
     Check ($dprocs.Count -ge 1 -and $dpriv -le $MaxZatvordMB) "zatvord private working set after a connect $dpriv MB (total working set $dws MB) <= $MaxZatvordMB MB ($($dprocs.Count) process(es))"
     $summary.Add("| zatvord private working set after a connect (total working set $dws MB, $($dprocs.Count) process(es)) | $dpriv MB | <= $MaxZatvordMB MB |")
 
+    # ---- K1: a rule Exe "msedgewebview2.exe" never freezes our own WebView2 ----
+    # The rule under test is a user-configured one that matches by file name. The
+    # only process it may freeze here is a copy of the testguard helper child named
+    # msedgewebview2.exe that this script started; if anything else of that name
+    # runs on the runner (not ours by --user-data-dir), the rule is not enabled.
+    $wvDir = Join-Path $env:LOCALAPPDATA 'dev.zatvor.ui\EBWebView'
+    $copyDir = Join-Path $Work 'wv'
+    New-Item -ItemType Directory -Force -Path $copyDir | Out-Null
+    $copyExe = Join-Path $copyDir 'msedgewebview2.exe'
+    Copy-Item -LiteralPath $GuardChild -Destination $copyExe
+    $copyCounter = Join-Path $Work 'wv-counter'
+    $copy = Start-GuardChild $copyExe @('-counter', $copyCounter, '-life', '30m')
+    Check (Test-Counting $copyCounter) "K1: the msedgewebview2.exe copy of the helper child runs (pid $($copy.Id))"
+    $ownWv = Get-OwnWebViews $uiPid
+    Check ($ownWv.Count -ge 1) "K1: our WebView2 processes are in the UI's tree ($($ownWv.Count): $($ownWv -join ','))"
+    $foreign = Get-ForeignWebViews $uiPid $copy.Id $wvDir
+    if ($foreign.Count -gt 0) {
+        Check $false "K1: not enabling the rule Exe msedgewebview2.exe: an msedgewebview2.exe that is neither ours (--user-data-dir $wvDir) nor the test copy runs on the runner and would be frozen: $($foreign -join '; ')"
+    } else {
+        $k1Group = [ordered]@{ id = 'k1'; name = 'K1 webview'; apps = @(@{ exe = 'msedgewebview2.exe' }); rule = [ordered]@{ tunnelOnly = $true; countries = @(); cidrs = @() } }
+        $k1On = $true
+        $put = Set-Protection (New-Protection $true @($k1Group))
+        Check ($null -ne $put -and $put.ok -and $put.groups -eq 1) "K1: protection on with the rule Exe msedgewebview2.exe (step $($put.step), code $($put.code))"
+        [void](Wait-For { $v = Get-ProtectionView; $null -ne $v -and @($v.groups).Count -eq 1 -and "$($v.groups[0].state)" -ne 'checking' } 60 'the K1 group to be checked')
+        $v = Get-ProtectionView
+        $g = @($v.groups)[0]
+        Write-Host "  K1 group while connected: state $($g.state), app $($g.apps[0].status), $($g.apps[0].procs) process(es)"
+        Check ($g.apps[0].procs -eq 1) "K1: the rule matches the copy only, none of our $($ownWv.Count) WebView2 processes ($($g.apps[0].procs) matched)"
+
+        $foreign = Get-ForeignWebViews $uiPid $copy.Id $wvDir # again, just before anything can freeze
+        Check ($foreign.Count -eq 0) "K1: still no foreign msedgewebview2.exe before the disconnect ($($foreign -join '; '))"
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $dc = Send-Cmd 'disconnect' 60
+        Check ($null -ne $dc -and $dc.ok) "K1: disconnect through the UI core (phase $($dc.phase), code $($dc.code))"
+        $frozen = Wait-For { $c = Get-ThreadStates $copy.Id; $null -ne $c -and $c.Threads -gt 0 -and $c.Suspended -eq $c.Threads } 15 'the copy to be frozen'
+        $c = Get-ThreadStates $copy.Id
+        Check $frozen "K1: the disconnect froze the copy: $($c.Suspended) of $($c.Threads) threads suspended ($([math]::Round($sw.Elapsed.TotalMilliseconds)) ms after the disconnect was sent)"
+        Check (-not (Test-Counting $copyCounter)) 'K1: the frozen copy does not run (its counter stands)'
+        $v = Get-ProtectionView
+        $g = @($v.groups)[0]
+        Check ("$($g.state)" -eq 'suspect' -and "$($g.apps[0].status)" -eq 'frozen' -and $g.apps[0].procs -eq 1) "K1: the group is frozen with the copy only (state $($g.state), reason $($g.reason), app $($g.apps[0].status), $($g.apps[0].procs) process(es))"
+        $ownStates = { foreach ($id in (Get-OwnWebViews $uiPid)) { Get-ThreadStates $id } }
+        $own = @(& $ownStates | Where-Object { $null -ne $_ })
+        $own | ForEach-Object { Write-Host ("  our WebView2 {0,6}: {1} of {2} threads suspended" -f $_.Pid, $_.Suspended, $_.Threads) }
+        Check ($own.Count -ge 1 -and @($own | Where-Object { $_.Suspended -gt 0 }).Count -eq 0) "K1: none of our $($own.Count) WebView2 processes has a suspended thread"
+        $results.k1OwnWebViews = @($own)
+
+        $m = Measure-PopupOpens $FrozenOpens '-k1' 45
+        Check ($m.NotVisible -eq 0) "K1: the popup was visible 800 ms after each of $FrozenOpens opens while the copy is frozen ($($m.NotVisible) were not)"
+        Check ((Test-Number $m.Median) -and $m.Measured -ge ($FrozenOpens - 1) -and [double]$m.Median -le $MaxPopupMedianMs) "K1: popup open median $($m.Median) ms <= $MaxPopupMedianMs ms while the copy is frozen ($($m.Measured) of $FrozenOpens measured; min $($m.Min), max $($m.Max))"
+        $summary.Add("| K1: popup open while a rule Exe msedgewebview2.exe holds a frozen copy, median of $($m.Measured) (min $($m.Min), max $($m.Max)) | $($m.Median) ms | <= $MaxPopupMedianMs ms |")
+        $results.k1PopupMedianMs = $m.Median
+        $own = @(& $ownStates | Where-Object { $null -ne $_ })
+        Check ($own.Count -ge 1 -and @($own | Where-Object { $_.Suspended -gt 0 }).Count -eq 0) "K1: after the opens, none of our $($own.Count) WebView2 processes has a suspended thread"
+        $c = Get-ThreadStates $copy.Id
+        Check ($null -ne $c -and $c.Suspended -eq $c.Threads) "K1: the copy stayed frozen ($($c.Suspended) of $($c.Threads) threads suspended)"
+        $foreign = Get-ForeignWebViews $uiPid $copy.Id $wvDir
+        Check ($foreign.Count -eq 0) "K1: no foreign msedgewebview2.exe appeared while the rule was on ($($foreign -join '; '))"
+
+        $put = Set-Protection (New-Protection $false @())
+        Check ($null -ne $put -and $put.ok) "K1: protection off again (code $($put.code))"
+        if ($null -ne $put -and $put.ok) { $k1On = $false }
+        Check (Wait-For { Test-Counting $copyCounter } 15 'the copy to run again') 'K1: turning protection off resumed the copy'
+    }
+    Stop-GuardChild $copy
+
     # ---- the panel: second start, then the tray's Open panel ----
     Check (-not (Send-Cmd 'state').panelVisible) 'the panel is not open yet'
     $second = Start-Process -FilePath $uiExe -PassThru
@@ -378,11 +584,80 @@ try {
     Check $gone "no process of the UI's tree is left ($($everSeen.Count) seen; left: $(($alive | ForEach-Object { $_.Name + ':' + $_.ProcessId }) -join ','))"
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "quit restored the system proxy ($(Format-Snapshot $after))"
+
+    # ---- idle budgets (spec section 12): zatvord alone, protection on, all ok, no UI ----
+    # The installed zatvord is started the way the UI starts it, but with no UI: no
+    # one subscribes to its events. It connects to the test server, protects one
+    # group (a copy of the helper child this script started, by its exact path),
+    # and once that group is ok, sits idle for $IdleMinutes minutes.
+    [void](Wait-For { -not (Test-Path (Join-Path $UserData 'run\api.json')) } 20 'the UI daemon to remove api.json')
+    $idle = Start-Process -FilePath (Join-Path $InstallDir 'zatvord.exe') -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $Work 'idle-zatvord.out.txt') -RedirectStandardError (Join-Path $Work 'idle-zatvord.err.txt')
+    Check (Wait-For { Test-Path (Join-Path $UserData 'run\api.json') } 60 'zatvord alone to publish api.json') 'idle: zatvord started alone (no UI)'
+    $idleDir = Join-Path $Work 'idle'
+    New-Item -ItemType Directory -Force -Path $idleDir | Out-Null
+    $idleExe = Join-Path $idleDir 'zatvor-idle-guard.exe'
+    Copy-Item -LiteralPath $GuardChild -Destination $idleExe
+    $idleCounter = Join-Path $Work 'idle-counter'
+    $idleChild = Start-GuardChild $idleExe @('-counter', $idleCounter, '-life', '40m')
+    $prof = @((Invoke-Daemon 'GET' 'profiles' $null).profiles)
+    Check ($prof.Count -ge 1) "idle: the profile imported through the UI is there ($($prof.Count))"
+    $st = Invoke-Daemon 'POST' 'connect' @{ profile = $prof[0].id }
+    Check ("$($st.phase)" -eq 'connected') "idle: connected to the test server (phase $($st.phase))"
+    $idleGroup = [ordered]@{ id = 'idle'; name = 'Idle'; apps = @(@{ path = $idleExe }); rule = [ordered]@{ tunnelOnly = $true; countries = @(); cidrs = @() } }
+    [void](Invoke-Daemon 'PUT' 'protection' (New-Protection $true @($idleGroup)))
+    $okAll = Wait-For { $v = Invoke-Daemon 'GET' 'protection' $null; @($v.groups).Count -eq 1 -and "$($v.groups[0].state)" -eq 'ok' } 120 'the idle group to be ok'
+    $v = Invoke-Daemon 'GET' 'protection' $null
+    $g = @($v.groups)[0]
+    Check ($okAll -and $g.apps[0].procs -eq 1) "idle: protection on, the group ok with its one process (state $($g.state), reason $($g.reason), $($g.apps[0].procs) process(es))"
+    if ($okAll) {
+        Start-Sleep -Seconds 30 # past the connect's own work (route check, first rounds)
+        $wall = [Diagnostics.Stopwatch]::StartNew()
+        $u0 = Get-ZatvordUsage $idle.Id
+        $peakMB = $u0.PrivateMB
+        $since = [DateTime]::UtcNow
+        for ($minute = 1; $minute -le $IdleMinutes; $minute++) {
+            Start-Sleep -Seconds 60
+            $u = Get-ZatvordUsage $idle.Id
+            $peakMB = [math]::Max($peakMB, $u.PrivateMB)
+            Write-Host ("  idle minute {0,2}: zatvord CPU {1:N2} s so far, private working set {2} MB" -f $minute, ($u.CpuSeconds - $u0.CpuSeconds), $u.PrivateMB)
+        }
+        $u1 = Get-ZatvordUsage $idle.Id
+        $secs = $wall.Elapsed.TotalSeconds
+        $cpuPct = [math]::Round(($u1.CpuSeconds - $u0.CpuSeconds) / $secs * 100, 3)
+        $peakMB = [math]::Max($peakMB, $u1.PrivateMB)
+        $v = Invoke-Daemon 'GET' 'protection' $null
+        $g = @($v.groups)[0]
+        $hist = @((Invoke-Daemon 'GET' 'history' $null).events | Where-Object { ([DateTimeOffset]$_.at).UtcDateTime -ge $since -and @('frozen', 'closed', 'resumed', 'leak') -contains "$($_.kind)" })
+        Check ("$($g.state)" -eq 'ok' -and $hist.Count -eq 0 -and (Test-Counting $idleCounter)) "idle: all ok for the whole window (state $($g.state); $($hist.Count) freeze/close/leak events; the protected process runs)"
+        $results.idle = [ordered]@{ minutes = [math]::Round($secs / 60, 1); zatvordPids = @($u1.Pids); cpuSeconds = [math]::Round($u1.CpuSeconds - $u0.CpuSeconds, 2); cpuPercent = $cpuPct; privateWorkingSetMBPeak = $peakMB; privateWorkingSetMBEnd = $u1.PrivateMB }
+        Write-Host "  idle: $($u1.Pids.Count) zatvord process(es), CPU $cpuPct % over $([math]::Round($secs)) s, private working set peak $peakMB MB (end $($u1.PrivateMB) MB)"
+        Check ($u1.Pids.Count -ge 1 -and $cpuPct -lt $MaxIdleCpuPercent) "idle: zatvord CPU $cpuPct % < $MaxIdleCpuPercent % over $([math]::Round($secs / 60, 1)) min (protection on, all ok, no UI)"
+        Check ($u1.Pids.Count -ge 1 -and $peakMB -le $MaxZatvordMB) "idle: zatvord private working set peak $peakMB MB <= $MaxZatvordMB MB"
+        $summary.Add("| zatvord idle CPU, $([math]::Round($secs / 60, 1)) min, protection on, all ok, no UI ($($u1.Pids.Count) process(es)) | $cpuPct % | < $MaxIdleCpuPercent % |")
+        $summary.Add("| zatvord idle private working set, peak of per-minute samples (end $($u1.PrivateMB) MB) | $peakMB MB | <= $MaxZatvordMB MB |")
+    }
+    [void](Invoke-Daemon 'PUT' 'protection' (New-Protection $false @()))
+    try { [void](Invoke-Daemon 'POST' 'quit' $null) } catch { Write-Host "idle: quit: $($_.Exception.Message)" }
+    Check ($idle.WaitForExit(40000)) 'idle: zatvord exited after quit'
+    Stop-GuardChild $idleChild
+    $after = Get-ProxySnapshot
+    Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "idle: the quit restored the system proxy ($(Format-Snapshot $after))"
 } catch {
     $failures.Add("exception: $($_.Exception.Message)")
     Write-Host "exception: $($_.Exception.Message)"
     Write-Host $_.ScriptStackTrace
 } finally {
+    if ($k1On -and $ui -and -not $ui.HasExited) {
+        # A check threw with the K1 rule on: turn it off while the UI still runs.
+        try { [void](Set-Protection (New-Protection $false @())) } catch { Write-Host "K1: could not turn protection off: $($_.Exception.Message)" }
+    }
+    Stop-GuardChild $copy
+    if ($idle -and -not $idle.HasExited) {
+        try { [void](Invoke-Daemon 'PUT' 'protection' (New-Protection $false @())); [void](Invoke-Daemon 'POST' 'quit' $null) } catch {}
+        if (-not $idle.WaitForExit(30000)) { & taskkill.exe /F /T /PID $idle.Id | Out-Null }
+    }
+    Stop-GuardChild $idleChild
     if ($ui -and -not $ui.HasExited) { & taskkill.exe /F /T /PID $ui.Id | Out-Null }
     if ($pw -and -not $pw.HasExited) { Stop-Process -Id $pw.Id -Force -ErrorAction SilentlyContinue }
     if ($ts) { Stop-Process -Id $ts.Process.Id -Force -ErrorAction SilentlyContinue }
