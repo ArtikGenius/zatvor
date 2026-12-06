@@ -89,7 +89,7 @@ export function OnlyCard({ onHelp }: { onHelp: () => void }) {
         <div class="only-title">{t("protect.only.title")}</div>
         <div class="muted">{t("protect.only.text")}</div>
       </section>
-      <button class="link" id="only-help" onClick={onHelp}>
+      <button class="help-link" id="only-help" onClick={onHelp}>
         {t("protect.only.help")}
       </button>
     </>

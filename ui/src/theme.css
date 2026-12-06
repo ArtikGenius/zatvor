@@ -544,7 +544,7 @@ p {
 .tone-muted {
   color: var(--muted);
 }
-.link {
+.help-link {
   align-self: flex-start;
   margin: 6px 20px 0 20px;
   padding: 0;
@@ -553,7 +553,7 @@ p {
   color: var(--accent);
   text-align: left;
 }
-.link:hover {
+.help-link:hover {
   color: var(--accent-hover);
 }
 .only-card {
