@@ -1841,7 +1841,7 @@ func (m *Manager) Apps() []AppInfo {
 	for _, a := range m.d.Catalog {
 		trees := match.Match(procs, []settings.Group{{ID: a.ID, Apps: []settings.AppRef{{Catalog: a.ID}}}}, m.d.Catalog, own)
 		out = append(out, AppInfo{ID: a.ID, Name: a.Name, NameEN: a.NameEN, Category: a.Category,
-			Installed: catalog.Installed(a, os.Getenv), Running: len(trees[a.ID]) > 0})
+			Installed: catalog.Installed(a, os.Getenv), Running: len(trees[a.ID]) > 0, Terminal: a.Proxy == "env"})
 	}
 	return out
 }

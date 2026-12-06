@@ -5,12 +5,15 @@ import { Toast } from "../popup/Toast";
 import { useSnapshot } from "../store";
 import { FirstRun } from "../firstrun/FirstRun";
 import { About } from "./About";
+import { Allowed } from "./Allowed";
+import { Apps } from "./Apps";
+import { Networks } from "./Networks";
 import { Overview } from "./Overview";
 import { Profiles } from "./Profiles";
 import { Routing } from "./Routing";
 import { Settings } from "./Settings";
 
-const SECTIONS = ["overview", "profiles", "routing", "settings", "about"] as const;
+const SECTIONS = ["overview", "profiles", "routing", "apps", "allowed", "networks", "settings", "about"] as const;
 type Section = (typeof SECTIONS)[number];
 
 function fromHash(): Section {
@@ -70,6 +73,12 @@ export function Shell() {
             <Profiles snap={snap} />
           ) : section === "routing" ? (
             <Routing snap={snap} />
+          ) : section === "apps" ? (
+            <Apps snap={snap} />
+          ) : section === "allowed" ? (
+            <Allowed snap={snap} />
+          ) : section === "networks" ? (
+            <Networks snap={snap} />
           ) : section === "settings" ? (
             <Settings snap={snap} />
           ) : (

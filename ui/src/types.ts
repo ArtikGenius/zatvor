@@ -122,7 +122,7 @@ export interface Settings {
   updateOnStart: boolean;
   localApiPort: number;
   startAtLogin: boolean;
-  ui: { lang: "" | "ru" | "en"; theme: "system" | "light" | "dark" };
+  ui: { lang: "" | "ru" | "en"; theme: "system" | "light" | "dark"; hideIP?: boolean };
   /** The protection configuration (the popup reads the groups' rules from it). */
   protection?: ProtectionConfig;
 }
@@ -134,12 +134,61 @@ export interface ProtectionRule {
   cidrs: string[];
 }
 
+/** One app of a group (internal/settings AppRef): exactly one field is set. */
+export interface AppRef {
+  catalog?: string;
+  path?: string;
+  exe?: string;
+  args?: string;
+}
+
+export interface GroupConfig {
+  id: string;
+  name: string;
+  apps: AppRef[];
+  rule: ProtectionRule;
+}
+
+/** A network (by gateway MAC) where protection stands down. */
+export interface TrustedNet {
+  mac: string;
+  name: string;
+}
+
+/** The whole protection configuration (internal/settings Protection): PUT protection writes all of it. */
 export interface ProtectionConfig {
   enabled: boolean;
   mode: "tunnel" | "protection-only";
   keepFrozen: boolean;
   closeAfterSec: number;
-  groups: { id: string; name: string; rule: ProtectionRule }[];
+  groups: GroupConfig[];
+  trusted: TrustedNet[];
+  failover: { enabled: boolean; profiles: string[] };
+}
+
+/** A catalog app of GET apps. */
+export interface CatalogApp {
+  id: string;
+  name: string;
+  nameEn: string;
+  category: string;
+  installed: boolean;
+  running: boolean;
+  /** A command-line tool that follows the proxy environment. */
+  terminal: boolean;
+}
+
+/** GET networks. */
+export interface NetworksInfo {
+  /** "" when unknown. */
+  gatewayMAC: string;
+  trusted: boolean;
+}
+
+/** A value the daemon offers to add to a rule (the tunnel's own exit). */
+export interface Suggestion {
+  kind: "country" | "ipv4" | "ipv6";
+  value: string;
 }
 
 export interface Traffic {
@@ -218,6 +267,7 @@ export interface ProtectionView {
   enabled: boolean;
   mode: "tunnel" | "protection-only";
   groups: GroupView[];
+  suggestions?: Suggestion[];
   checks: { tunnel: CheckView; ipv6: CheckView; route: TraceView[]; dns: CheckView; dnsConfig: CheckView; timeZone: CheckView };
   trusted: boolean;
   /** The end of a user pause; absent when not paused. */

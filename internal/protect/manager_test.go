@@ -609,5 +609,8 @@ func TestNoScanWhileOff(t *testing.T) {
 		if a.ID == "cursor" && a.Running {
 			t.Fatal("GET /v1/apps: cursor running")
 		}
+		if a.Terminal != (a.ID == "claude-code" || a.ID == "codex" || a.ID == "gemini-cli") {
+			t.Fatalf("GET /v1/apps: %s terminal=%v", a.ID, a.Terminal)
+		}
 	}
 }

@@ -216,6 +216,17 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
     .await
 }
 
+/// The path of a program the user picks for a protection rule; null when the
+/// user cancelled. Only the path leaves the dialog: the file is not read.
+#[tauri::command]
+async fn pick_path(app: AppHandle) -> Result<Option<String>, Value> {
+    blocking(move || {
+        let picked = app.dialog().file().add_filter("exe", &["exe"]).blocking_pick_file();
+        Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.display().to_string()))
+    })
+    .await
+}
+
 /// Whether url may be handed to the system browser: https only, one line,
 /// no spaces and no quote (a provider's support link is data from outside).
 fn is_https_url(url: &str) -> bool {
@@ -465,6 +476,7 @@ fn main() {
         hide_popup,
         save_diag,
         pick_file,
+        pick_path,
         open_url,
         quit
     ]);
@@ -478,6 +490,7 @@ fn main() {
         hide_popup,
         save_diag,
         pick_file,
+        pick_path,
         open_url,
         quit,
         selftest::selftest_page_report

@@ -4,14 +4,17 @@ import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, getLang, pickLang, setLang, t } from "./i18n";
 import type {
+  CatalogApp,
   DevTarget,
   Diff,
   EngineState,
   Info,
   ImportResult,
   LatencyResult,
+  NetworksInfo,
   Notice as DaemonNotice,
   ProfileInfo,
+  ProtectionConfig,
   ProtectionView,
   Settings,
   SubscriptionInfo,
@@ -56,7 +59,22 @@ export interface Snapshot {
   routingPending: string[];
   /** App protection as the daemon last said (GET protection and its events); undefined until it answers. */
   protection?: ProtectionView;
+  /** The catalog with what is installed and running (GET apps); undefined until asked. */
+  apps?: CatalogApp[];
+  /** The current network (GET networks); undefined until asked. */
+  networks?: NetworksInfo;
 }
+
+/** What a fresh daemon holds: protection off, tunnel mode, nothing configured. */
+export const EMPTY_PROTECTION: ProtectionConfig = {
+  enabled: false,
+  mode: "tunnel",
+  keepFrozen: false,
+  closeAfterSec: 60,
+  groups: [],
+  trusted: [],
+  failover: { enabled: false, profiles: [] },
+};
 
 const HINTS_KEY = "zatvor.happHintClosed";
 
@@ -323,6 +341,52 @@ export class Store {
     return true;
   }
 
+  /** The catalog with installed/running marks; an unreadable answer leaves the list as it was. */
+  async loadApps(): Promise<void> {
+    try {
+      this.set({ apps: (await this.bridge.get<{ apps: CatalogApp[] }>("apps")).apps });
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async loadNetworks(): Promise<void> {
+    try {
+      this.set({ networks: await this.bridge.get<NetworksInfo>("networks") });
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /**
+   * One protection change: the settings are read, the change applied to their
+   * protection part, and the whole configuration written in one PUT. The error
+   * (bad_app, bad_rule, ...) comes back as text for the screen to show.
+   */
+  async saveProtection(change: (cur: ProtectionConfig) => ProtectionConfig): Promise<Failure | undefined> {
+    const r = await this.once("protection:save", async () => {
+      const cur = (await this.bridge.get<Settings>("settings")).protection ?? EMPTY_PROTECTION;
+      const view = await this.bridge.send<ProtectionView>("PUT", "protection", change(cur));
+      this.set({ protection: view });
+      await this.refreshSettings();
+    });
+    if (r && "fail" in r) return r.fail;
+    return undefined;
+  }
+
+  /** "Отменить последнее изменение": one request; the daemon restores the earlier configuration. */
+  async undoProtection(): Promise<boolean> {
+    const ok = await this.protectionCall("undo", "protection/undo");
+    if (ok) await this.refreshSettings();
+    return ok;
+  }
+
+  private async refreshSettings(): Promise<void> {
+    const settings = await this.bridge.get<Settings>("settings");
+    this.set({ settings });
+    this.applyPrefs(settings);
+  }
+
   async check(): Promise<void> {
     this.set({ checking: true });
     try {
@@ -512,6 +576,16 @@ export class Store {
   }
 
   /** The text of a file the user picked, or undefined (cancelled, or the failure became a notice). */
+  /** The path of a program the user picked, or undefined (cancelled, or the failure became a notice). */
+  async pickPath(): Promise<string | undefined> {
+    try {
+      return (await this.bridge.pickPath()) ?? undefined;
+    } catch (e) {
+      this.fail(e);
+      return undefined;
+    }
+  }
+
   async pickFile(): Promise<string | undefined> {
     try {
       return (await this.bridge.pickFile()) ?? undefined;

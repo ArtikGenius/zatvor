@@ -121,6 +121,9 @@ type AppInfo struct {
 	Category  string `json:"category"`
 	Installed bool   `json:"installed"`
 	Running   bool   `json:"running"`
+	// Terminal: a command-line tool that follows the proxy environment
+	// ("запущен в терминале"), not a desktop app.
+	Terminal bool `json:"terminal"`
 }
 
 // Networks is GET /v1/networks.

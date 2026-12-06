@@ -39,13 +39,17 @@ test("firstrun-happy: the warning comes before the request; one import; connect;
   await expect(page.locator("#first-device")).toContainText("Провайдер увидит, что подключилось новое устройство: Windows, этот компьютер.");
   await expect(page.locator("#first-device")).toContainText("Если у подписки лимит устройств, займётся одно место.");
   expect(await sent(page, "import")).toHaveLength(0);
-  // Nothing the mockup defers to later is on the screen.
-  await expect(page.locator("body")).not.toContainText("Что защищать");
+  // Nothing the mockup leaves out is on the screen.
+  await expect(page.locator(".first-rail")).toContainText("Что защищать");
+  expect(await sent(page, "protection")).toHaveLength(0);
   await expect(page.locator("body")).not.toContainText("Считать QR");
   await expect(page.getByRole("button", { name: "Добавить и подключиться" })).toBeDisabled();
 
   await page.locator("#first-link").fill(LINK);
   await page.getByRole("button", { name: "Добавить и подключиться" }).dblclick();
+  // Step 3 comes before the end: what to protect (its own spec is apps.spec.ts).
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Какие программы не должны выходить в сеть без VPN?");
+  await page.getByRole("button", { name: "Защищать 4 программы" }).click();
   await expect(page.locator("#first-ip")).toContainText("185.12.40.17");
 
   const imports = await sent(page, "import");
@@ -112,7 +116,7 @@ test("firstrun-several: with several servers the user picks one", async ({ page 
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Выберите сервер");
   expect(await sent(page, "connect")).toHaveLength(0);
   await page.getByRole("button", { name: /Второй сервер/ }).click();
-  await expect(page.locator("#first-ip")).toBeVisible();
+  await expect(page.locator("#first-apps")).toBeVisible();
   const connects = await sent(page, "connect");
   expect(connects).toHaveLength(1);
   expect((connects[0].body as { profile: string }).profile).toMatch(/-1$/);

@@ -4,7 +4,9 @@
 import type { Bridge, Unlisten } from "../bridge";
 import type {
   ApiError,
+  AppRef,
   AppView,
+  CatalogApp,
   CheckView,
   DevTarget,
   Diff,
@@ -13,8 +15,10 @@ import type {
   ImportResult,
   LatencyResult,
   ProfileInfo,
+  ProtectionConfig,
   ProtectionRule,
   ProtectionView,
+  Suggestion,
   Settings,
   SubscriptionInfo,
   Traffic,
@@ -49,6 +53,10 @@ export const SCENARIOS = [
   "elevated",
   "bypass",
   "giveup",
+  // The panel's protection screens: two groups, the tunnel's own exit as suggestions, a trusted network.
+  "guarded",
+  "guarded-hide",
+  "guarded-trusted",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -63,8 +71,12 @@ declare global {
     __fakeCalls?: FakeCall[];
     /** What the fake file dialog "picks" (null cancels). */
     __fakePick?: string | null;
+    /** The path the fake program dialog "picks" (null cancels). */
+    __fakePath?: string | null;
     /** What the fake save dialog "saves" (null cancels). */
     __fakeDiag?: string | null;
+    /** A refusal the next PUT protection answers with (then cleared), for the 422 texts. */
+    __fakeReject?: ApiError;
     /** Fires a daemon event (daemon:notify, daemon:protection, ...) at the page. */
     __fakeEmit?: (event: string, data: unknown) => void;
   }
@@ -89,7 +101,54 @@ function initialSettings(devTools: boolean): Settings {
     localApiPort: 0,
     startAtLogin: false,
     ui: { lang: "", theme: "system" },
+    protection: emptyProtection(),
   };
+}
+
+function emptyProtection(): ProtectionConfig {
+  return { enabled: false, mode: "tunnel", keepFrozen: false, closeAfterSec: 60, groups: [], trusted: [], failover: { enabled: false, profiles: [] } };
+}
+
+// The catalog as GET apps lists it: what is installed and running on this made-up computer.
+const FAKE_APPS: CatalogApp[] = (
+  [
+    ["claude", "ai", true, true, false],
+    ["claude-code", "ai", true, true, true],
+    ["chatgpt", "ai", false, false, false],
+    ["codex", "ai", true, false, true],
+    ["cursor", "ai", true, false, false],
+    ["gemini-cli", "ai", false, false, true],
+    ["chrome", "browsers", true, true, false],
+    ["edge", "browsers", true, false, false],
+    ["firefox", "browsers", false, false, false],
+    ["brave", "browsers", false, false, false],
+    ["opera", "browsers", false, false, false],
+    ["telegram", "messengers", true, true, false],
+    ["discord", "messengers", false, false, false],
+    ["whatsapp", "messengers", false, false, false],
+    ["slack", "work", false, false, false],
+    ["zoom", "work", true, false, false],
+    ["notion", "work", false, false, false],
+  ] as [string, string, boolean, boolean, boolean][]
+).map(([id, category, installed, running, terminal]) => {
+  const names: Record<string, string> = { claude: "Claude", "claude-code": "Claude Code", chatgpt: "ChatGPT", codex: "Codex", cursor: "Cursor", "gemini-cli": "Gemini CLI", chrome: "Google Chrome", edge: "Microsoft Edge", firefox: "Mozilla Firefox", brave: "Brave", opera: "Opera", telegram: "Telegram", discord: "Discord", whatsapp: "WhatsApp", slack: "Slack", zoom: "Zoom", notion: "Notion" };
+  return { id, name: names[id], nameEn: names[id], category, installed, running, terminal };
+});
+
+/** The daemon's checks of a PUT protection (internal/protect Validate), as far as the page's tests need. */
+function validateProtection(p: ProtectionConfig): ApiError | undefined {
+  const ids = new Set(FAKE_APPS.map((a) => a.id));
+  for (const g of p.groups) {
+    for (const a of g.apps) {
+      const set = [a.catalog, a.path, a.exe, a.args].filter((x) => !!x);
+      if (set.length !== 1 || (a.catalog && !ids.has(a.catalog)) || (a.exe && /[\\/]/.test(a.exe)) || (a.args && a.args.trim().length < 3)) {
+        return { code: "bad_app", message: "bad app" };
+      }
+    }
+    for (const c of g.rule.cidrs) if (!/^([0-9.]+|[0-9a-fA-F:]+)\/\d{1,3}$/.test(c.trim())) return { code: "bad_rule", message: "bad cidr" };
+    for (const c of g.rule.countries) if (!/^[A-Za-z]{2}$/.test(c)) return { code: "bad_rule", message: "bad country" };
+  }
+  return undefined;
 }
 
 const TARGETS: DevTarget[] = [
@@ -204,6 +263,7 @@ function protectionView(groups: GroupView[], extra: Partial<ProtectionView> = {}
       dnsConfig: ck("ok"),
       timeZone: ck("ok"),
     },
+    suggestions: [],
     trusted: false,
     canUndo: false,
     warnings: [],
@@ -219,8 +279,18 @@ const CLAUDE_APPS = (extra: Partial<AppView> = {}): AppView[] => [
   app("cursor", "Cursor", "not_running", 0),
 ];
 
+const SUGGESTIONS: Suggestion[] = [
+  { kind: "country", value: "DE" },
+  { kind: "ipv4", value: "91.64.1.18" },
+  { kind: "ipv6", value: "2a01:4f8:c17:8::1" },
+];
+
 interface Script {
   state: EngineState;
+  hideIP?: boolean;
+  trusted?: { mac: string; name: string }[];
+  /** The gateway MAC GET networks answers with. */
+  gateway?: string;
   protection?: ProtectionView;
   rules?: ProtectionRule[];
   devTools: boolean;
@@ -348,6 +418,32 @@ function script(s: Scenario): Script {
         }),
         rules: [TUNNEL_RULE],
       };
+    case "guarded":
+    case "guarded-hide":
+    case "guarded-trusted":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView(
+          [
+            group("g1", "Claude", [app("claude", "Claude", "running", 1), app("claude-code", "Claude Code", "running", 3), app("codex", "Codex", "not_running", 0)]),
+            group("g2", "Браузер для работы", [app("chrome", "Google Chrome", "running", 6)]),
+          ],
+          {
+            suggestions: SUGGESTIONS,
+            warnings: s === "guarded-trusted" ? ["trusted_proxy_mode"] : [],
+            trusted: s === "guarded-trusted",
+          },
+        ),
+        rules: [
+          { tunnelOnly: true, countries: ["NL"], cidrs: ["185.12.40.17/32"] },
+          { tunnelOnly: true, countries: [], cidrs: [] },
+        ],
+        hideIP: s === "guarded-hide",
+        trusted: s === "guarded-trusted" ? [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }] : [{ mac: "a4:2b:b0:11:22:33", name: "Работа" }],
+        gateway: "3c:84:6a:5e:10:f2",
+      };
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -371,10 +467,13 @@ export function fakeBridge(name: string): Bridge {
         mode: prot.mode,
         keepFrozen: false,
         closeAfterSec: 60,
-        groups: prot.groups.map((g, i) => ({ id: g.id, name: g.name, rule: sp.rules![Math.min(i, sp.rules!.length - 1)] })),
+        groups: prot.groups.map((g, i) => ({ id: g.id, name: g.name, apps: g.apps.map((a): AppRef => ({ catalog: a.id })), rule: sp.rules![Math.min(i, sp.rules!.length - 1)] })),
+        trusted: sp.trusted ?? [],
+        failover: { enabled: false, profiles: [] },
       },
     };
   }
+  if (sp.hideIP) cfg = { ...cfg, ui: { ...cfg.ui, hideIP: true } };
   try {
     const saved = sessionStorage.getItem(KEY);
     if (saved) cfg = { ...cfg, ...(JSON.parse(saved) as Partial<Settings>), devTools: sp.devTools };
@@ -418,6 +517,28 @@ export function fakeBridge(name: string): Bridge {
     emit("daemon:protection", v);
     return v;
   };
+  let previous: ProtectionConfig | undefined;
+  const saveCfg = () => {
+    try {
+      sessionStorage.setItem(KEY, JSON.stringify(cfg));
+    } catch {
+      // see above
+    }
+  };
+  // The daemon's view of a configuration: its groups with their apps, the rest as it was.
+  const viewOf = (p: ProtectionConfig): ProtectionView => {
+    const cur = prot ?? protectionView([]);
+    const groups = p.groups.map((g): GroupView => {
+      const old = cur.groups.find((x) => x.id === g.id);
+      const apps = g.apps.map((a): AppView => {
+        const c = a.catalog ? FAKE_APPS.find((x) => x.id === a.catalog) : undefined;
+        const running = !!c?.running;
+        return { id: a.catalog ?? a.path ?? a.exe ?? a.args ?? "", name: c?.name ?? a.path ?? a.exe ?? a.args ?? "", status: running ? "running" : "not_running", procs: running ? 1 : 0 };
+      });
+      return { ...(old ?? group(g.id, g.name, [])), name: g.name, apps, state: p.enabled ? (old?.state ?? "checking") : "off" };
+    });
+    return { ...cur, enabled: p.enabled, mode: p.mode, groups, trusted: p.trusted.some((t) => t.mac === (sp.gateway ?? "")) };
+  };
   const unreachable = (): ApiError => ({ code: "daemon_unreachable", message: "no daemon" });
 
   const bridge: Bridge = {
@@ -438,6 +559,10 @@ export function fakeBridge(name: string): Bridge {
         case "protection":
           if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
           return prot as T;
+        case "apps":
+          return { apps: FAKE_APPS } as T;
+        case "networks":
+          return { gatewayMAC: sp.gateway ?? "", trusted: !!prot?.trusted } as T;
         case "info":
           return { version: "0.1.0", os: "windows", xrayVersion: "26.11.9", uaPresets: PRESETS } as T;
       }
@@ -538,6 +663,24 @@ export function fakeBridge(name: string): Bridge {
           if (!prot || !prot.groups.some((g) => g.id === id)) throw { code: "not_found", message: "no such protection group" } satisfies ApiError;
           return setProt({ ...prot, groups: prot.groups.map((g) => (g.id === id ? { ...g, kept: true, closeAt: undefined } : g)) }) as T;
         }
+        case "protection/undo": {
+          if (!previous) throw { code: "nothing_to_undo", message: "nothing to undo" } satisfies ApiError;
+          cfg = { ...cfg, protection: previous };
+          previous = undefined;
+          return setProt({ ...viewOf(cfg.protection!), canUndo: false }) as T;
+        }
+        case "protection": {
+          if (method !== "PUT") break;
+          const next = body as ProtectionConfig;
+          const bad = window.__fakeReject ?? validateProtection(next);
+          window.__fakeReject = undefined;
+          if (bad) throw bad;
+          previous = cfg.protection;
+          cfg = { ...cfg, protection: next };
+          saveCfg();
+          announceSettings();
+          return setProt({ ...viewOf(next), canUndo: true }) as T;
+        }
         case "settings":
           cfg = { ...(body as Settings) };
           try {
@@ -611,6 +754,10 @@ export function fakeBridge(name: string): Bridge {
     },
     async quit() {
       calls.push({ method: "CMD", path: "quit" });
+    },
+    async pickPath() {
+      calls.push({ method: "CMD", path: "pick_path" });
+      return window.__fakePath ?? null;
     },
     async pickFile() {
       calls.push({ method: "CMD", path: "pick_file" });

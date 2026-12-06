@@ -1,20 +1,27 @@
 import { useEffect, useState } from "preact/hooks";
-import { errorText, t } from "../i18n";
+import { countryName } from "../format";
+import { errorText, getLang, t } from "../i18n";
+import { catalogName, countryOptions, parseAddress, pluralForm, shown, TUNNEL_ONLY } from "../protectionEdit";
 import { findConflict, ConflictCard } from "../popup/ConflictCard";
 import { Toggle } from "../popup/Toggle";
 import { store, useSnapshot, type Failure, type Snapshot } from "../store";
-import type { ProfileInfo } from "../types";
+import type { AppRef, CatalogApp, ProfileInfo, ProtectionRule } from "../types";
 import "./firstrun.css";
 
-type Step = "link" | "connect" | "done";
+type Step = "link" | "connect" | "apps" | "done";
 
 const OS_NAMES: Record<string, string> = { windows: "Windows", darwin: "macOS", macos: "macOS", linux: "Linux" };
 
-function Rail({ step }: { step: Step }) {
+function Rail({ step, snap }: { step: Step; snap: Snapshot }) {
+  // After the connection the second step says where it ended up (mockup: "Подключено: NL, 185.12.40.17").
+  const st = snap.state;
+  const ip = st?.check.ipv4 || st?.check.ipv6 || "";
+  const where = step === "apps" || step === "done" ? [st?.country, ip ? shown(ip, !!snap.settings?.ui.hideIP) : ""].filter(Boolean).join(", ") : "";
   const steps: [Step, string][] = [
     ["link", t("first.step1")],
-    ["connect", t("first.step2")],
-    ["done", t("first.step3")],
+    ["connect", where ? t("first.step2.done", { where }) : t("first.step2")],
+    // The apps step and the final screen are both the third step (the mockups name it "Что защищать").
+    [step === "done" ? "done" : "apps", t("first.step3.apps")],
   ];
   const at = steps.findIndex(([s]) => s === step);
   return (
@@ -207,6 +214,139 @@ function ConnectStep({ snap, profiles, onDone, onSkip }: { snap: Snapshot; profi
   );
 }
 
+/** Step 3: which AI programs to protect. One PUT with one group; the rule is the tunnel, or, without a tunnel of ours, an address the user names. */
+function AppsStep({ snap, onBack, onMore, onSaved }: { snap: Snapshot; onBack: () => void; onMore: () => void; onSaved: () => void }) {
+  const lang = getLang();
+  const only = snap.settings?.protection?.mode === "protection-only";
+  const [chosen, setChosen] = useState<Set<string> | undefined>();
+  const [country, setCountry] = useState("");
+  const [addr, setAddr] = useState("");
+  const [error, setError] = useState<Failure | undefined>();
+  const [ruleError, setRuleError] = useState("");
+  useEffect(() => {
+    void store.loadApps();
+  }, []);
+
+  const ai = (snap.apps ?? []).filter((a) => a.category === "ai");
+  const found = ai.filter((a) => a.running || a.installed);
+  // Only what is on this computer is listed, all of it preselected; with nothing found the whole list is offered, nothing selected.
+  const list: CatalogApp[] = found.length > 0 ? found : ai;
+  const picked = chosen ?? new Set(found.map((a) => a.id));
+  const n = list.filter((a) => picked.has(a.id)).length;
+  const saving = !!snap.busy["protection:save"];
+
+  const status = (a: CatalogApp) =>
+    a.running ? (a.terminal ? t("first.apps.terminal") : t("first.apps.running")) : a.installed ? t("first.apps.installed") : t("first.apps.missing");
+  const toggle = (id: string) => {
+    const next = new Set(picked);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setChosen(next);
+  };
+
+  const save = async () => {
+    if (n === 0 || saving) return;
+    let rule: ProtectionRule = TUNNEL_ONLY;
+    if (only) {
+      if (country) rule = { tunnelOnly: false, countries: [country], cidrs: [] };
+      else {
+        const r = parseAddress(addr, 4);
+        if ("error" in r) return setRuleError(r.error);
+        rule = { tunnelOnly: false, countries: [], cidrs: [r.cidr] };
+      }
+    }
+    setError(undefined);
+    const apps: AppRef[] = list.filter((a) => picked.has(a.id)).map((a) => ({ catalog: a.id }));
+    const f = await store.saveProtection((cur) => ({
+      ...cur,
+      enabled: true,
+      groups: [...cur.groups.filter((g) => g.id !== "ai"), { id: "ai", name: t("first.apps.group"), apps, rule }],
+    }));
+    if (f) setError(f);
+    else onSaved();
+  };
+
+  return (
+    <>
+      <h1>{t("first.apps.title")}</h1>
+      <p class="text2 first-lead">{t("first.apps.text")}</p>
+      <div class="first-apps" id="first-apps" role="group" aria-label={t("first.apps.title")}>
+        {list.map((a) => (
+          <label key={a.id} class="first-app">
+            <input type="checkbox" checked={picked.has(a.id)} onChange={() => toggle(a.id)} />
+            <span class="first-app-name">{catalogName(a, lang)}</span>
+            <span class="muted">{status(a)}</span>
+          </label>
+        ))}
+        <button class="link first-more" id="first-more" onClick={onMore}>
+          {t("first.apps.more")}
+        </button>
+      </div>
+      {only ? (
+        <div class="info first-rule" id="first-rule-only">
+          <div class="first-rule-body">
+            <div class="row-title">{t("first.apps.only.title")}</div>
+            <p class="muted">{t("first.apps.only.text")}</p>
+            <div class="inline">
+              <select
+                id="first-country"
+                aria-label={t("allowed.country.pick")}
+                value={country}
+                onChange={(e) => {
+                  setCountry((e.target as HTMLSelectElement).value);
+                  setRuleError("");
+                }}
+              >
+                <option value="">{t("allowed.country.choose")}</option>
+                {countryOptions(lang).map((o) => (
+                  <option key={o.code} value={o.code}>
+                    {o.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                id="first-addr"
+                type="text"
+                spellcheck={false}
+                autocomplete="off"
+                disabled={!!country}
+                aria-label={t("allowed.addr.label")}
+                placeholder={t("allowed.addr.label")}
+                value={addr}
+                onInput={(e) => {
+                  setAddr((e.target as HTMLInputElement).value);
+                  setRuleError("");
+                }}
+              />
+            </div>
+            {ruleError && (
+              <p class="warn-text" id="first-rule-error" role="alert">
+                {t(ruleError)}
+              </p>
+            )}
+            {country && <p class="muted">{t("first.apps.only.country", { name: countryName(country, lang) })}</p>}
+          </div>
+        </div>
+      ) : (
+        <div class="first-rule" id="first-rule">
+          <div class="row-title">{t("first.apps.rule")}</div>
+          <div class="text2">{t("first.apps.rule.text")}</div>
+        </div>
+      )}
+      {error && <ErrorBox failure={error} id="first-error" />}
+      <div class="first-spacer" />
+      <div class="first-actions">
+        <button class="link" id="first-back" onClick={onBack}>
+          {t("first.apps.back")}
+        </button>
+        <button id="first-protect" class="button button-strong button-lg" disabled={n === 0 || saving || (only && !country && !addr.trim())} onClick={() => void save()}>
+          {t(`first.apps.protect.${pluralForm(n, lang)}`, { n })}
+        </button>
+      </div>
+    </>
+  );
+}
+
 function DoneStep({ snap, onFinish }: { snap: Snapshot; onFinish: () => void }) {
   const ip = snap.state?.check.ipv4 || snap.state?.check.ipv6 || "";
   const dev = !!snap.settings?.devTools;
@@ -247,7 +387,7 @@ export function FirstRun({ onFinish }: { onFinish: () => void }) {
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   return (
     <div class="first" data-step={step}>
-      <Rail step={step} />
+      <Rail step={step} snap={snap} />
       <div class="first-main">
         {step === "link" && (
           <LinkStep
@@ -258,7 +398,18 @@ export function FirstRun({ onFinish }: { onFinish: () => void }) {
             }}
           />
         )}
-        {step === "connect" && <ConnectStep snap={snap} profiles={profiles} onDone={() => setStep("done")} onSkip={onFinish} />}
+        {step === "connect" && <ConnectStep snap={snap} profiles={profiles} onDone={() => setStep("apps")} onSkip={onFinish} />}
+        {step === "apps" && (
+          <AppsStep
+            snap={snap}
+            onBack={() => setStep("link")}
+            onMore={() => {
+              location.hash = "#apps";
+              onFinish();
+            }}
+            onSaved={() => setStep("done")}
+          />
+        )}
         {step === "done" && <DoneStep snap={snap} onFinish={onFinish} />}
       </div>
     </div>

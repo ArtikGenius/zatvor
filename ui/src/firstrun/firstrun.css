@@ -142,3 +142,67 @@
 .first .info {
   border: 1px solid var(--line);
 }
+.first-apps {
+  display: flex;
+  flex-direction: column;
+}
+.first-app {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 2px;
+  border-top: 1px solid var(--panel-line);
+  cursor: pointer;
+}
+.first-app:last-of-type {
+  border-bottom: 1px solid var(--panel-line);
+}
+.first-app input {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+.first-app-name {
+  flex: 1;
+}
+.first-more {
+  align-self: flex-start;
+  padding-top: 8px;
+}
+.first-rule {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--btn-line);
+  border-radius: 10px;
+}
+.first-rule-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+}
+.first .first-rule .inline {
+  flex-wrap: wrap;
+}
+.first .first-rule input[type="text"] {
+  flex: 1 1 200px;
+  width: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--field-line);
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+}
+.first .first-rule select {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--field-line);
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+}
