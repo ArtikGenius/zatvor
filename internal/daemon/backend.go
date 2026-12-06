@@ -738,6 +738,9 @@ func (b *backend) pump(ctx context.Context) {
 		case e := <-subs:
 			b.fan.publish(api.SubscriptionEvent(e))
 		case s := <-states:
+			if b.prot != nil {
+				b.prot.EngineChanged() // a tunnel loss freezes with the event (spec §7)
+			}
 			b.fan.publish(api.StateEvent(s))
 			for _, e := range tun.observe(s, b.clock.Now()) {
 				b.record(e)

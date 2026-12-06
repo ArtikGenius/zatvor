@@ -17,6 +17,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/probe"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect"
+	"github.com/ArtikGenius/zatvor/internal/protect/rules"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
@@ -180,5 +181,75 @@ func TestProtectionWired(t *testing.T) {
 	}
 	if st, body := run.call("POST", "/v1/protection/pause", map[string]int{"minutes": 15}); st != 200 || !strings.Contains(string(body), "pausedUntil") {
 		t.Fatalf("pause = %d %s", st, body)
+	}
+}
+
+// exitProbes answers every IPv4 check with the exit the rig's engine check
+// reports (203.0.113.9), so a tunnel-only group is ok while connected.
+type exitProbes struct{ stubProbes }
+
+func (exitProbes) IP(_ context.Context, _ protect.PathSpec, family int, gen uint64) probe.Result {
+	if family == 6 {
+		return probe.Result{Gen: gen, Status: probe.StatusNone}
+	}
+	a := netip.MustParseAddr("203.0.113.9")
+	return probe.Result{Gen: gen, Status: probe.StatusOK, Answers: []rules.Answer{{Service: "a", Addr: a}, {Service: "b", Addr: a}}}
+}
+
+// TestTunnelDropFreezesWithTheEngineEvent: the event pump passes every
+// engine event to protection, so a disconnect freezes a tunnel-only group
+// at once (spec §7: no polling for tunnel loss), well before the 2 s scan
+// of an all-ok manager. Three drops: by the scan alone each would land
+// within the bound only by chance.
+func TestTunnelDropFreezesWithTheEngineEvent(t *testing.T) {
+	r := newRig(t)
+	id := r.seed()
+	tbl := &stubTable{procs: []ptable.Proc{{ID: sysapi.ProcID{PID: 999999, Created: time.Unix(1_700_000_000, 0)}, PPID: 1,
+		Image: `C:\Apps\Fake\fake.exe`}}}
+	r.opts.hooks.protect = func(d *protect.Deps) {
+		d.Table = tbl
+		d.Probe = exitProbes{}
+		d.Gateway = func() (string, error) { return "", netwatch.ErrNoGateway }
+		d.Bypass = func([]int) map[int]bool { return nil }
+	}
+	run := r.start()
+	p := settings.Protection{Enabled: true, Mode: settings.ModeTunnel, CloseAfterSec: 600,
+		Groups: []settings.Group{{ID: "fake", Name: "Fake", Apps: []settings.AppRef{{Path: `C:\Apps\Fake\fake.exe`}},
+			Rule: settings.Rule{TunnelOnly: true}}}}
+	if st, body := run.call("PUT", "/v1/protection", p); st != 200 {
+		t.Fatalf("put = %d %s", st, body)
+	}
+	state := func() string {
+		var v protect.View
+		_, body := run.call("GET", "/v1/protection", nil)
+		if json.Unmarshal(body, &v) != nil || len(v.Groups) != 1 {
+			t.Fatalf("view %s", body)
+		}
+		return string(v.Groups[0].State)
+	}
+	waitState := func(want string, within time.Duration) time.Duration {
+		start := time.Now()
+		for {
+			if s := state(); s == want {
+				return time.Since(start)
+			} else if time.Since(start) > within {
+				t.Fatalf("group %s after %v, want %s", s, within, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	const bound = 500 * time.Millisecond
+	for i := range 3 {
+		run.connect(id)
+		waitState("ok", 15*time.Second)
+		time.Sleep(2500 * time.Millisecond) // all ok: the manager scans every 2 s now
+		if st, body := run.call("POST", "/v1/disconnect", nil); st != 200 {
+			t.Fatalf("disconnect = %d %s", st, body)
+		}
+		if took := waitState("suspect", 5*time.Second); took > bound {
+			t.Fatalf("drop %d: frozen %v after the disconnect, want within %v (the engine event)", i+1, took, bound)
+		} else {
+			t.Logf("drop %d: frozen %v after the disconnect", i+1, took)
+		}
 	}
 }

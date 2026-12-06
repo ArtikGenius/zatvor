@@ -802,6 +802,19 @@ func (m *Manager) engineInput(now time.Time) {
 	m.analyzeConfig(cfg, st)
 }
 
+// EngineChanged is told every engine event (the daemon's event pump). The
+// next scan, which reads the engine, runs at once: in our modes a tunnel
+// loss freezes with the event, not with the next scan (spec §7: "freezing
+// on tunnel loss needs no polling"; the leak window is the event latency).
+func (m *Manager) EngineChanged() {
+	m.mu.Lock()
+	if now := m.d.Clock.Now(); m.nextScan.After(now) {
+		m.nextScan = now
+	}
+	m.mu.Unlock()
+	m.poke()
+}
+
 // analyzeConfig runs the DNS config analysis (D5) when the config changed.
 func (m *Manager) analyzeConfig(cfg []byte, st engine.State) {
 	if bytes.Equal(cfg, m.cfg) && (cfg != nil || m.cfgCheck.Status == "") {

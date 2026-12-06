@@ -64,6 +64,26 @@ func TestTunnelDownFreezesWithinOneScan(t *testing.T) {
 	}
 }
 
+// Spec §7 (our modes): tunnel loss freezes without polling. The daemon
+// passes every engine event on (EngineChanged); the manager scans at once,
+// so the freeze comes with the event, not with the next 2 s scan.
+func TestEngineChangedFreezesAtOnce(t *testing.T) {
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.run(3 * time.Second) // the slow cadence: the next scan is up to 2 s away
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Disconnected })
+	h.m.EngineChanged()
+	h.settle() // no time passes
+	if g := h.group("claude"); g.State != fsm.StateSuspect || g.Reason != "tunnel_down" {
+		t.Fatalf("after the engine event: %+v", g)
+	}
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 1 {
+		t.Fatalf("suspends %d at the engine event, want 1", n)
+	}
+}
+
 func TestNewProcessFrozenWithin250ms(t *testing.T) {
 	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
 	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })
