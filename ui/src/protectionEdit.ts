@@ -124,7 +124,7 @@ const GENITIVE_RU: Record<string, string> = {
   RS: "Сербии", RU: "России", SE: "Швеции", SG: "Сингапура", SI: "Словении", SK: "Словакии", TH: "Таиланда", TR: "Турции", UA: "Украины", US: "США", UZ: "Узбекистана", ZA: "ЮАР",
 };
 
-function countryFrom(code: string, lang: Lang): string {
+export function countryFrom(code: string, lang: Lang): string {
   const up = code.toUpperCase();
   return (lang === "ru" ? GENITIVE_RU[up] : undefined) ?? (countryName(up, lang) || up);
 }

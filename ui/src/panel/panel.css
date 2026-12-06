@@ -783,3 +783,132 @@ meter::-moz-meter-bar {
 .shell .inline .button {
   white-space: nowrap;
 }
+
+/* Checks, health, history */
+.check-list {
+  display: flex;
+  flex-direction: column;
+  max-width: 720px;
+}
+.check {
+  display: flex;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--panel-line);
+}
+.check-mark {
+  flex: none;
+  margin-top: 2px;
+}
+.check-mark.tone-ok {
+  color: var(--ok);
+}
+.check-mark.tone-warn {
+  color: var(--warn);
+}
+.check-mark.tone-bad {
+  color: var(--bad);
+}
+.check-mark.tone-unknown,
+.check-mark.tone-info {
+  color: var(--muted);
+}
+.check-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+.health-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+}
+.health-nums .stat-num {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+.hours {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: end;
+  height: 56px;
+}
+/* A horizontal <meter> turned upright: the hour's box is the container, the meter is as long as it is tall. */
+.hour {
+  position: relative;
+  display: block;
+  height: 56px;
+  container-type: size;
+}
+.hours meter {
+  appearance: none;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100cqh;
+  height: 100cqw;
+  transform-origin: 0 0;
+  transform: translateY(100cqh) rotate(-90deg);
+  background: none;
+}
+.hours meter::-webkit-meter-bar {
+  background: linear-gradient(to right, var(--line) 4px, transparent 4px);
+  border: 0;
+  border-radius: 1px;
+}
+.hours meter::-webkit-meter-optimum-value,
+.hours meter::-webkit-meter-suboptimum-value,
+.hours meter::-webkit-meter-even-less-good-value {
+  background: var(--accent);
+  border-radius: 1px;
+  min-width: 4px;
+}
+.hours-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.filters {
+  margin: 8px 0 16px;
+}
+.filter {
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text2);
+  font: inherit;
+  cursor: pointer;
+}
+.filter[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.events {
+  display: flex;
+  flex-direction: column;
+  max-width: 720px;
+  list-style: none;
+  padding: 0;
+}
+.event {
+  display: grid;
+  grid-template-columns: 170px 1fr;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--panel-line);
+}
+.event-title {
+  font-weight: 500;
+}
+.sub-head {
+  margin-top: 32px;
+}
+.setting-wide {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 12px;
+}

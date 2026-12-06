@@ -41,7 +41,7 @@ export function Popup() {
           ) : snap.state ? (
             <main class="body">
               {snap.state.safe && <SafeBadge />}
-              {only && prot ? <OnlyHero prot={prot} /> : <Hero snap={snap} />}
+              {only && prot ? <OnlyHero prot={prot} hideIP={!!snap.settings?.ui.hideIP} /> : <Hero snap={snap} />}
               {conflict && <ConflictCard conflict={conflict} />}
               {only ? <OnlyCard onHelp={() => store.openPanel()} /> : <ProfileCard snap={snap} />}
               {prot?.enabled && <Protection snap={snap} prot={prot} />}

@@ -400,6 +400,22 @@ func TestConfigureValidates(t *testing.T) {
 	}
 }
 
+func TestValidateOnQuit(t *testing.T) {
+	for _, v := range []string{"", "close", "keep", "resume"} {
+		p := protOnly()
+		p.OnQuit = v
+		if err := Validate(p); err != nil {
+			t.Errorf("onQuit %q: %v", v, err)
+		}
+	}
+	p := protOnly()
+	p.OnQuit = "explode"
+	var pe *Error
+	if err := Validate(p); !errors.As(err, &pe) || pe.Code != codeBadRequest {
+		t.Fatalf("onQuit explode: %v", err)
+	}
+}
+
 func TestPauseResumesAndEnds(t *testing.T) {
 	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
 	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })

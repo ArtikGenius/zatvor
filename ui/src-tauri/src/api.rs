@@ -271,6 +271,13 @@ fn answer(status: u16, raw: &[u8]) -> Result<Value, Fail> {
 /// Checks a page-given API path: segments of [A-Za-z0-9._~-], no "." or ".."
 /// segment, not the event stream (the core owns it).
 pub fn check_path(path: &str) -> Result<(), Value> {
+    // The one query a page may send: history?since=<UTC RFC 3339 time>.
+    let path = match path.strip_prefix("history?since=") {
+        Some(t) if !t.is_empty() && t.len() <= 40 && t.bytes().all(|b| b.is_ascii_digit() || b"TZ:.-".contains(&b)) => {
+            "history"
+        }
+        _ => path,
+    };
     let seg_ok = |s: &str| {
         !s.is_empty() && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
     };
@@ -586,12 +593,36 @@ mod tests {
 
     #[test]
     fn paths_are_checked() {
-        for ok in ["status", "info", "devtools", "subscriptions/ab-1_x.Y~/update", "diag"] {
+        for ok in [
+            "status",
+            "info",
+            "devtools",
+            "subscriptions/ab-1_x.Y~/update",
+            "diag",
+            "history?since=2026-12-01T00:00:00.000Z",
+        ] {
             assert_eq!(check_path(ok), Ok(()), "{ok}");
         }
-        for bad in
-            ["", "/status", "status/", "a//b", "../x", "a/./b", "a/..", "a?b", "a#b", "a%2f", "events", "a b", "ä"]
-        {
+        for bad in [
+            "",
+            "/status",
+            "status/",
+            "a//b",
+            "../x",
+            "a/./b",
+            "a/..",
+            "a?b",
+            "a#b",
+            "a%2f",
+            "events",
+            "a b",
+            "ä",
+            "history?since=",
+            "history?since=x y",
+            "history?since=1&z=2",
+            "status?since=2026-12-01T00:00:00Z",
+            "history?since=2026%2F",
+        ] {
             assert_eq!(check_path(bad).unwrap_err()["code"], BAD_REQUEST, "{bad:?}");
         }
     }

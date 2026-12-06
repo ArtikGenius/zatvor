@@ -7,13 +7,15 @@ import { FirstRun } from "../firstrun/FirstRun";
 import { About } from "./About";
 import { Allowed } from "./Allowed";
 import { Apps } from "./Apps";
+import { Checks } from "./Checks";
 import { Networks } from "./Networks";
 import { Overview } from "./Overview";
 import { Profiles } from "./Profiles";
 import { Routing } from "./Routing";
 import { Settings } from "./Settings";
+import { History } from "./Stats";
 
-const SECTIONS = ["overview", "profiles", "routing", "apps", "allowed", "networks", "settings", "about"] as const;
+const SECTIONS = ["overview", "profiles", "routing", "apps", "allowed", "networks", "checks", "stats", "settings", "about"] as const;
 type Section = (typeof SECTIONS)[number];
 
 function fromHash(): Section {
@@ -79,6 +81,10 @@ export function Shell() {
             <Allowed snap={snap} />
           ) : section === "networks" ? (
             <Networks snap={snap} />
+          ) : section === "checks" ? (
+            <Checks snap={snap} />
+          ) : section === "stats" ? (
+            <History snap={snap} />
           ) : section === "settings" ? (
             <Settings snap={snap} />
           ) : (

@@ -85,11 +85,15 @@ type AppView struct {
 
 // CheckView is the latest result of one check.
 type CheckView struct {
-	Status  string    `json:"status"` // ok, bad, unknown, none or "" (not run)
-	Value   string    `json:"value,omitempty"`
-	Country string    `json:"country,omitempty"`
-	At      time.Time `json:"at"`
-	Gen     uint64    `json:"gen"`
+	Status  string `json:"status"` // ok, bad, unknown, none or "" (not run)
+	Value   string `json:"value,omitempty"`
+	Country string `json:"country,omitempty"`
+	// Agree and Total: how many of the services that answered name Value
+	// ("3 of 3 services agree"); 0 when the check has no such count.
+	Agree int       `json:"agree,omitempty"`
+	Total int       `json:"total,omitempty"`
+	At    time.Time `json:"at"`
+	Gen   uint64    `json:"gen"`
 }
 
 // TraceView is one route trace.

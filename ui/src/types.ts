@@ -160,11 +160,15 @@ export interface ProtectionConfig {
   enabled: boolean;
   mode: "tunnel" | "protection-only";
   keepFrozen: boolean;
+  /** What quitting Zatvor does with apps that are paused: "close" (default), "keep" or "resume". */
+  onQuit?: OnQuit;
   closeAfterSec: number;
   groups: GroupConfig[];
   trusted: TrustedNet[];
   failover: { enabled: boolean; profiles: string[] };
 }
+
+export type OnQuit = "close" | "keep" | "resume";
 
 /** A catalog app of GET apps. */
 export interface CatalogApp {
@@ -247,6 +251,9 @@ export interface CheckView {
   status: "ok" | "bad" | "unknown" | "none" | "";
   value?: string;
   country?: string;
+  /** How many of the services that answered name `value` ("3 из 3"); absent when the check has no count. */
+  agree?: number;
+  total?: number;
   at: string;
   gen: number;
 }
@@ -276,4 +283,28 @@ export interface ProtectionView {
   /** Stable warning codes (protect.warning.<code>). */
   warnings: string[];
   giveUp?: { at: string; apps: number };
+}
+
+export type HistoryKind = "tunnel_down" | "tunnel_up" | "frozen" | "freeze_failed" | "resumed" | "closed" | "leak" | "failover" | "profile";
+
+/** One entry of GET history (internal/history Event). */
+export interface HistoryEvent {
+  at: string;
+  kind: HistoryKind;
+  group?: string;
+  apps?: string[];
+  reason?: string;
+  /** The length of the pause a tunnel_up ends, in ms. */
+  durMs?: number;
+  exit?: string;
+}
+
+/** GET stats: the VPN health of the last week (internal/history Stats). */
+export interface Stats {
+  drops: number;
+  dropsPrevWeek: number;
+  avgPauseMs: number;
+  closed: number;
+  /** Drops by local hour of the day, 24 numbers. */
+  byHour: number[];
 }

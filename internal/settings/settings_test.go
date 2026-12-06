@@ -24,7 +24,7 @@ func full() Settings {
 		StartAtLogin:  true,
 		UI:            UIPrefs{Lang: "ru", Theme: "dark", HideIP: true},
 		Protection: Protection{
-			Enabled: true, Mode: ModeProtectionOnly, KeepFrozen: true, CloseAfterSec: 90,
+			Enabled: true, Mode: ModeProtectionOnly, KeepFrozen: true, OnQuit: OnQuitResume, CloseAfterSec: 90,
 			Groups: []Group{{ID: "g1", Name: "Browsers",
 				Apps: []AppRef{{Catalog: "firefox"}, {Path: `C:\x\a.exe`, Args: "-p"}, {Exe: "b.exe"}},
 				Rule: Rule{TunnelOnly: true, Countries: []string{"NL"}, CIDRs: []string{"185.12.40.0/24"}}}},
@@ -69,7 +69,7 @@ func TestLoadWithoutLocalAPIPort(t *testing.T) {
 	want := full()
 	want.LocalAPIPort = 0 // none persisted
 	want.UI = UIPrefs{Theme: "system"}
-	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60}
+	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60, OnQuit: "close"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
@@ -248,7 +248,7 @@ func TestLoadV1Migrates(t *testing.T) {
 	}
 	want := full()
 	want.UI = UIPrefs{Lang: "", Theme: "system"}
-	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60}
+	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60, OnQuit: "close"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
@@ -312,5 +312,37 @@ func TestMigrateV2ToV3(t *testing.T) {
 	}
 	if !reflect.DeepEqual(back, full) {
 		t.Fatalf("round trip: got %+v, want %+v", back, full)
+	}
+}
+
+// TestOnQuitMissingReadsClose: a v3 file written before onQuit existed (no
+// version bump, the field joined v3 in development) reads "close"; known
+// values round-trip.
+func TestOnQuitMissingReadsClose(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "settings.json")
+	old := `{"version":3,"ports":{"Mixed":10801,"Probe":10802,"DevTools":10803,"API":10804},"protection":{"enabled":true,"mode":"tunnel","keepFrozen":true,"closeAfterSec":60}}`
+	if err := os.WriteFile(p, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != 3 || got.Protection.OnQuit != OnQuitClose || !got.Protection.KeepFrozen || !got.Protection.Enabled {
+		t.Fatalf("got %+v", got)
+	}
+	for _, v := range []string{OnQuitClose, OnQuitKeep, OnQuitResume} {
+		s := got
+		s.Protection.OnQuit = v
+		if err := Save(p, s); err != nil {
+			t.Fatal(err)
+		}
+		back, err := Load(p)
+		if err != nil || back.Protection.OnQuit != v {
+			t.Fatalf("%s: %+v %v", v, back.Protection, err)
+		}
+	}
+	if d := Defaults(); d.Protection.OnQuit != OnQuitClose {
+		t.Fatalf("default %q", d.Protection.OnQuit)
 	}
 }

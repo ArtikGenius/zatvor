@@ -48,6 +48,27 @@ const (
 	ModeProtectionOnly = "protection-only"
 )
 
+// Values of Protection.OnQuit.
+const (
+	// OnQuitClose treats the quit like a give-up: the frozen apps are
+	// terminated unless KeepFrozen is on, in which case they stay frozen.
+	OnQuitClose = "close"
+	// OnQuitKeep leaves them frozen and journaled for the next start.
+	OnQuitKeep = "keep"
+	// OnQuitResume resumes each of them once; they then reach the network
+	// without the address check.
+	OnQuitResume = "resume"
+)
+
+// NormalizeOnQuit returns v when it is a known value and OnQuitClose for an
+// empty one (a file or request written before the field existed).
+func NormalizeOnQuit(v string) string {
+	if v == "" {
+		return OnQuitClose
+	}
+	return v
+}
+
 // DefaultCloseAfterSec is how long apps stay frozen before they are closed.
 const DefaultCloseAfterSec = 60
 
@@ -55,8 +76,13 @@ const DefaultCloseAfterSec = 60
 type Protection struct {
 	Enabled bool `json:"enabled"`
 	// Mode is "tunnel" or "protection-only".
-	Mode          string       `json:"mode"`
-	KeepFrozen    bool         `json:"keepFrozen"`
+	Mode       string `json:"mode"`
+	KeepFrozen bool   `json:"keepFrozen"`
+	// OnQuit says what a user-requested quit does with apps that are frozen
+	// at that moment: OnQuitClose (default; a missing or empty value reads as
+	// it), OnQuitKeep or OnQuitResume. It never applies to a crash, a
+	// supervisor give-up or an uninstall.
+	OnQuit        string       `json:"onQuit"`
 	CloseAfterSec int          `json:"closeAfterSec"`
 	Groups        []Group      `json:"groups"`
 	Trusted       []TrustedNet `json:"trusted"`
@@ -127,7 +153,7 @@ func Defaults() Settings {
 }
 
 func defaultProtection() Protection {
-	return Protection{Mode: ModeTunnel, CloseAfterSec: DefaultCloseAfterSec}
+	return Protection{Mode: ModeTunnel, CloseAfterSec: DefaultCloseAfterSec, OnQuit: OnQuitClose}
 }
 
 // afterTemp is a test hook run after the temp file is written, before the
@@ -167,6 +193,9 @@ func parse(data []byte) (Settings, error) {
 		// v2 -> v3: protection off, no groups; hideIP stays false.
 		s.Protection = defaultProtection()
 	}
+	// A v3 file written before onQuit existed: the field joined v3 while it
+	// was in development, so no version bump; a missing value reads "close".
+	s.Protection.OnQuit = NormalizeOnQuit(s.Protection.OnQuit)
 	s.Version = CurrentVersion
 	return s, nil
 }
@@ -195,6 +224,7 @@ func Save(path string, s Settings) error {
 	// Always write the current format, so that a value a caller kept from an
 	// older version is not reloaded as a migrated v1 file.
 	s.Version = CurrentVersion
+	s.Protection.OnQuit = NormalizeOnQuit(s.Protection.OnQuit)
 	if s.Protection.Mode == "" { // a value that never had protection set
 		s.Protection.Mode = ModeTunnel
 		if s.Protection.CloseAfterSec == 0 {

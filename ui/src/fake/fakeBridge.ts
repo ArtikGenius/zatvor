@@ -20,6 +20,8 @@ import type {
   ProtectionView,
   Suggestion,
   Settings,
+  HistoryEvent,
+  Stats,
   SubscriptionInfo,
   Traffic,
 } from "../types";
@@ -57,6 +59,12 @@ export const SCENARIOS = [
   "guarded",
   "guarded-hide",
   "guarded-trusted",
+  // The Overview checks and weekly health, the Проверка and Статистика и история screens.
+  "health",
+  "health-hide",
+  "health-empty",
+  "checks-mixed",
+  "checks-unknown",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -137,6 +145,7 @@ const FAKE_APPS: CatalogApp[] = (
 
 /** The daemon's checks of a PUT protection (internal/protect Validate), as far as the page's tests need. */
 function validateProtection(p: ProtectionConfig): ApiError | undefined {
+  if (p.onQuit !== undefined && !["close", "keep", "resume"].includes(p.onQuit)) return { code: "bad_request", message: "bad onQuit" };
   const ids = new Set(FAKE_APPS.map((a) => a.id));
   for (const g of p.groups) {
     for (const a of g.apps) {
@@ -288,6 +297,8 @@ const SUGGESTIONS: Suggestion[] = [
 interface Script {
   state: EngineState;
   hideIP?: boolean;
+  stats?: Stats;
+  history?: HistoryEvent[];
   trusted?: { mac: string; name: string }[];
   /** The gateway MAC GET networks answers with. */
   gateway?: string;
@@ -299,6 +310,64 @@ interface Script {
   subs?: SubscriptionInfo[];
   profiles?: ProfileInfo[];
   latencyBusy?: boolean;
+}
+
+const ZERO_STATS: Stats = { drops: 0, dropsPrevWeek: 0, avgPauseMs: 0, closed: 0, byHour: Array.from({ length: 24 }, () => 0) };
+
+/** The mockup's week: four drops (nine the week before), mostly 8 to 10 in the morning. */
+const WEEK: Stats = { drops: 4, dropsPrevWeek: 9, avgPauseMs: 6000, closed: 0, byHour: ZERO_STATS.byHour.map((_, h) => ({ 8: 2, 9: 1, 18: 1 })[h] ?? 0) };
+
+const EVENTS = (): HistoryEvent[] => [
+  { at: iso(-26 * 3600_000), kind: "tunnel_down" },
+  { at: iso(-26 * 3600_000 + 1000), kind: "frozen", group: "Claude", apps: ["Claude", "Claude Code"], reason: "tunnel_down" },
+  { at: iso(-26 * 3600_000 + 6000), kind: "tunnel_up", durMs: 6000 },
+  { at: iso(-26 * 3600_000 + 7000), kind: "resumed", group: "g1" },
+  { at: iso(-5 * 3600_000), kind: "leak", group: "Claude", apps: ["Codex"], reason: "bypass" },
+  { at: iso(-3 * 3600_000), kind: "tunnel_down" },
+  { at: iso(-3 * 3600_000 + 1000), kind: "frozen", group: "Claude", apps: ["Claude"], reason: "tunnel_down" },
+  { at: iso(-3 * 3600_000 + 61_000), kind: "closed", group: "Claude", apps: ["Claude"], reason: "closed_timeout" },
+  { at: iso(-2 * 3600_000), kind: "failover", reason: "tunnel_down", exit: "NL" },
+];
+
+/** The checks as the mockup shows them: all fine but the time zone. */
+function healthChecks(): ProtectionView["checks"] {
+  const route = (host: string): ProtectionView["checks"]["route"][number] => ({ host, path: "proxy", status: "ok", ip: "185.12.40.17", country: "NL", at: iso(-40_000), gen: 1 });
+  return {
+    tunnel: ck("ok", { value: "185.12.40.17", country: "NL", agree: 3, total: 3 }),
+    ipv6: ck("none"),
+    route: [route("claude.ai"), route("chatgpt.com")],
+    dns: ck("ok", { country: "NL" }),
+    dnsConfig: ck("ok"),
+    timeZone: ck("ok", { value: "Europe/Moscow" }),
+  };
+}
+
+function healthScript(s: "health" | "health-hide" | "health-empty" | "checks-mixed" | "checks-unknown"): Script {
+  let checks = healthChecks();
+  let warnings: string[] = [];
+  const empty: CheckView = { status: "", at: "0001-01-01T00:00:00Z", gen: 0 };
+  if (s === "checks-mixed") {
+    checks = {
+      ...checks,
+      route: [{ ...checks.route[0], status: "bad", ip: "91.64.1.18", country: "DE" }, checks.route[1]],
+      ipv6: ck("unknown"),
+      dns: ck("ok", { value: "8.8.8.8", country: "US" }),
+    };
+    warnings = ["dns_resolver"];
+  }
+  if (s === "checks-unknown") checks = { tunnel: empty, ipv6: empty, route: [], dns: empty, dnsConfig: empty, timeZone: empty };
+  return {
+    state: connected(s === "checks-unknown" ? { check: { status: "unknown", at: "0001-01-01T00:00:00Z" } } : {}),
+    devTools: false,
+    traffic: true,
+    protection: protectionView([group("g1", "Claude", CLAUDE_APPS())], { checks, warnings, suggestions: SUGGESTIONS }),
+    rules: [{ tunnelOnly: true, countries: ["NL"], cidrs: ["185.12.40.17/32"] }],
+    hideIP: s === "health-hide",
+    trusted: [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }],
+    gateway: "3c:84:6a:5e:10:f2",
+    stats: s === "health-empty" ? ZERO_STATS : WEEK,
+    history: s === "health-empty" ? [] : EVENTS(),
+  };
 }
 
 function script(s: Scenario): Script {
@@ -444,6 +513,12 @@ function script(s: Scenario): Script {
         trusted: s === "guarded-trusted" ? [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }] : [{ mac: "a4:2b:b0:11:22:33", name: "Работа" }],
         gateway: "3c:84:6a:5e:10:f2",
       };
+    case "health":
+    case "health-hide":
+    case "health-empty":
+    case "checks-mixed":
+    case "checks-unknown":
+      return healthScript(s);
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -545,6 +620,7 @@ export function fakeBridge(name: string): Bridge {
     async get<T>(path: string) {
       calls.push({ method: "GET", path });
       if (down) throw unreachable();
+      if (path === "history" || path.startsWith("history?since=")) return { events: sp.history ?? [] } as T;
       switch (path) {
         case "status":
           return state as T;
@@ -561,6 +637,8 @@ export function fakeBridge(name: string): Bridge {
           return prot as T;
         case "apps":
           return { apps: FAKE_APPS } as T;
+        case "stats":
+          return (sp.stats ?? ZERO_STATS) as T;
         case "networks":
           return { gatewayMAC: sp.gateway ?? "", trusted: !!prot?.trusted } as T;
         case "info":

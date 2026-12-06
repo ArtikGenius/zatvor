@@ -40,6 +40,11 @@ func validate(p settings.Protection, cat []catalog.App) error {
 	if p.CloseAfterSec < 0 || p.CloseAfterSec > maxCloseAfterSec {
 		return bad(codeBadRequest, "closeAfterSec must be between 0 and %d", maxCloseAfterSec)
 	}
+	switch settings.NormalizeOnQuit(p.OnQuit) {
+	case settings.OnQuitClose, settings.OnQuitKeep, settings.OnQuitResume:
+	default:
+		return bad(codeBadRequest, "onQuit must be %q, %q or %q", settings.OnQuitClose, settings.OnQuitKeep, settings.OnQuitResume)
+	}
 	ids := map[string]bool{}
 	for _, c := range cat {
 		ids[c.ID] = true

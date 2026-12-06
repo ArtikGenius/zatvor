@@ -226,6 +226,9 @@ type daemon struct {
 
 	quit     chan struct{} // closed by POST /v1/quit
 	quitOnce sync.Once
+	// userQuit is set when run ends through requestQuit: a clean exit the
+	// user asked for, the only one that applies Protection.OnQuit.
+	userQuit bool
 
 	// protNetEvents is the second netwatch channel (Ruling P2): the daemon
 	// starts netwatch once and fans its events out to the engine and to the
@@ -394,6 +397,7 @@ func (d *daemon) run(ctx context.Context) error {
 			exit()
 			return nil
 		case <-d.quit:
+			d.userQuit = true
 			exit()
 			return nil
 		case <-o.Clock.After(discoveryCheck):
@@ -566,6 +570,9 @@ func (d *daemon) shutdown(b *backend, srv *api.Server, stopSvc context.CancelFun
 	gs *guardedStore, stopPump context.CancelFunc, pumpDone <-chan struct{}, sys *system) {
 	if d.stopProtection != nil {
 		d.stopProtection()
+	}
+	if d.userQuit {
+		settleFrozenOnQuit(sys.procs, FreezeJournal(d.opts.Dirs, d.opts.Mode), b.settings().Protection, d.logf)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

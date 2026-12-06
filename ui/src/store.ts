@@ -3,11 +3,13 @@
 import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, getLang, pickLang, setLang, t } from "./i18n";
+import { shown } from "./protectionEdit";
 import type {
   CatalogApp,
   DevTarget,
   Diff,
   EngineState,
+  HistoryEvent,
   Info,
   ImportResult,
   LatencyResult,
@@ -17,6 +19,7 @@ import type {
   ProtectionConfig,
   ProtectionView,
   Settings,
+  Stats,
   SubscriptionInfo,
   Traffic,
 } from "./types";
@@ -63,7 +66,14 @@ export interface Snapshot {
   apps?: CatalogApp[];
   /** The current network (GET networks); undefined until asked. */
   networks?: NetworksInfo;
+  /** The last 30 days of events, oldest first as the daemon sends them; undefined until asked. */
+  history?: HistoryEvent[];
+  /** The VPN health of the last week (GET stats); undefined until asked. */
+  stats?: Stats;
 }
+
+/** How far back the history screen reads. */
+export const HISTORY_DAYS = 30;
 
 /** What a fresh daemon holds: protection off, tunnel mode, nothing configured. */
 export const EMPTY_PROTECTION: ProtectionConfig = {
@@ -350,6 +360,24 @@ export class Store {
     }
   }
 
+  /** The events of the last HISTORY_DAYS days; an unreadable answer leaves the list as it was. */
+  async loadHistory(): Promise<void> {
+    try {
+      const since = new Date(Date.now() - HISTORY_DAYS * 86_400_000).toISOString();
+      this.set({ history: (await this.bridge.get<{ events: HistoryEvent[] }>(`history?since=${since}`)).events });
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async loadStats(): Promise<void> {
+    try {
+      this.set({ stats: await this.bridge.get<Stats>("stats") });
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   async loadNetworks(): Promise<void> {
     try {
       this.set({ networks: await this.bridge.get<NetworksInfo>("networks") });
@@ -392,7 +420,8 @@ export class Store {
     try {
       const r = await this.bridge.send<{ status: string; ipv4?: string; ipv6?: string }>("POST", "check");
       const ip = r.ipv4 || r.ipv6;
-      if (r.status === "ok") this.info(ip ? t("check.ok", { ip }) : t("check.ok.noip"));
+      const hide = !!this.snap.settings?.ui.hideIP;
+      if (r.status === "ok") this.info(ip ? t("check.ok", { ip: shown(ip, hide) }) : t("check.ok.noip"));
       else this.info(t(r.status === "bad" ? "check.bad" : "check.unknown"));
     } catch (e) {
       this.fail(e);

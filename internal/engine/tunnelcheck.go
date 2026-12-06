@@ -39,9 +39,14 @@ type CheckResult struct {
 	IPv6   string `json:"ipv6,omitempty"`
 	// IPv6Status is the family 6 result: ok, bad, unknown or none (no IPv6
 	// on the path); "" when no IPv6 service was asked. It never changes Status.
-	IPv6Status Status    `json:"ipv6_status,omitempty"`
-	At         time.Time `json:"at"`
-	Gen        uint64    `json:"gen"`
+	IPv6Status Status `json:"ipv6_status,omitempty"`
+	// Agree and Total are the family's answers that name the winning address
+	// and all its answers ("3 of 3 services agree"); the family 4 ones, and 0
+	// without an answer. A check that returned early has fewer answers.
+	Agree int       `json:"agree,omitempty"`
+	Total int       `json:"total,omitempty"`
+	At    time.Time `json:"at"`
+	Gen   uint64    `json:"gen"`
 }
 
 // check6Timeout bounds the IPv6 part of the default checker, so a path whose
@@ -97,6 +102,12 @@ func toCheck(r probe.Result, family int) CheckResult {
 		res.Status = OK
 		if family == 4 {
 			res.IPv4 = a.Addr.String()
+			res.Total = len(r.Answers)
+			for _, b := range r.Answers {
+				if b.Addr == a.Addr {
+					res.Agree++
+				}
+			}
 		} else {
 			res.IPv6 = a.Addr.String()
 		}

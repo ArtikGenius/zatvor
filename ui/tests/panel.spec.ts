@@ -35,15 +35,13 @@ const sent = async (page: Page, path: string, method?: string) =>
   (await calls(page)).filter((c) => c.method !== "GET" && c.method !== "CMD" && c.path === path && (!method || c.method === method));
 const group = (page: Page, id: string) => page.locator(`section[data-sub="${id}"]`);
 
-test("the nav has the stage-1 sections and the three protection sections, nothing from later stages", async ({ page }) => {
+test("the nav has the stage-1 sections and the five protection sections", async ({ page }) => {
   await open(page, "connected");
   const nav = page.getByRole("navigation");
-  await expect(nav.getByRole("link")).toHaveText(["Обзор", "Профили и подписки", "Маршрутизация", "Программы", "Разрешённые адреса", "Сети", "Настройки", "О программе"]);
+  await expect(nav.getByRole("link")).toHaveText(["Обзор", "Профили и подписки", "Маршрутизация", "Программы", "Разрешённые адреса", "Сети", "Проверка", "Статистика и история", "Настройки", "О программе"]);
   await expect(nav.getByRole("link", { name: "Обзор" })).toHaveAttribute("aria-current", "page");
-  await expect(nav.getByRole("link", { name: "Проверка", exact: true })).toHaveCount(0);
-  for (const gone of ["Статистика", "Здоровье VPN"]) {
-    await expect(page.locator("body")).not.toContainText(gone);
-  }
+  // Without a protection view the overview has no health card.
+  await expect(page.locator("body")).not.toContainText("Здоровье VPN");
   await nav.getByRole("link", { name: "Профили и подписки" }).click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Профили и подписки");
 });

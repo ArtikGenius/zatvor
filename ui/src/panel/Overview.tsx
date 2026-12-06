@@ -4,8 +4,12 @@ import { Iris, toneOf } from "../popup/Iris";
 import { store, type Snapshot } from "../store";
 import type { EngineState, SubscriptionInfo } from "../types";
 import { useNow } from "../useNow";
+import { shown } from "../protectionEdit";
+import { CheckList, snapChecks } from "./Checks";
 import { DiffCard } from "./DiffCard";
 import { subName } from "./RemoveDialog";
+import { HealthCard } from "./Stats";
+import { useEffect } from "preact/hooks";
 
 const STATE_LABEL = {
   connected: "state.connected",
@@ -27,13 +31,14 @@ function Hero({ snap, now }: { snap: Snapshot; now: number }) {
   const lang = getLang();
   const tone = toneOf(st.phase);
   const live = st.phase === "connected" || st.phase === "connecting";
-  const ip = st.check.ipv4 || st.check.ipv6 || "";
+  const hide = !!snap.settings?.ui.hideIP;
+  const ip = shown(st.check.ipv4 || st.check.ipv6 || "", hide);
   const country = countryName(st.country ?? "", lang);
   const fault = st.phase === "failed" || st.phase === "degraded";
   const err = errorText(st.error?.code);
   const stateLine =
     st.phase === "connected" && st.since
-      ? t("ov.state.connected", { time: formatDuration(now - Date.parse(st.since), lang) })
+      ? t(snap.protection?.enabled ? "ov.state.protected" : "ov.state.connected", { time: formatDuration(now - Date.parse(st.since), lang) })
       : t(STATE_LABEL[st.phase]);
 
   return (
@@ -148,9 +153,9 @@ function Usage({ sub, snap, now }: { sub: SubscriptionInfo; snap: Snapshot; now:
   );
 }
 
-function LastCheck({ st, now }: { st: EngineState; now: number }) {
+function LastCheck({ st, now, hide }: { st: EngineState; now: number; hide: boolean }) {
   const c = st.check;
-  const ip = c.ipv4 || c.ipv6;
+  const ip = shown(c.ipv4 || c.ipv6 || "", hide);
   const known = Date.parse(c.at) > Date.parse("2000-01-01");
   const text =
     c.status === "ok" ? (ip ? t("ov.last.ok", { ip }) : t("ov.last.ok.noip")) : c.status === "bad" ? t("ov.last.bad") : t("ov.last.unknown");
@@ -163,10 +168,28 @@ function LastCheck({ st, now }: { st: EngineState; now: number }) {
   );
 }
 
-/** The state hero and, under it, the tunnel facts, the subscription in use and the last check. */
+/** "Проверки": the five checks as rows, each with its tone; the Проверка screen has the detail. */
+function ChecksCard({ snap, now }: { snap: Snapshot; now: number }) {
+  return (
+    <section aria-labelledby="h-checks" class="block" id="checks-card">
+      <h2 id="h-checks">{t("ov.checks.title")}</h2>
+      <CheckList items={snapChecks(snap)} now={now} />
+      <div class="links">
+        <a href="#checks">{t("ov.checks.more")}</a>
+      </div>
+    </section>
+  );
+}
+
+/** The state hero and, under it, the tunnel facts, the subscription in use, the checks and the week's health. */
 export function Overview({ snap }: { snap: Snapshot }) {
   const now = useNow();
   const st = snap.state;
+  // The week's numbers are read when the screen opens and when the tunnel changes (a drop or a return).
+  const phase = st?.phase;
+  useEffect(() => {
+    void store.loadStats();
+  }, [phase]);
   if (!st) return <div aria-busy="true" />;
   const activeProfile = snap.profiles.find((p) => p.id === store.activeId());
   const sub = snap.subscriptions.find((s) => s.id === activeProfile?.subscription) ?? snap.subscriptions.find((s) => !s.manual);
@@ -182,7 +205,9 @@ export function Overview({ snap }: { snap: Snapshot }) {
       <div class="blocks">
         <Facts snap={snap} sub={sub} />
         {sub && !sub.manual && <Usage sub={sub} snap={snap} now={now} />}
-        <LastCheck st={st} now={now} />
+        {!snap.protection && <LastCheck st={st} now={now} hide={!!snap.settings?.ui.hideIP} />}
+        {snap.protection && <ChecksCard snap={snap} now={now} />}
+        {snap.protection && snap.stats && <HealthCard stats={snap.stats} failoverOn={!!snap.settings?.protection?.failover.enabled} />}
       </div>
     </>
   );

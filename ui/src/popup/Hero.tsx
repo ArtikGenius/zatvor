@@ -2,6 +2,7 @@ import { countryName } from "../format";
 import { errorText, getLang, t } from "../i18n";
 import type { Snapshot } from "../store";
 import { checksLine } from "../protection";
+import { shown } from "../protectionEdit";
 import { Iris, toneOf } from "./Iris";
 
 const STATE_LABEL = {
@@ -18,7 +19,8 @@ export function Hero({ snap }: { snap: Snapshot }) {
   if (!st) return null;
   const tone = toneOf(st.phase);
   const lang = getLang();
-  const ip = st.check.ipv4 || st.check.ipv6 || "";
+  const hide = !!snap.settings?.ui.hideIP;
+  const ip = shown(st.check.ipv4 || st.check.ipv6 || "", hide);
   const country = st.country ?? "";
   const fault = st.phase === "failed" || st.phase === "degraded";
   const err = errorText(st.error?.code);
@@ -46,7 +48,7 @@ export function Hero({ snap }: { snap: Snapshot }) {
               {countryName(country, lang)}
             </div>
             <div class="muted">
-              {checks || (st.check.ipv4 && st.check.ipv6 ? t("exit.ipv6", { ip: st.check.ipv6 }) : t("state.connected.text"))}
+              {checks || (st.check.ipv4 && st.check.ipv6 ? t("exit.ipv6", { ip: shown(st.check.ipv6, hide) }) : t("state.connected.text"))}
             </div>
           </>
         ) : fault ? (

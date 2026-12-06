@@ -1,12 +1,13 @@
 import { countryName } from "../format";
 import { getLang, t } from "../i18n";
 import { formatAgo } from "../protection";
+import { shown } from "../protectionEdit";
 import type { ProtectionView } from "../types";
 import { useNow } from "../useNow";
 import { Iris } from "./Iris";
 
 /** The hero of the protection-only mode: the address as the apps see it, the route check. */
-export function OnlyHero({ prot }: { prot: ProtectionView }) {
+export function OnlyHero({ prot, hideIP }: { prot: ProtectionView; hideIP?: boolean }) {
   const now = useNow(1000);
   const lang = getLang();
   const c = prot.checks.tunnel;
@@ -28,7 +29,7 @@ export function OnlyHero({ prot }: { prot: ProtectionView }) {
         {c.value ? (
           <>
             <div class="exit-ip" id="exit-ip">
-              {c.value}
+              {shown(c.value, !!hideIP)}
             </div>
             <div class="muted" id="exit-country">
               {countryName(c.country ?? "", lang)}

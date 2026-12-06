@@ -342,9 +342,9 @@ test("networks: a trusted network with Zatvor's proxy on shows the warning", asy
   expect((sent[0].body as { trusted: unknown[] }).trusted).toEqual([]);
 });
 
-test("nav: Программы, Разрешённые адреса and Сети follow Маршрутизация", async ({ page }) => {
+test("nav: Программы, Разрешённые адреса, Сети, Проверка and Статистика follow Маршрутизация", async ({ page }) => {
   await panel(page, "guarded", "apps");
-  await expect(page.locator("nav a")).toHaveText(["Обзор", "Профили и подписки", "Маршрутизация", "Программы", "Разрешённые адреса", "Сети", "Настройки", "О программе"]);
+  await expect(page.locator("nav a")).toHaveText(["Обзор", "Профили и подписки", "Маршрутизация", "Программы", "Разрешённые адреса", "Сети", "Проверка", "Статистика и история", "Настройки", "О программе"]);
 });
 
 test("no-inline-style: the new screens", async ({ page }) => {

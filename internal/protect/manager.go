@@ -320,6 +320,7 @@ func normalize(p settings.Protection) settings.Protection {
 	if p.CloseAfterSec == 0 {
 		p.CloseAfterSec = settings.DefaultCloseAfterSec
 	}
+	p.OnQuit = settings.NormalizeOnQuit(p.OnQuit)
 	return p
 }
 
@@ -1499,6 +1500,12 @@ func (m *Manager) ipCheck(r probe.Result, now time.Time) CheckView {
 	if len(r.Answers) > 0 {
 		a := r.Answers[0].Addr
 		c.Value, c.Country = a.String(), m.d.Probe.Country(a)
+		c.Total = len(r.Answers)
+		for _, b := range r.Answers {
+			if b.Addr == a {
+				c.Agree++
+			}
+		}
 	}
 	return c
 }
@@ -1716,7 +1723,7 @@ func (m *Manager) view() View {
 	up := m.p.Mode == settings.ModeTunnel && m.eng.Phase == engine.Connected
 	if m.p.Mode == settings.ModeTunnel {
 		c := m.eng.Check
-		v.Checks.Tunnel = CheckView{Status: string(c.Status), Value: c.IPv4, Country: m.eng.Country, At: c.At, Gen: c.Gen}
+		v.Checks.Tunnel = CheckView{Status: string(c.Status), Value: c.IPv4, Country: m.eng.Country, Agree: c.Agree, Total: c.Total, At: c.At, Gen: c.Gen}
 		v.Checks.IPv6 = CheckView{Status: string(c.IPv6Status), Value: c.IPv6, At: c.At, Gen: c.Gen}
 		if !up {
 			v.Checks.Tunnel.Status = string(rules.Bad)
