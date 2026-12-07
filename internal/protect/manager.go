@@ -96,6 +96,9 @@ type Deps struct {
 	// Hold opens a handle on a tracked run process so its PID stays its
 	// own (T11-8); default DefaultHold.
 	Hold HoldFunc
+	// NetwatchOK reports whether the network and power watch runs (the
+	// daemon's netwatch start returned without error); nil: it does.
+	NetwatchOK func() bool
 	// OnChange is told every new View (the daemon publishes the SSE event;
 	// the API coalesces it). Called with the manager's lock held: it must
 	// not block or call back.
@@ -1984,6 +1987,9 @@ func (m *Manager) view() View {
 	}
 	if m.adoptPending {
 		v.Warnings = append(v.Warnings, warningAdoptPending)
+	}
+	if m.d.NetwatchOK != nil && !m.d.NetwatchOK() {
+		v.Warnings = append(v.Warnings, warningNetwatch)
 	}
 	if runtime.GOOS == "windows" && m.d.Own().WebViewDataDir == "" {
 		v.Warnings = append(v.Warnings, warningWebViewUnknown)

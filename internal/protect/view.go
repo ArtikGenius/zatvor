@@ -33,6 +33,10 @@ const (
 	// match our own web view (K1); freezing is not stopped by it. The daemon
 	// always derives the folder, so this shows only if that ever fails.
 	warningWebViewUnknown = "own_unknown"
+	// netwatch_unavailable: the network and power watch did not start (or
+	// its start has not returned): sleep, wake and network changes are not
+	// seen, so only the regular check cadence notices them (final review I6).
+	warningNetwatch = "netwatch_unavailable"
 )
 
 // View is the protection state for the API and the UI.

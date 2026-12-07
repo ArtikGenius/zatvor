@@ -182,7 +182,7 @@ func TestPidReuseBreaksParentLink(t *testing.T) {
 		pr(10, 1, 5, `C:\node\node.exe`, `node @anthropic-ai/claude-code`),
 		pr(11, 10, 6, `C:\a\child.exe`, ``),
 		pr(12, 10, 2, `C:\a\older-than-parent.exe`, ``), // PPID names a process created after it
-		pr(13, 10, 5, `C:\a\same-time.exe`, ``), // same tick: a child (I5)
+		pr(13, 10, 5, `C:\a\same-time.exe`, ``),         // same tick: a child (I5)
 	}
 	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "@anthropic-ai/claude-code"})}, nil, Own{})
 	if _, all := pids(got["g"]); !eq(all, []int{10, 11, 13}) {

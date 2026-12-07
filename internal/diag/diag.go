@@ -84,7 +84,10 @@ type Sources struct {
 	// the last HistoryEvents events with every IPv4 and IPv6 address in
 	// any string field replaced by ***.
 	History []history.Event
-	Now     time.Time // the files' time in the zip
+	// Netwatch is the state of the network and power watch ("running",
+	// "pending", "unavailable", ...); in state.json next to the engine state.
+	Netwatch string
+	Now      time.Time // the files' time in the zip
 }
 
 // Bundle writes the zip of src to w. Before that:
@@ -133,6 +136,10 @@ func render(src Sources) (map[string][]byte, error) {
 			*ip = "***"
 		}
 	}
+	state := struct {
+		engine.State
+		Netwatch string `json:"netwatch,omitempty"`
+	}{st, src.Netwatch}
 	files := map[string][]byte{
 		"journal.jsonl": redactJournal(src.Journal),
 		"zatvord.log":   tail(src.DaemonLog, LogLines),
@@ -142,7 +149,7 @@ func render(src Sources) (map[string][]byte, error) {
 	for name, v := range map[string]any{
 		"versions.json": src.Versions,
 		"settings.json": src.Settings,
-		"state.json":    st,
+		"state.json":    state,
 		"subscriptions.json": struct {
 			Subscriptions []host `json:"subscriptions"`
 		}{hosts},

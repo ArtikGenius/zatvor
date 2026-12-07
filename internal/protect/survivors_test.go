@@ -2,6 +2,8 @@ package protect
 
 import (
 	"net/netip"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,5 +164,21 @@ func TestDisableEndsPause(t *testing.T) {
 	}
 	if s := h.group("claude").State; s == fsm.StatePaused {
 		t.Fatal("group still paused")
+	}
+}
+
+// I6: a netwatch that did not start is a warning of the view.
+func TestNetwatchUnavailableWarned(t *testing.T) {
+	var up atomic.Bool
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), func(_ *harness, d *Deps) {
+		d.NetwatchOK = up.Load
+	})
+	h.start()
+	if w := h.m.View().Warnings; !slices.Contains(w, "netwatch_unavailable") {
+		t.Fatalf("warnings %v, want netwatch_unavailable", w)
+	}
+	up.Store(true)
+	if w := h.m.View().Warnings; slices.Contains(w, "netwatch_unavailable") {
+		t.Fatalf("warnings %v after netwatch started", w)
 	}
 }

@@ -323,3 +323,12 @@ func TestDiagMasksHistoryIPs(t *testing.T) {
 		}
 	}
 }
+
+// Final review I6: the state of the network and power watch is in
+// state.json, next to the engine's fields.
+func TestDiagNetwatchState(t *testing.T) {
+	_, files := unzip(t, bundle(t, diag.Sources{Netwatch: "pending"}))
+	if !bytes.Contains(files["state.json"], []byte(`"netwatch": "pending"`)) || !bytes.Contains(files["state.json"], []byte(`"phase"`)) {
+		t.Errorf("state.json:\n%s", files["state.json"])
+	}
+}

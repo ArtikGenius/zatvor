@@ -178,6 +178,7 @@
   "protect.warning.giveup": "The previous run quit and left apps paused",
   "protect.warning.adopt_pending": "The process list could not be read: what the previous run paused stays paused",
   "protect.warning.own_unknown": "Zatvor's own window folder is unknown: a user rule could match its window",
+  "protect.warning.netwatch_unavailable": "Network and sleep watching did not start: Zatvor notices a network change or wake-up only at its regular check",
   "protect.warning.freeze_failed": "The apps could not be paused",
   "notice.blink": "The tunnel blinked and came back",
   "notice.paused": "Apps paused: the tunnel dropped",

@@ -62,19 +62,21 @@ type backend struct {
 	hist         *history.Log     // nil when it could not be opened (every method then does nothing)
 	prot         *protect.Manager // nil when protection is unavailable (the freeze journal cannot be read)
 	notifier     history.Notifier
-	onShow       func()
-	onQuit       func() // asks Run to shut down
-	xrayPath     string // the Xray binary of the latency tests
-	geoDir       string // the asset directory of the latency tests
-	latency      func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
-	latBusy      atomic.Bool // a latency test is running
-	xrayVerOnce  sync.Once
-	xrayVer      string // read on the first Info call; empty when unknown
-	clock        xrayrun.Clock
-	putState     func(path, v string) error // writeState; tests inject failures
-	version      string                     // zatvord's version, for the diagnostics
-	journal      *journal.Journal           // the mode's journal, for the diagnostics
-	logPath      string                     // the daemon log, for the diagnostics
+	// netwatch is the state of the network and power watch (diag).
+	netwatch    func() string
+	onShow      func()
+	onQuit      func() // asks Run to shut down
+	xrayPath    string // the Xray binary of the latency tests
+	geoDir      string // the asset directory of the latency tests
+	latency     func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
+	latBusy     atomic.Bool // a latency test is running
+	xrayVerOnce sync.Once
+	xrayVer     string // read on the first Info call; empty when unknown
+	clock       xrayrun.Clock
+	putState    func(path, v string) error // writeState; tests inject failures
+	version     string                     // zatvord's version, for the diagnostics
+	journal     *journal.Journal           // the mode's journal, for the diagnostics
+	logPath     string                     // the daemon log, for the diagnostics
 
 	setMu sync.Mutex // guards st and the settings file
 	st    settings.Settings
@@ -110,7 +112,7 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 		clock: d.opts.Clock, putState: put,
 		logf: d.logf, settingsPath: settingsPath, stateFile: stateFile, dev: sys.dev,
 		version: d.opts.Version, journal: sys.journal, logPath: filepath.Join(d.opts.Dirs.Logs, LogFile), store: gs,
-		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st,
+		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st, netwatch: d.netwatchState,
 		xrayPath: d.opts.XrayPath, geoDir: d.opts.BundledGeo, latency: latency,
 		rnd: mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:])))),
 		ops: ops, stopOps: stop,
@@ -561,8 +563,16 @@ func (b *backend) Diag(ctx context.Context, w io.Writer) error {
 		State:         b.eng.State(),
 		Subscriptions: subs,
 		History:       b.hist.Last(diag.HistoryEvents),
+		Netwatch:      b.netwatchState(),
 		Now:           b.clock.Now(),
 	})
+}
+
+func (b *backend) netwatchState() string {
+	if b.netwatch == nil {
+		return ""
+	}
+	return b.netwatch()
 }
 
 // readLog is the daemon log with its rotated part (R44) before it; a

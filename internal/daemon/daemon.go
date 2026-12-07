@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/api"
@@ -133,6 +134,8 @@ type hooks struct {
 	// procs replaces the mode's process control (systemtests: a
 	// testguard-checked live control).
 	procs sysapi.ProcessControl
+	// netwatchStart replaces netwatch.Start.
+	netwatchStart func(context.Context) (<-chan netwatch.Event, error)
 	// protect adjusts the protection manager's dependencies.
 	protect func(*protect.Deps)
 	// latency replaces xrayrun.Latency.
@@ -237,6 +240,9 @@ type daemon struct {
 	// anything reads it.
 	protNetEvents <-chan netwatch.Event
 	stopNetwatch  context.CancelFunc
+	// netwatch is the state of the network and power watch (netwatch*
+	// constants), shown in the protection view and the diag bundle.
+	netwatch atomic.Value
 	// stopProtection stops the protection manager and waits for it.
 	stopProtection func()
 }
@@ -320,7 +326,12 @@ func (d *daemon) run(ctx context.Context) error {
 	bridge := make(chan netwatch.Event, 8)
 	outs := netwatch.Fanout(bridge, 2)
 	ed.NetEvents, d.protNetEvents = outs[0], outs[1]
-	go d.pumpNetwatch(nwCtx, bridge)
+	start := netwatch.Start
+	if o.hooks.netwatchStart != nil {
+		start = o.hooks.netwatchStart
+	}
+	d.netwatch.Store(netwatchStarting)
+	go d.pumpNetwatch(nwCtx, bridge, start)
 	if o.hooks.engine != nil {
 		o.hooks.engine(&ed)
 	}
@@ -439,6 +450,7 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 		GiveUpPath: GiveUpMarker(o.Dirs, o.Mode),
 		ExitsPath:  filepath.Join(o.Dirs.Data, protect.ExitsFile),
 		RunsPath:   RunsFileFor(o.Dirs, o.Mode),
+		NetwatchOK: func() bool { return d.netwatchState() != netwatchPending && d.netwatchState() != netwatchUnavailable },
 		OnChange:   func(v protect.View) { b.fan.publish(api.ProtectionEvent(v)) },
 		Logf:       d.logf,
 	}
@@ -507,16 +519,65 @@ func webViewDataDir(env func(string) string) string {
 	return strings.TrimRight(base, `\/`) + `\dev.zatvor.ui\EBWebView`
 }
 
-// pumpNetwatch starts netwatch and copies its events to out, which it closes
-// when ctx ends. A failed Start is logged and leaves out silent.
-func (d *daemon) pumpNetwatch(ctx context.Context, out chan<- netwatch.Event) {
+// The states of the network and power watch.
+const (
+	netwatchStarting    = "starting"    // Start has not returned yet
+	netwatchPending     = "pending"     // Start has not returned after netwatchPendingAfter
+	netwatchRunning     = "running"     // events flow
+	netwatchUnavailable = "unavailable" // Start failed
+)
+
+// netwatchPendingAfter is how long Start may take before the daemon says
+// so in its log, the protection view and the diag bundle: until it returns
+// sleep, wake and network changes are not seen (final review I6).
+const netwatchPendingAfter = 5 * time.Second
+
+func (d *daemon) netwatchState() string {
+	s, _ := d.netwatch.Load().(string)
+	return s
+}
+
+// pumpNetwatch starts netwatch through start and copies its events to out,
+// which it closes when ctx ends. Start runs in a goroutine of its own: one
+// that has not returned after netwatchPendingAfter is logged and shown,
+// and the pump keeps waiting for it. A failed Start is logged and leaves
+// out silent.
+func (d *daemon) pumpNetwatch(ctx context.Context, out chan<- netwatch.Event, start func(context.Context) (<-chan netwatch.Event, error)) {
 	defer close(out)
-	evs, err := netwatch.Start(ctx)
-	if err != nil {
-		d.logf("netwatch: unavailable (%v)", err)
+	type started struct {
+		evs <-chan netwatch.Event
+		err error
+	}
+	done := make(chan started, 1)
+	go func() {
+		evs, err := start(ctx)
+		done <- started{evs, err}
+	}()
+	var st started
+	select {
+	case st = <-done:
+	case <-d.opts.Clock.After(netwatchPendingAfter):
+		d.netwatch.Store(netwatchPending)
+		d.logf("netwatch: start pending after %s: sleep, wake and network changes are not seen until it returns", netwatchPendingAfter)
+		select {
+		case st = <-done:
+			if st.err == nil {
+				d.logf("netwatch: started late")
+			}
+		case <-ctx.Done():
+			return
+		}
+	case <-ctx.Done():
+		return
+	}
+	if st.err != nil {
+		d.netwatch.Store(netwatchUnavailable)
+		d.logf("netwatch: unavailable (%v)", st.err)
 		<-ctx.Done()
 		return
 	}
+	d.netwatch.Store(netwatchRunning)
+	evs := st.evs
 	for {
 		select {
 		case ev, ok := <-evs:
