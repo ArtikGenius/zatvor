@@ -21,6 +21,8 @@ Rules of the automaton:
 - A verdict is `ok`, `bad` or `unknown` (K13). Unknown never becomes ok; a second unknown in a row freezes, a single unknown in an ok group is re-probed on the trouble cadence at once. A verdict of an older network generation is dropped (K14). After sleep, wake, a network change, a restart or a settings change nothing resumes without a probe of the current generation (K11).
 - Starting with a verdict that is at most two minutes old (the route-check cadence) a running idle group may go straight to ok; otherwise it is `checking` and a probe is requested.
 - A process that starts while its group is frozen or closed is frozen within one scan (K6).
+- A frozen process stays a member of its group while it lives, also when the process its rule matched (its root) is gone: a child whose root the user ended while the group was frozen is no longer matched, yet it is never resumed by "the apps are gone", only by a fresh ok verdict, and the close timer closes it otherwise (final review I1). The processes of an app the user removes from the group are not held this way.
+- A child created in the same tick of the coarse Windows creation clock as its parent is the parent's child (final review I5).
 
 ### Probes and verdicts
 
@@ -29,7 +31,9 @@ Rules of the automaton:
 - IPv4 and IPv6 are judged separately (K16). Ruling T9-2 and T9-5: IPv6 "none" (no route) is ignored; on a proxied path (a system or environment proxy that resolves to a proxy), IPv6 with no answers while IPv4 on the same path is ok counts as "none", because the app's IPv6 goes through the same proxy and no IPv6 egress exists to leak; IPv6 "unknown" counts for the verdict (never ok) on a Direct path and whenever IPv4 on the path is not ok.
 - Offline is declared only after one retry 2 s later (K18). Every probe uses a new HTTP client without keep-alive and carries the network generation.
 - Route check (K27): `GET https://<service>/cdn-cgi/trace` for the services of the running catalog apps (`claude.ai`, `api.anthropic.com`, `chatgpt.com`, `api.openai.com`); `ip=` and `loc=` are read; a 404 or missing fields give unknown, never bad.
-- Each app is probed through the path it uses (K28): the system proxy as WinHTTP resolves it (auto-detect and PAC included, re-read on every probe), for environment-proxy apps the `env.HTTPS_PROXY` of `~/.claude/settings.json` (Claude Code) or `HTTPS_PROXY` of the user environment, else direct. Files and the registry are only read.
+- Evidence is per app and only from the apps of a group that have running processes (spec §7: route checks for the services of running protected apps only; final review C1): an installed app that does not run adds no probe path and no route trace. An app that starts in a running group is probed at once. Only a `zatvor run --group` check of a group with nothing running takes every app of the group.
+- Each app is probed through the path it uses (K28): the system proxy as WinHTTP resolves it (auto-detect and PAC included, re-read on every probe), for environment-proxy apps the `env.HTTPS_PROXY` of `~/.claude/settings.json` (Claude Code) or `HTTPS_PROXY` of the user environment, else, in protection-only mode, direct; in our tunnel mode such an app without a proxy of its own goes through the dev-tools inbound (`http://127.0.0.1:<dev-tools port>`, which Zatvor's shell blocks and wrappers hand to these tools), or the system path when that port is not known. Files and the registry are only read.
+- In our tunnel mode, while the tunnel is not connected, no probe runs at all: every verdict is bad without one, and a probe would only show the home address to the IP services and the protected services (final review I4). Groups that need a verdict then get bad at once. A closed group with nothing running is not probed until one of its apps runs again; that start is frozen until its probe is ok.
 
 ### Cadences
 
@@ -37,13 +41,13 @@ Rules of the automaton:
 |---|---|
 | Process scan | every 250 ms while any group is not ok; every 2 s while all are ok; at once on an engine event |
 | Tunnel check (our tunnel modes) | on connect and recovery, every 60 s while connected, at once after a network change or wake |
-| IP check of protected groups | every 60 s in tunnel mode and every 5 s in protection-only mode, only while a protected app runs |
-| Route check (service hosts) | every 2 min and at once on connect, a routing or profile change, a network change and wake |
+| IP check of protected groups | every 60 s in tunnel mode and every 5 s in protection-only mode, only while a protected app runs, only for the paths of running apps, and never in tunnel mode while the tunnel is down |
+| Route check (service hosts) | every 2 min and at once on connect, a routing or profile change, a network change, wake and the start of an app in a running group; only for running apps, never in tunnel mode while the tunnel is down |
 | Trouble (any group not ok) | probes every 2 s for the first minute, then every 10 s (K24); a failed or unknown probe is repeated on this cadence, never back to back and never deferred to the 2 min timer (ruling T9-3) |
 | DNS `whoami.akamai.net` | one A query at most every 10 min and on a network change, never TXT (K23) |
 | Gateway-MAC and TCP-table reads | gateway on network events; TCP table for the bypass view every 5 s |
 
-An engine event (tunnel up, down, degraded) triggers a scan immediately, so a tunnel loss needs no polling (spec §7, commit e28aa37). Per group at most one probe round of any kind is in flight; every round carries a start sequence and a result older than the last applied one is dropped (rulings T11-11, T11-12).
+An engine event (tunnel up, down, degraded) triggers a scan immediately, so a tunnel loss needs no polling (spec §7, commit e28aa37). The network and power watch (netwatch) starts asynchronously; if its start has not returned after 5 s, the daemon logs it, the protection view carries the warning `netwatch_unavailable` and the diag bundle's `state.json` names its state (final review I6): until it runs, only the cadences above notice sleep, wake and network changes. Per group at most one probe round of any kind is in flight; every round carries a start sequence and a result older than the last applied one is dropped (rulings T11-11, T11-12).
 
 ### Close policy
 
@@ -57,9 +61,9 @@ An engine event (tunnel up, down, degraded) triggers a scan immediately, so a tu
 ### Decisions of the plan (stage 2)
 
 - **D1 Own processes** are identified by install directory and our WebView2 `--user-data-dir`, so no start-up race exists before the UI registers ([0016](0016-process-identity.md)).
-- **D2 "Пауза"** (Artur's choice): protection off for 15 or 60 minutes after a warning and a confirmation. Frozen apps are resumed; nothing is frozen or closed while paused; the popup and tray show the time left; "Включить защиту" ends it early. When it ends every group with running apps goes to `checking` and needs a fresh probe; an app running then is frozen only on a bad verdict. The pause is in memory only, a daemon restart ends it and protection comes back on (ruling P5). Turning protection off for good is a panel switch with its own confirmation.
+- **D2 "Пауза"** (Artur's choice): protection off for 15 or 60 minutes after a warning and a confirmation. Frozen apps are resumed; nothing is frozen or closed while paused; the popup and tray show the time left; "Включить защиту" ends it early. When it ends every group with running apps goes to `checking` and needs a fresh probe; an app running then is frozen only on a bad verdict. The pause is in memory only, a daemon restart ends it and protection comes back on (ruling P5); turning protection off ends it too (final review M1). Turning protection off for good is a panel switch with its own confirmation.
 - **D3** The 60 s close timer runs in every frozen state (above).
-- **D4 Proxy-ignoring apps** (spec §7.8) are found in the TCP table: in system-proxy mode a protected process with an established connection to a non-loopback address bypasses the proxy and is shown "не защищён: идёт мимо прокси". A frozen group shows frozen first and bypass as a second flag (ruling T9-4).
+- **D4 Proxy-ignoring apps** (spec §7.8) are found in the TCP table: in system-proxy mode a protected process with an established connection to an address the proxy would carry bypasses the proxy and is shown "не защищён: идёт мимо прокси". Addresses our system proxy's bypass list sends direct by design are not a leak: loopback, private (10/8, 172.16/12, 192.168/16, IPv6 unique-local) and link-local (final review I3). Groups that are paused or off are not checked (M4), and the flag belongs to the process (PID and creation time), not to a PID (M5). A frozen group shows frozen first and bypass as a second flag (ruling T9-4).
 - **D5 DNS** (spec §7.2): a freeze comes only from the config analysis (the protected services' domains resolve outside the proxy path; reason `dns_config`, re-run on every config change). The runtime `whoami.akamai.net` check is a warning only (K26).
 - **D6 Volume probe**: after every connect and recovery the engine downloads 128 KiB through the tunnel from `https://speed.cloudflare.com/__down?bytes=131072` within 15 s; failure means not connected (error code `tunnel_check_volume`). Stage 1 found an XHTTP server that passed a tiny check and then hung.
 - **D7 Failover** (R3.7) goes only to profiles on the user's fallback list, in order, only when that profile's last confirmed exit country is allowed by every group with protected apps running (the last country per profile is kept in `exits.json`, ruling P3), only after 30 s in degraded with a failed recovery, and is off by default.
