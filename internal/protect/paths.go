@@ -28,11 +28,12 @@ type PathSpec struct {
 
 // appPath is the path of one app. A catalog app says its own ("system" or
 // "env"); a user's own app follows the system proxy, which is what a
-// Windows app without proxy options of its own does.
-func appPath(ref settings.AppRef, cat map[string]catalog.App, home string, env func(string) string) PathSpec {
+// Windows app without proxy options of its own does. fallback is the path
+// of an env app that names no proxy of its own (envPath).
+func appPath(ref settings.AppRef, cat map[string]catalog.App, home string, env func(string) string, fallback PathSpec) PathSpec {
 	if ref.Catalog != "" {
 		if a, ok := cat[ref.Catalog]; ok && a.Proxy == "env" {
-			return envPath(a.ID, home, env)
+			return envPath(a.ID, home, env, fallback)
 		}
 	}
 	return PathSpec{Kind: PathSystem}
@@ -40,9 +41,13 @@ func appPath(ref settings.AppRef, cat map[string]catalog.App, home string, env f
 
 // envPath is the proxy an "env" app uses (K28): for Claude Code the
 // env.HTTPS_PROXY of ~/.claude/settings.json, else HTTPS_PROXY of the
-// user's environment, else none. The file is only read, on every call, so
-// a change the user makes shows at the next probe.
-func envPath(appID, home string, env func(string) string) PathSpec {
+// user's environment, else fallback: in protection-only mode direct (no
+// proxy at all); in our tunnel mode the dev-tools inbound, which the shell
+// blocks and wrappers of Zatvor hand to these tools, or the system path
+// when its port is not known (final review C1; spec §7.3 "the same inbound
+// and routing the app itself uses"). The file is only read, on every call,
+// so a change the user makes shows at the next probe.
+func envPath(appID, home string, env func(string) string, fallback PathSpec) PathSpec {
 	if appID == "claude-code" && home != "" {
 		if u := claudeSettingsProxy(filepath.Join(home, ".claude", "settings.json")); u != "" {
 			return PathSpec{Kind: PathEnv, URL: u}
@@ -55,7 +60,7 @@ func envPath(appID, home string, env func(string) string) PathSpec {
 			}
 		}
 	}
-	return PathSpec{Kind: PathDirect}
+	return fallback
 }
 
 // claudeSettingsProxy reads env.HTTPS_PROXY (or https_proxy) of Claude

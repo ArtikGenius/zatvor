@@ -110,6 +110,13 @@ type group struct {
 	running  bool
 	procs    []ptable.Proc   // of the last scan
 	appProcs [][]ptable.Proc // per app of cfg.Apps
+	// appOf is the app (index into cfg.Apps) each process of the group was
+	// last matched under: a frozen survivor whose root is gone stays shown
+	// and judged under its app (final review I1).
+	appOf map[sysapi.ProcID]int
+	// dropped are frozen processes of an app the user removed from the
+	// group: never kept as survivors (removing an app never holds it).
+	dropped  map[sysapi.ProcID]bool
 	elevated map[sysapi.ProcID]bool
 	// closed are the journaled processes of the last close: still listed
 	// while they exit, never acted on again. Any other process seen while
@@ -224,8 +231,10 @@ type Manager struct {
 	cfgCheck CheckView
 
 	lastProcs []ptable.Proc
-	bypass    map[int]bool
-	sysProxy  string
+	// bypass are the processes of the last TCP-table read that went around
+	// the proxy, by ProcID: a reused PID never inherits the flag (M5).
+	bypass   map[sysapi.ProcID]bool
+	sysProxy string
 	// checkSeq is the seq of the newest round each part of the checks
 	// comes from: a round that started earlier never overwrites it (T11-12).
 	checkSeq struct{ ip, route, dns, env uint64 }
@@ -329,7 +338,8 @@ func (m *Manager) closeAfter() time.Duration { return time.Duration(m.p.CloseAft
 // newGroup makes the automaton of a group and brings it to the current
 // global situation (disabled, trusted, paused, tunnel down).
 func (m *Manager) newGroup(gc settings.Group, now time.Time) *group {
-	g := &group{cfg: gc, fsm: fsm.New(m.closeAfter(), m.p.KeepFrozen), elevated: map[sysapi.ProcID]bool{}}
+	g := &group{cfg: gc, fsm: fsm.New(m.closeAfter(), m.p.KeepFrozen), elevated: map[sysapi.ProcID]bool{},
+		appOf: map[sysapi.ProcID]int{}, dropped: map[sysapi.ProcID]bool{}}
 	if !m.p.Enabled {
 		g.fsm.Step(fsm.Input{Kind: fsm.Disable, At: now})
 	}
@@ -411,7 +421,7 @@ func (m *Manager) nextWake(now time.Time) time.Time {
 	ts := []time.Time{m.nextScan}
 	// A group whose round is in flight wakes the loop when the result
 	// arrives, not before (T11-11, T11-12).
-	if m.inflight == 0 && slices.ContainsFunc(m.probeNeed(), notInFlight) {
+	if m.inflight == 0 && !m.tunnelDown() && slices.ContainsFunc(m.probeNeed(), notInFlight) {
 		ts = append(ts, m.nextProbe)
 	}
 	for id := range m.wantGroups {
@@ -589,7 +599,22 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 		rest = slices.DeleteFunc(slices.Clone(procs), func(p ptable.Proc) bool { return claimed[p.ID.PID] })
 	}
 	trees := match.Match(rest, exp, m.d.Catalog, own)
+	members := map[sysapi.ProcID]bool{} // every process some group's rule or run holds
+	for _, ts := range trees {
+		for _, t := range ts {
+			for _, p := range t.All {
+				members[p.ID] = true
+			}
+		}
+	}
+	for _, tree := range runTrees {
+		for _, p := range tree {
+			members[p.ID] = true
+		}
+	}
+	frozen := m.d.Freezer.Frozen()
 	for gi, g := range m.groups {
+		wasLive := g.liveApps()
 		g.appProcs = make([][]ptable.Proc, len(g.cfg.Apps))
 		g.procs = nil
 		if g.run != nil {
@@ -604,6 +629,14 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 				g.appProcs[ai] = append(g.appProcs[ai], t.All...)
 			}
 			g.procs = append(g.procs, g.appProcs[ai]...)
+		}
+		g.addSurvivors(procs, frozen[g.cfg.ID], members)
+		if g.running && slices.ContainsFunc(g.liveApps(), func(ai int) bool { return !slices.Contains(wasLive, ai) }) {
+			// An app of a running group started: its path and services were
+			// no evidence while it did not run (C1), so look at once.
+			if st := g.fsm.View().State; st == fsm.StateOK || st == fsm.StateChecking || st == fsm.StateSuspect {
+				m.wantProbe = true
+			}
 		}
 		for id := range g.elevated {
 			if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id }) {
@@ -656,6 +689,79 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 }
 
 func appKey(gi, ai int) string { return strconv.Itoa(gi) + "\x00" + strconv.Itoa(ai) }
+
+// liveApps are the indexes of g's apps that have processes.
+func (g *group) liveApps() []int {
+	var out []int
+	for ai, ps := range g.appProcs {
+		if len(ps) > 0 {
+			out = append(out, ai)
+		}
+	}
+	return out
+}
+
+// addSurvivors keeps g's frozen processes in g while they live, also when
+// no rule matches them any more: a child whose matched root the user ended
+// while the group was frozen (match finds descendants only through a live
+// root). They stay frozen members, so the group is not "gone" and nothing
+// resumes them without a fresh ok verdict; the close timer closes them
+// otherwise (final review I1, Global Constraint "resume only after a fresh
+// positive check"). Each stays under the app it was last matched under.
+// Only processes verified alive (same PID and creation time) count, and
+// never one that another group or run holds now.
+func (g *group) addSurvivors(procs []ptable.Proc, journaled []sysapi.ProcID, members map[sysapi.ProcID]bool) {
+	for ai, ps := range g.appProcs {
+		for _, p := range ps {
+			g.appOf[p.ID] = ai
+		}
+	}
+	for id := range g.dropped {
+		if !slices.Contains(journaled, id) {
+			delete(g.dropped, id)
+		}
+	}
+	for _, id := range journaled {
+		if id.Created.IsZero() || members[id] || g.dropped[id] || slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return sameID(p.ID, id) }) {
+			continue
+		}
+		i := slices.IndexFunc(procs, func(p ptable.Proc) bool { return sameID(p.ID, id) })
+		if i < 0 {
+			continue
+		}
+		ai := g.appOf[id]
+		if ai >= len(g.appProcs) {
+			ai = 0
+		}
+		if len(g.appProcs) == 0 {
+			g.appProcs = make([][]ptable.Proc, 1)
+		}
+		g.appProcs[ai] = append(g.appProcs[ai], procs[i])
+		g.procs = append(g.procs, procs[i])
+	}
+	for id := range g.appOf {
+		if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id }) {
+			delete(g.appOf, id)
+		}
+	}
+}
+
+// remapApps moves appOf to a new app list. The processes of an app that is
+// no longer in the group are dropped: they are not kept as survivors.
+func (g *group) remapApps(apps []settings.AppRef) {
+	for id, ai := range g.appOf {
+		j := -1
+		if ai < len(g.cfg.Apps) {
+			j = slices.Index(apps, g.cfg.Apps[ai])
+		}
+		if j < 0 {
+			delete(g.appOf, id)
+			g.dropped[id] = true
+			continue
+		}
+		g.appOf[id] = j
+	}
+}
 
 func sameID(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equal(b.Created) }
 
@@ -951,13 +1057,22 @@ func (m *Manager) systemProxyMode() bool {
 	return m.p.Mode == settings.ModeTunnel || isLoopbackProxy(m.sysProxy)
 }
 
+// checkBypass reads which protected processes went around the proxy. A
+// group whose protection is off or paused is not checked: the user chose
+// to let it run unchecked, so it is no leak either (M4).
 func (m *Manager) checkBypass(now time.Time) {
 	m.bypass = nil
 	if !m.p.Enabled || !m.systemProxyMode() {
 		return
 	}
 	var pids []int
+	var watched []*group
 	for _, g := range m.groups {
+		if st := g.fsm.View().State; st == fsm.StateOff || st == fsm.StatePaused {
+			g.leaking = false
+			continue
+		}
+		watched = append(watched, g)
 		for _, p := range g.procs {
 			pids = append(pids, p.ID.PID)
 		}
@@ -965,9 +1080,17 @@ func (m *Manager) checkBypass(now time.Time) {
 	if len(pids) == 0 {
 		return
 	}
-	m.bypass = m.d.Bypass(pids)
-	for _, g := range m.groups {
-		leak := slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return m.bypass[p.ID.PID] })
+	byPID := m.d.Bypass(pids)
+	m.bypass = map[sysapi.ProcID]bool{}
+	for _, g := range watched {
+		for _, p := range g.procs {
+			if byPID[p.ID.PID] {
+				m.bypass[p.ID] = true
+			}
+		}
+	}
+	for _, g := range watched {
+		leak := slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return m.bypass[p.ID] })
 		if leak && !g.leaking {
 			m.d.Record(history.Event{At: now, Kind: history.KindLeak, Group: g.name(), Apps: g.runningNames(m.cat), Reason: "bypass"})
 		}
@@ -1099,16 +1222,55 @@ func (m *Manager) resume(g *group, id string, now time.Time) {
 // ---- probes ----
 
 // probeNeed are the groups that need evidence: running and not off or
-// paused, or closed (a positive verdict lets their next start run).
+// paused. A closed group needs none while nothing of it runs: its next
+// start is frozen until a probe of that run is ok (final review I4: no
+// probes for apps that do not run).
 func (m *Manager) probeNeed() []*group {
 	var out []*group
 	for _, g := range m.groups {
 		switch g.fsm.View().State {
-		case fsm.StateChecking, fsm.StateOK, fsm.StateSuspect, fsm.StateClosed:
+		case fsm.StateChecking, fsm.StateOK, fsm.StateSuspect:
 			out = append(out, g)
+		case fsm.StateClosed:
+			if g.running {
+				out = append(out, g)
+			}
 		}
 	}
 	return out
+}
+
+// tunnelDown: our tunnel mode without a connected tunnel. Every verdict is
+// bad then (verdict), so no probe runs at all: it would only show the home
+// address to the IP services and to the protected services' edge (final
+// review I4; README "What Zatvor sends").
+func (m *Manager) tunnelDown() bool {
+	return m.p.Mode == settings.ModeTunnel && m.eng.Phase != engine.Connected
+}
+
+// badWithoutProbe gives every group that needs evidence, and every group a
+// request waits for, the bad verdict of its current generation without a
+// probe while our tunnel is down (a group that started after a network
+// change has no verdict yet and must not stay unfrozen in checking).
+func (m *Manager) badWithoutProbe(now time.Time) {
+	need := m.probeNeed()
+	for id := range m.wantGroups {
+		delete(m.wantGroups, id)
+		if g := m.find(id); g != nil && !slices.Contains(need, g) {
+			if st := g.fsm.View().State; st != fsm.StateOff && st != fsm.StatePaused {
+				need = append(need, g)
+			}
+		}
+	}
+	for _, g := range need {
+		gen := g.fsm.View().Gen
+		if g.currentVerdict() == rules.Bad {
+			continue
+		}
+		g.verdict, g.verdictGen = rules.Bad, gen
+		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: rules.Bad}), now)
+	}
+	m.wantProbe = false
 }
 
 func (m *Manager) maybeProbe(now time.Time) {
@@ -1123,6 +1285,10 @@ func (m *Manager) maybeProbe(now time.Time) {
 		m.nextProbe = earliest(now.Add(troubleFast), m.nextProbe)
 	case !trouble:
 		m.troubleSince = time.Time{}
+	}
+	if m.tunnelDown() {
+		m.badWithoutProbe(now)
+		return
 	}
 	if m.ctx == nil {
 		return
@@ -1184,10 +1350,46 @@ func scopedGap(g *group, now time.Time) time.Duration {
 	return troubleSlow
 }
 
-func (m *Manager) groupPaths(g *group) []PathSpec {
+// evidenceApps are the indexes of g's apps whose paths and services are
+// evidence: the ones with running processes (spec §7: route checks for
+// the services of running protected apps only; final review C1). A round
+// of its own for a group with nothing running (a "zatvor run --group"
+// check) takes every app: the command will run under the group's rule.
+func (g *group) evidenceApps(scoped bool) []int {
+	var out []int
+	for ai := range g.cfg.Apps {
+		if ai < len(g.appProcs) && len(g.appProcs[ai]) > 0 {
+			out = append(out, ai)
+		}
+	}
+	if len(out) == 0 && scoped {
+		for ai := range g.cfg.Apps {
+			out = append(out, ai)
+		}
+	}
+	return out
+}
+
+// appPath is the path of one app in the current mode: an env app without
+// a proxy of its own goes direct in protection-only mode and through the
+// dev-tools inbound in our tunnel mode (envPath).
+func (m *Manager) appPath(ref settings.AppRef) PathSpec {
+	fallback := PathSpec{Kind: PathDirect}
+	if m.p.Mode == settings.ModeTunnel {
+		fallback = PathSpec{Kind: PathSystem}
+		if port := m.eng.Ports.DevTools; port > 0 {
+			fallback = PathSpec{Kind: PathEnv, URL: "http://127.0.0.1:" + strconv.Itoa(port)}
+		}
+	}
+	return appPath(ref, m.cat, m.d.Home, m.d.UserEnv, fallback)
+}
+
+// groupPaths are the probe paths of g's apps (indexes into cfg.Apps); a
+// group without apps is judged on the system path.
+func (m *Manager) groupPaths(g *group, apps []int) []PathSpec {
 	var out []PathSpec
-	for _, ref := range g.cfg.Apps {
-		p := appPath(ref, m.cat, m.d.Home, m.d.UserEnv)
+	for _, ai := range apps {
+		p := m.appPath(g.cfg.Apps[ai])
 		if !slices.Contains(out, p) {
 			out = append(out, p)
 		}
@@ -1204,19 +1406,20 @@ func (m *Manager) startRound(now time.Time, need []*group, scoped bool) {
 	for _, g := range need {
 		gen := g.fsm.View().Gen
 		r.gens[g.cfg.ID] = gen
-		paths := m.groupPaths(g)
+		apps := g.evidenceApps(scoped)
+		paths := m.groupPaths(g, apps)
 		r.groupPaths[g.cfg.ID] = paths
 		for _, p := range paths {
 			if !slices.Contains(r.paths, p) {
 				r.paths = append(r.paths, p)
 			}
 		}
-		for ai, ref := range g.cfg.Apps {
-			app, ok := m.cat[ref.Catalog]
+		for _, ai := range apps {
+			app, ok := m.cat[g.cfg.Apps[ai].Catalog]
 			if !ok {
 				continue
 			}
-			p := appPath(g.cfg.Apps[ai], m.cat, m.d.Home, m.d.UserEnv)
+			p := m.appPath(g.cfg.Apps[ai])
 			for _, host := range app.Services {
 				k := traceKey{p, host}
 				if !slices.Contains(r.groupTraces[g.cfg.ID], k) {
@@ -1638,6 +1841,11 @@ func (m *Manager) apply(np settings.Protection) {
 		}
 		byID[g.cfg.ID] = g
 	}
+	if old.Enabled && !m.p.Enabled {
+		// Off ends a pause: on again, the groups check afresh and the view
+		// must not still say "paused" (M1).
+		m.pausedUntil = time.Time{}
+	}
 	var next []*group
 	for _, gc := range m.p.Groups {
 		g, ok := byID[gc.ID]
@@ -1648,6 +1856,7 @@ func (m *Manager) apply(np settings.Protection) {
 		delete(byID, gc.ID)
 		g.fsm.Configure(m.closeAfter(), m.p.KeepFrozen)
 		if !reflect.DeepEqual(g.cfg.Apps, gc.Apps) || !reflect.DeepEqual(g.cfg.Rule, gc.Rule) {
+			g.remapApps(gc.Apps)
 			g.cfg = gc
 			// New rule or apps: no earlier verdict counts.
 			m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.NetChange, At: now}), now)
@@ -1822,7 +2031,7 @@ func (m *Manager) appStatus(g *group, st fsm.State, procs []ptable.Proc) string 
 }
 
 func (m *Manager) bypassing(procs []ptable.Proc) bool {
-	return slices.ContainsFunc(procs, func(p ptable.Proc) bool { return m.bypass[p.ID.PID] })
+	return slices.ContainsFunc(procs, func(p ptable.Proc) bool { return m.bypass[p.ID] })
 }
 
 func appID(ref settings.AppRef) string {

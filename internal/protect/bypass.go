@@ -21,7 +21,11 @@ type tcpConn struct {
 const tcpEstablished = 5
 
 // bypassing returns the pids of conns that have an established connection
-// to a non-loopback remote address, restricted to pids.
+// to an address the proxy would have carried, restricted to pids. The
+// addresses our system proxy's bypass list sends direct by design are
+// left out (sysproxy: <local>, 127.*, 10.*, 172.16-31.*, 192.168.*), with
+// link-local and IPv6 unique-local ones: a router page, a NAS or a LAN
+// peer is no leak past the VPN (final review I3).
 func bypassing(conns []tcpConn, pids []int) map[int]bool {
 	want := make(map[int]bool, len(pids))
 	for _, p := range pids {
@@ -32,12 +36,19 @@ func bypassing(conns []tcpConn, pids []int) map[int]bool {
 		if c.state != tcpEstablished || !want[c.pid] || !c.remote.IsValid() {
 			continue
 		}
-		if r := c.remote.Unmap(); r.IsLoopback() || r.IsUnspecified() {
+		if lan(c.remote.Unmap()) {
 			continue
 		}
 		out[c.pid] = true
 	}
 	return out
+}
+
+// lan: an address that never goes through the proxy: loopback,
+// unspecified, private (10/8, 172.16/12, 192.168/16, fc00::/7) or
+// link-local.
+func lan(a netip.Addr) bool {
+	return a.IsLoopback() || a.IsUnspecified() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast()
 }
 
 // parseTCP4 reads a MIB_TCPTABLE_OWNER_PID: a uint32 count, then rows of

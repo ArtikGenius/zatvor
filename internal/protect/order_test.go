@@ -20,15 +20,16 @@ func orderResult(m *Manager, scoped bool, seq uint64, a netip.Addr, tr probe.Sta
 	for _, id := range ids {
 		g := m.find(id)
 		r.gens[id] = g.fsm.View().Gen
-		paths := m.groupPaths(g)
+		paths := m.groupPaths(g, g.evidenceApps(scoped))
 		r.groupPaths[id] = paths
 		r.paths = append(r.paths, paths...)
 		for _, p := range paths {
 			res.ip[p] = ipPair{v4: probe.Result{Gen: seq, Status: probe.StatusOK, Answers: []rules.Answer{{Service: "a", Addr: a}, {Service: "b", Addr: a}, {Service: "c", Addr: a}}}, v6: probe.Result{Gen: seq, Status: probe.StatusNone}}
 		}
-		for _, ref := range g.cfg.Apps {
+		for _, ai := range g.evidenceApps(scoped) {
+			ref := g.cfg.Apps[ai]
 			for _, host := range m.cat[ref.Catalog].Services {
-				k := traceKey{appPath(ref, m.cat, m.d.Home, m.d.UserEnv), host}
+				k := traceKey{m.appPath(ref), host}
 				r.groupTraces[id] = append(r.groupTraces[id], k)
 				r.traces = append(r.traces, k)
 				res.tr[k] = probe.TraceResult{Gen: seq, Status: tr, IP: a, Loc: countryOf(a)}

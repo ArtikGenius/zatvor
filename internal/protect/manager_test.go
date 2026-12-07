@@ -326,10 +326,10 @@ func TestProtectionOnlyUsesClaudeSettingsProxy(t *testing.T) {
 			return "http://127.0.0.1:9"
 		}
 		return ""
-	}); p != (PathSpec{Kind: PathEnv, URL: "http://127.0.0.1:9"}) {
+	}, PathSpec{Kind: PathDirect}); p != (PathSpec{Kind: PathEnv, URL: "http://127.0.0.1:9"}) {
 		t.Fatalf("user env: %+v", p)
 	}
-	if p := envPath("codex", t.TempDir(), func(string) string { return "" }); p.Kind != PathDirect {
+	if p := envPath("codex", t.TempDir(), func(string) string { return "" }, PathSpec{Kind: PathDirect}); p.Kind != PathDirect {
 		t.Fatalf("nothing set: %+v", p)
 	}
 }
