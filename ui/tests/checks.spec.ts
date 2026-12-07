@@ -229,7 +229,9 @@ test("settings-protection: mode and failover are saved; failover is off by defau
   await panel(page, "guarded", "settings");
   const mode = page.getByRole("radiogroup", { name: ru["set.mode"] });
   await expect(mode.getByRole("radio", { name: "Туннель Zatvor" })).toBeChecked();
-  await mode.getByRole("radio", { name: "Только защита" }).check();
+  await mode.getByRole("radio", { name: "Только защита" }).click();
+  // Both groups allow only the Zatvor tunnel: the switch asks first (final review I7).
+  await page.locator("#mode-confirm").click();
   await expect.poll(async () => (await puts(page)).length).toBe(1);
   expect(((await puts(page))[0].body as { mode: string }).mode).toBe("protection-only");
 
@@ -241,6 +243,43 @@ test("settings-protection: mode and failover are saved; failover is off by defau
   await expect.poll(async () => (await puts(page)).length).toBe(3);
   const last = (await puts(page)).at(-1)!.body as { failover: { enabled: boolean; profiles: string[] } };
   expect(last.failover).toEqual({ enabled: true, profiles: ["p2"] });
+});
+
+test("settings-mode: switching to protection-only names the tunnel-only groups and saves only on confirm", async ({ page }) => {
+  await panel(page, "guarded", "settings");
+  const mode = page.getByRole("radiogroup", { name: ru["set.mode"] });
+  await mode.getByRole("radio", { name: "Только защита" }).click();
+  const dialog = page.locator("#mode-dialog");
+  await expect(dialog.locator("h2")).toHaveText("Переключить на «Только защита»?");
+  await expect(page.locator("#mode-warning")).toHaveText(
+    "В этом режиме туннеля Zatvor нет. Программы групп с правилом «только через туннель Zatvor» встанут на паузу и через 60 с закроются: Claude, Браузер для работы.",
+  );
+  await expect(page.locator("#mode-hint")).toHaveText(ru["set.mode.only.hint"]);
+  expect(await puts(page)).toHaveLength(0);
+  await page.locator("#mode-cancel").click();
+  await expect(dialog).toBeHidden();
+  await expect(mode.getByRole("radio", { name: "Туннель Zatvor" })).toBeChecked();
+  expect(await puts(page)).toHaveLength(0);
+  // "Указать страну" goes to the allowed addresses and saves nothing.
+  await mode.getByRole("radio", { name: "Только защита" }).click();
+  await page.locator("#mode-allowed").click();
+  await expect(page.locator(".shell main h1")).toHaveText(ru["nav.allowed"]);
+  expect(await puts(page)).toHaveLength(0);
+});
+
+test("settings-mode: without tunnel-only groups the switch saves at once", async ({ page }) => {
+  await page.goto("/panel.html?fake=guarded#settings");
+  const protection = {
+    enabled: true, mode: "tunnel", keepFrozen: false, closeAfterSec: 60, trusted: [], failover: { enabled: false, profiles: [] },
+    groups: [{ id: "g1", name: "Claude", apps: [{ catalog: "claude" }], rule: { tunnelOnly: false, countries: ["NL"], cidrs: [] } }],
+  };
+  await page.evaluate((p) => sessionStorage.setItem("zatvor.fake.settings", JSON.stringify({ protection: p })), protection);
+  await page.reload();
+  await page.locator(".shell main h1").waitFor();
+  await page.getByRole("radiogroup", { name: ru["set.mode"] }).getByRole("radio", { name: "Только защита" }).click();
+  await expect.poll(async () => (await puts(page)).length).toBe(1);
+  await expect(page.locator("#mode-dialog")).toBeHidden();
+  expect(((await puts(page))[0].body as { mode: string }).mode).toBe("protection-only");
 });
 
 test("settings-onquit: the default keeps the failure policy; 'resume' asks first and saves only on confirm", async ({ page }) => {

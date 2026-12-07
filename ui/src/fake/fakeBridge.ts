@@ -51,6 +51,9 @@ export const SCENARIOS = [
   "user-paused",
   "paused",
   "paused-kept",
+  // The same two in the safe (portable) build: nothing is really frozen.
+  "protected-safe",
+  "paused-safe",
   "protection-only",
   "elevated",
   "bypass",
@@ -417,8 +420,15 @@ function script(s: Scenario): Script {
     case "portable":
       return { state: connected(), devTools: false, traffic: true };
     case "protected":
+    case "protected-safe":
     case "pause-confirm":
-      return { state: connected(), devTools: false, traffic: true, protection: protectionView([group("g1", "Claude", CLAUDE_APPS())]), rules: [TUNNEL_RULE] };
+      return {
+        state: connected({ safe: s === "protected-safe" }),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", CLAUDE_APPS())]),
+        rules: [TUNNEL_RULE],
+      };
     case "user-paused":
       return {
         state: connected(),
@@ -428,6 +438,7 @@ function script(s: Scenario): Script {
         rules: [TUNNEL_RULE],
       };
     case "paused":
+    case "paused-safe":
     case "paused-kept": {
       const kept = s === "paused-kept";
       const g = group(
@@ -437,7 +448,7 @@ function script(s: Scenario): Script {
         { state: "suspect", since: iso(-18_000), closeAt: kept ? undefined : iso(42_000), reason: "tunnel_down", kept },
       );
       return {
-        state: base("degraded", { profile: "p1" }),
+        state: base("degraded", { profile: "p1", safe: s === "paused-safe" }),
         devTools: false,
         protection: protectionView([g], { checks: { ...protectionView([]).checks, tunnel: ck("bad") } }),
         rules: [TUNNEL_RULE],

@@ -111,6 +111,8 @@ export function Apps({ snap }: { snap: Snapshot }) {
   const catalog = snap.apps ?? [];
   const [failure, setFailure] = useState<Failure | undefined>();
   const [confirmOff, setConfirmOff] = useState(false);
+  // The group whose removal waits for a confirm.
+  const [removing, setRemoving] = useState<{ id: string; name: string } | undefined>();
   const [target, setTarget] = useState("");
   const [groupName, setGroupName] = useState("");
   const saving = !!snap.busy["protection:save"];
@@ -181,7 +183,7 @@ export function Apps({ snap }: { snap: Snapshot }) {
             <div class="group-actions">
               <a href="#allowed">{t("apps.rule.edit")}</a>
               {g.apps.length === 0 && (
-                <button class="link link-danger" disabled={saving} onClick={() => void save((c) => ({ ...c, groups: c.groups.filter((x) => x.id !== g.id) }))}>
+                <button class="link link-danger" disabled={saving} onClick={() => setRemoving({ id: g.id, name: g.name })}>
                   {t("apps.group.remove")}
                 </button>
               )}
@@ -276,6 +278,31 @@ export function Apps({ snap }: { snap: Snapshot }) {
       </section>
 
       <CustomApp cfg={cfg} target={to} onAdd={(a) => void addApp(a)} />
+
+      <Modal id="group-remove-dialog" open={!!removing} labelledBy="group-remove-title" onClose={() => setRemoving(undefined)}>
+        <h2 id="group-remove-title">{t("apps.group.remove.title", { name: removing?.name ?? "" })}</h2>
+        <p class="muted" id="group-remove-text">
+          {t("apps.group.remove.text")}
+        </p>
+        <div class="dialog-actions">
+          <button class="button" autofocus onClick={() => setRemoving(undefined)}>
+            {t("apps.group.remove.cancel")}
+          </button>
+          <button
+            class="button button-danger"
+            id="group-remove-confirm"
+            disabled={saving}
+            onClick={() => {
+              const id = removing?.id;
+              void save((c) => ({ ...c, groups: c.groups.filter((x) => x.id !== id) })).then((ok) => {
+                if (ok) setRemoving(undefined);
+              });
+            }}
+          >
+            {t("apps.group.remove.confirm")}
+          </button>
+        </div>
+      </Modal>
 
       <Modal id="off-dialog" open={confirmOff} labelledBy="off-title" onClose={() => setConfirmOff(false)}>
         <h2 id="off-title">{t("apps.off.title")}</h2>

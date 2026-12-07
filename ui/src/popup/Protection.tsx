@@ -51,6 +51,15 @@ function Row({ app, paused }: { app: AppView; paused: boolean }) {
   );
 }
 
+/** Safe mode (the portable build): protection only records what it would freeze or close. */
+export function SafeNote() {
+  return (
+    <div class="note" role="note" id="safe-note">
+      {t("protect.safe")}
+    </div>
+  );
+}
+
 /** The user pause: the warn card with the time and the button that ends it. */
 function PausedCard({ until }: { until: string }) {
   return (
@@ -73,6 +82,7 @@ export function Protection({ snap, prot }: { snap: Snapshot; prot: ProtectionVie
     <section class="protection" id="protection">
       {paused && <PausedCard until={prot.pausedUntil!} />}
       {line && !paused && <div class="muted under">{line}</div>}
+      {snap.state?.safe && <SafeNote />}
       {apps.map((a, i) => (
         <Row key={`${a.id}:${i}`} app={a} paused={paused} />
       ))}

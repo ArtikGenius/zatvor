@@ -175,6 +175,28 @@ test("apps: an app moves between groups; the rule of each group is summed up", a
   expect((sent[0].body as { groups: { apps: unknown[] }[] }).groups[1].apps).toEqual([]);
 });
 
+test("apps: deleting a group asks first and says paused apps resume; Отмена sends nothing", async ({ page }) => {
+  await panel(page, "guarded", "apps");
+  await page.getByLabel("Группа для Google Chrome").selectOption("g1"); // g2 is now empty: it can be deleted
+  await expect.poll(async () => (await puts(page)).length).toBe(1);
+  await page.locator("#group-g2").getByRole("button", { name: "Удалить группу" }).click();
+  const dialog = page.locator("#group-remove-dialog");
+  await expect(dialog.locator("h2")).toHaveText("Удалить группу «Браузер для работы»?");
+  await expect(page.locator("#group-remove-text")).toHaveText(
+    "Если программы этой группы сейчас на паузе, они сразу продолжат работу и выйдут в сеть без проверки адреса.",
+  );
+  await dialog.getByRole("button", { name: "Отмена" }).click();
+  await expect(dialog).toBeHidden();
+  expect(await puts(page)).toHaveLength(1);
+  await expect(page.locator("#group-g2")).toBeVisible();
+  await page.locator("#group-g2").getByRole("button", { name: "Удалить группу" }).click();
+  await page.locator("#group-remove-confirm").click();
+  await expect(page.locator("#group-g2")).toHaveCount(0);
+  const sent = await puts(page);
+  expect(sent).toHaveLength(2);
+  expect((sent[1].body as { groups: { id: string }[] }).groups.map((g) => g.id)).toEqual(["g1"]);
+});
+
 test("apps: turning protection off asks first; Оставить включённой sends nothing", async ({ page }) => {
   await panel(page, "guarded", "apps");
   const sw = page.locator("#protection-master");

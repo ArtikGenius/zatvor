@@ -4,7 +4,7 @@ import { appRow, formatCountdown, frozenGroups, reasonHint, reasonText } from ".
 import { store, type Snapshot } from "../store";
 import { useNow } from "../useNow";
 import { Header } from "./Header";
-import { ProtectionWarnings } from "./Protection";
+import { ProtectionWarnings, SafeNote } from "./Protection";
 
 /** Circumference of the progress ring (r = 61.5 in the 128 box). */
 const RING = 386.4;
@@ -98,6 +98,7 @@ export function Paused({ snap }: { snap: Snapshot }) {
           </div>
         </section>
         <section class="protection">
+          {st?.safe && <SafeNote />}
           {apps.map((a, i) => {
             const r = appRow(a);
             return (

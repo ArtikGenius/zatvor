@@ -146,6 +146,18 @@ test("frozen apps: the paused popup", async ({ page }) => {
   await expect(page.locator("#paused button")).toHaveText(["Переподключить сейчас", "Не закрывать", "Закрыть сейчас"]);
 });
 
+test("safe mode: the paused and the protected popup say nothing is really frozen", async ({ page }) => {
+  await open(page, "paused-safe");
+  await expect(page.locator("#paused #safe-note")).toHaveText(ru["protect.safe"]);
+  await expect(page.locator("#safe-note")).toContainText("безопасном режиме программы не замораживаются");
+  await open(page, "protected-safe");
+  await expect(page.locator("#protection #safe-note")).toHaveText(ru["protect.safe"]);
+  await open(page, "paused");
+  await expect(page.locator("#safe-note")).toHaveCount(0);
+  await open(page, "protected");
+  await expect(page.locator("#safe-note")).toHaveCount(0);
+});
+
 test("the countdown moves every second", async ({ browser }) => {
   const ctx = await browser.newContext({ locale: "ru-RU", viewport: { width: 360, height: 560 }, timezoneId: "Europe/Moscow" });
   const page = await ctx.newPage();
@@ -220,7 +232,7 @@ test("a notice without text falls back to its kind's text, never a raw code", as
   await expect(page.locator("#toast")).toHaveText(ru["notice.freeze_failed"]);
 });
 
-for (const scenario of ["protected", "pause-confirm", "user-paused", "paused", "paused-kept", "protection-only", "elevated", "bypass", "giveup"]) {
+for (const scenario of ["protected", "protected-safe", "pause-confirm", "user-paused", "paused", "paused-safe", "paused-kept", "protection-only", "elevated", "bypass", "giveup"]) {
   test(`no-inline-style: ${scenario}`, async ({ page }) => {
     await open(page, scenario);
     await page.waitForTimeout(100);
@@ -229,7 +241,7 @@ for (const scenario of ["protected", "pause-confirm", "user-paused", "paused", "
 }
 
 for (const scheme of ["dark", "light"] as const) {
-  for (const scenario of ["protected", "paused"]) {
+  for (const scenario of ["protected", "paused", "paused-safe"]) {
     test(`screenshot protection ${scenario} ${scheme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
       await open(page, scenario);

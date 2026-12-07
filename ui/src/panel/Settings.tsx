@@ -57,6 +57,8 @@ function ProtectionSettings({ snap }: { snap: Snapshot }) {
   const cfg = snap.settings?.protection ?? EMPTY_PROTECTION;
   const [failure, setFailure] = useState<Failure | undefined>();
   const [confirmResume, setConfirmResume] = useState(false);
+  // The groups that only allow the Zatvor tunnel, while the switch to protection-only waits for a confirm.
+  const [onlyGroups, setOnlyGroups] = useState<string[] | undefined>();
   // Bumped when a radio the user clicked is not saved, so it shows the saved value again.
   const [reset, setReset] = useState(0);
   const saving = !!snap.busy["protection:save"];
@@ -86,7 +88,15 @@ function ProtectionSettings({ snap }: { snap: Snapshot }) {
               ["tunnel", t("set.mode.tunnel")],
               ["protection-only", t("set.mode.only")],
             ]}
-            onPick={(mode) => void save((c) => ({ ...c, mode }))}
+            onPick={(mode) => {
+              // Without the Zatvor tunnel a "tunnel only" rule allows nothing: say which groups would freeze first.
+              const tunnelOnly = cfg.groups.filter((g) => g.rule.tunnelOnly).map((g) => g.name);
+              if (mode === "protection-only" && tunnelOnly.length > 0) {
+                setOnlyGroups(tunnelOnly);
+                return;
+              }
+              void save((c) => ({ ...c, mode }));
+            }}
           />
         </Row>
         <Row title={t("set.close")} text={t("set.close.text")}>
@@ -162,6 +172,50 @@ function ProtectionSettings({ snap }: { snap: Snapshot }) {
           </fieldset>
         )}
       </div>
+      <Modal
+        id="mode-dialog"
+        open={!!onlyGroups}
+        labelledBy="mode-dialog-title"
+        onClose={() => {
+          setOnlyGroups(undefined);
+          setReset((n) => n + 1);
+        }}
+      >
+        <h2 id="mode-dialog-title">{t("set.mode.only.title")}</h2>
+        <p class="warn-text" id="mode-warning">
+          {t(cfg.keepFrozen ? "set.mode.only.warn.keep" : "set.mode.only.warn", { groups: (onlyGroups ?? []).join(", "), n: closeAfter })}
+        </p>
+        <p class="muted" id="mode-hint">
+          {t("set.mode.only.hint")}
+        </p>
+        <div class="dialog-actions">
+          <button class="button" id="mode-cancel" autofocus onClick={() => setOnlyGroups(undefined)}>
+            {t("set.mode.only.cancel")}
+          </button>
+          <button
+            class="button"
+            id="mode-allowed"
+            onClick={() => {
+              setOnlyGroups(undefined);
+              location.hash = "allowed";
+            }}
+          >
+            {t("set.mode.only.allowed")}
+          </button>
+          <button
+            class="button button-danger"
+            id="mode-confirm"
+            disabled={saving}
+            onClick={() =>
+              void save((c) => ({ ...c, mode: "protection-only" })).then((ok) => {
+                if (ok) setOnlyGroups(undefined);
+              })
+            }
+          >
+            {t("set.mode.only.confirm")}
+          </button>
+        </div>
+      </Modal>
       <Modal
         id="onquit-dialog"
         open={confirmResume}
