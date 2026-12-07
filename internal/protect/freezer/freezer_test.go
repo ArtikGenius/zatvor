@@ -495,6 +495,35 @@ func (l *logs) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
+// Final review M3: the journal never names a process whose Suspend was
+// not called yet. A crash in the middle of a batch must not leave entries
+// for processes that were never suspended: a later Resume would release
+// threads the app had suspended itself. Each entry is written just before
+// its own Suspend.
+func TestJournalHoldsOnlyAttemptedSuspends(t *testing.T) {
+	pc := newFake()
+	f, path := newFreezer(t, pc)
+	var called []int
+	pc.before = func(op string, pid sysapi.ProcID) {
+		if op != "suspend" {
+			return
+		}
+		called = append(called, pid.PID)
+		for _, e := range journal(t, path) {
+			if !slices.Contains(called, e.ID.PID) {
+				t.Errorf("at Suspend(%d) the journal already names %d, not suspended yet", pid.PID, e.ID.PID)
+			}
+		}
+	}
+	frozen, np := f.Freeze("g", []ptable.Proc{proc(100, 4), proc(101, 100), proc(102, 101)})
+	if len(np) != 0 || !slices.Equal(pids(frozen), []int{100, 101, 102}) {
+		t.Fatalf("Freeze = %v, %+v", pids(frozen), np)
+	}
+	if got := entryPIDs(journal(t, path), "g"); !slices.Equal(got, []int{100, 101, 102}) {
+		t.Fatalf("journal = %v", got)
+	}
+}
+
 // When the journal cannot be written nothing is suspended (journal first),
 // and a failed write after a failed Suspend is logged, not swallowed.
 func TestJournalWriteFailure(t *testing.T) {

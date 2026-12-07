@@ -149,8 +149,9 @@ func sameProc(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equa
 // Freeze suspends every process of procs that the journal does not hold
 // yet, root first, and returns the ones it froze now. A process already
 // frozen (in any group) is never suspended a second time. Each entry is
-// written to the journal before its Suspend call; a failed Suspend removes
-// it again and reports the process in notProtected. A process the table
+// written to the journal just before its own Suspend call (never earlier,
+// for a process later in the batch); a failed Suspend removes it again and
+// reports the process in notProtected. A process the table
 // marks Elevated is reported without an attempt.
 func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.ProcID, notProtected []NotProtected) {
 	f.mu.Lock()
@@ -170,41 +171,33 @@ func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.Pro
 		return nil, notProtected
 	}
 
-	// Journal first: every entry of this batch is on disk before the first
-	// Suspend. If the write fails nothing is suspended.
+	// Journal first, one process at a time: each entry is on disk just
+	// before its own Suspend, so the journal never names a process whose
+	// Suspend was not called (a crash mid-batch would otherwise leave
+	// entries a later Resume acts on; final review M3). If a write fails,
+	// that process and the rest of the batch are not suspended.
 	at := f.now().UTC()
-	keep := len(f.entries)
-	for _, id := range todo {
+	for i, id := range todo {
 		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at})
-	}
-	if err := f.save(); err != nil {
-		f.logf("freezer: group %q: nothing frozen: %v", group, err)
-		f.entries = f.entries[:keep]
-		for _, id := range todo {
-			notProtected = append(notProtected, NotProtected{ID: id, Why: WhyError})
+		if err := f.save(); err != nil {
+			f.logf("freezer: group %q: not frozen: %v", group, err)
+			f.entries = f.entries[:len(f.entries)-1]
+			for _, rest := range todo[i:] {
+				notProtected = append(notProtected, NotProtected{ID: rest, Why: WhyError})
+			}
+			break
 		}
-		return nil, notProtected
-	}
-
-	var failed []sysapi.ProcID
-	for _, id := range todo {
 		if err := f.pc.Suspend(id); err != nil {
-			failed = append(failed, id)
 			notProtected = append(notProtected, NotProtected{ID: id, Why: why(err)})
+			f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool { return e.Group == group && sameProc(e.ID, id) })
+			// If this write fails, the entry stays on disk only until the
+			// next successful write, which drops it.
+			if err := f.save(); err != nil {
+				f.logf("freezer: group %q: drop the entry of a failed suspend: %v", group, err)
+			}
 			continue
 		}
 		frozen = append(frozen, id)
-	}
-	if len(failed) > 0 {
-		f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool {
-			return e.Group == group && slices.ContainsFunc(failed, func(id sysapi.ProcID) bool { return sameProc(id, e.ID) })
-		})
-		// If this write fails, the failed entries stay on disk only until
-		// the next successful write (the next Freeze batch writes before
-		// suspending), which drops them.
-		if err := f.save(); err != nil {
-			f.logf("freezer: group %q: drop the entries of failed suspends: %v", group, err)
-		}
 	}
 	return frozen, notProtected
 }
