@@ -26,7 +26,18 @@ type detail struct {
 	image    string
 	cmdline  string
 	elevated bool
+	// partial: the handle opened but the image or the command line could
+	// not be read. Such a detail is never cached, so the next scan reads
+	// again: an app matched by its path or its arguments must not stay
+	// unmatched for its whole life after one failed read.
+	partial bool
 }
+
+// The image and command-line reads (tests replace them to fail once).
+var (
+	readImage   = imageName
+	readCmdline = commandLine
+)
 
 type table struct {
 	mu    sync.Mutex
@@ -58,7 +69,9 @@ func (t *table) Snapshot() ([]Proc, error) {
 		if !ok {
 			continue // PID reused between snapshot and open
 		}
-		next[id] = d
+		if !d.partial {
+			next[id] = d
+		}
 		out = append(out, Proc{ID: id, PPID: int(e.ParentProcessID), Image: d.image, Cmdline: d.cmdline, Elevated: d.elevated})
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
@@ -94,8 +107,10 @@ func (t *table) read(pid uint32, snapPPID int) (sysapi.ProcID, detail, bool) {
 			d = c
 			return id, d, true
 		}
-		d.image = imageName(h)
-		d.cmdline = commandLine(h)
+		var imgOK, cmdOK bool
+		d.image, imgOK = readImage(h)
+		d.cmdline, cmdOK = readCmdline(h)
+		d.partial = !imgOK || !cmdOK
 	}
 	// Probe only: the handle is closed at once and nothing is suspended.
 	if ph, perr := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, pid); perr == nil {
@@ -106,18 +121,23 @@ func (t *table) read(pid uint32, snapPPID int) (sysapi.ProcID, detail, bool) {
 	return id, d, true
 }
 
-func imageName(h windows.Handle) string {
+// imageName is the full image path; ok is false when it could not be read.
+func imageName(h windows.Handle) (string, bool) {
 	buf := make([]uint16, windows.MAX_LONG_PATH)
 	n := uint32(len(buf))
 	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
-		return ""
+		return "", false
 	}
-	return windows.UTF16ToString(buf[:n])
+	return windows.UTF16ToString(buf[:n]), true
 }
 
-func commandLine(h windows.Handle) string {
+// commandLine is the process's command line; ok is false when the read
+// failed (an empty command line read without error is ok). Without the
+// information class (before Windows 8.1) it is "" and ok: reading again
+// would not help.
+func commandLine(h windows.Handle) (string, bool) {
 	if procNtQueryInformationProcess.Find() != nil {
-		return ""
+		return "", true
 	}
 	size := uint32(1024)
 	for try := 0; try < 3; try++ {
@@ -129,19 +149,19 @@ func commandLine(h windows.Handle) string {
 		case windows.STATUS_SUCCESS:
 			us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
 			if us.Length == 0 || us.Buffer == nil {
-				return ""
+				return "", true
 			}
-			return windows.UTF16ToString(unsafe.Slice(us.Buffer, int(us.Length)/2))
+			return windows.UTF16ToString(unsafe.Slice(us.Buffer, int(us.Length)/2)), true
 		case windows.STATUS_INFO_LENGTH_MISMATCH, windows.STATUS_BUFFER_OVERFLOW, windows.STATUS_BUFFER_TOO_SMALL:
 			if ret <= size {
 				ret = size * 2
 			}
 			size = ret
 		default:
-			return ""
+			return "", false
 		}
 	}
-	return ""
+	return "", false
 }
 
 func created(pid int) (time.Time, error) {
