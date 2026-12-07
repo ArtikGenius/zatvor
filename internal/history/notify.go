@@ -76,9 +76,10 @@ func (n *Notifier) Decide(e Event, now time.Time) *Notice {
 		if len(e.Apps) == 0 { // K7: nothing running, nothing to say
 			return nil
 		}
+		ru, en := pausedWhy(e.Reason)
 		return &Notice{Kind: NoticePaused, Text: map[string]string{
-			"ru": "Приложения на паузе, пока нет VPN: " + names(e.Apps),
-			"en": "Apps paused while the VPN is down: " + names(e.Apps),
+			"ru": ru + names(e.Apps),
+			"en": en + names(e.Apps),
 		}}
 	case KindFreezeFailed:
 		if len(e.Apps) == 0 {
@@ -120,4 +121,25 @@ func (n *Notifier) Decide(e Event, now time.Time) *Notice {
 		}}
 	}
 	return nil
+}
+
+// pausedWhy is the start of the "paused" notice for a freeze reason (the
+// protection automaton's codes): only a tunnel loss is "while the VPN is
+// down" (final review M2).
+func pausedWhy(reason string) (ru, en string) {
+	switch reason {
+	case "tunnel_down":
+		return "Приложения на паузе, пока нет VPN: ", "Apps paused while the VPN is down: "
+	case "not_allowed":
+		return "Приложения на паузе: адрес выхода не разрешён: ", "Apps paused: the exit address is not allowed: "
+	case "dns_config":
+		return "Приложения на паузе: DNS их сервисов идёт мимо туннеля: ", "Apps paused: their services' DNS goes around the tunnel: "
+	case "unknown", "unknown_twice":
+		return "Приложения на паузе: адрес выхода не удалось проверить: ", "Apps paused: the exit address could not be checked: "
+	case "sleep":
+		return "Приложения на паузе на время сна: ", "Apps paused for sleep: "
+	case "restart":
+		return "Приложения на паузе после перезапуска Zatvor: ", "Apps paused after Zatvor restarted: "
+	}
+	return "Приложения на паузе: ", "Apps paused: "
 }

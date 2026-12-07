@@ -217,3 +217,25 @@ func TestFreezeFailedNotice(t *testing.T) {
 		t.Fatal("a failed freeze without apps was announced")
 	}
 }
+
+// Final review M2: the "paused" notice says why. Only a tunnel loss is
+// "while the VPN is down"; a bad exit or the DNS config freeze while the
+// VPN is up says that instead.
+func TestFrozenNoticeSaysWhy(t *testing.T) {
+	var n Notifier
+	for reason, want := range map[string][2]string{
+		"tunnel_down":   {"Приложения на паузе, пока нет VPN: Claude", "Apps paused while the VPN is down: Claude"},
+		"not_allowed":   {"Приложения на паузе: адрес выхода не разрешён: Claude", "Apps paused: the exit address is not allowed: Claude"},
+		"dns_config":    {"Приложения на паузе: DNS их сервисов идёт мимо туннеля: Claude", "Apps paused: their services' DNS goes around the tunnel: Claude"},
+		"unknown":       {"Приложения на паузе: адрес выхода не удалось проверить: Claude", "Apps paused: the exit address could not be checked: Claude"},
+		"unknown_twice": {"Приложения на паузе: адрес выхода не удалось проверить: Claude", "Apps paused: the exit address could not be checked: Claude"},
+		"sleep":         {"Приложения на паузе на время сна: Claude", "Apps paused for sleep: Claude"},
+		"restart":       {"Приложения на паузе после перезапуска Zatvor: Claude", "Apps paused after Zatvor restarted: Claude"},
+		"":              {"Приложения на паузе: Claude", "Apps paused: Claude"},
+	} {
+		got := n.Decide(Event{Kind: KindFrozen, Apps: []string{"Claude"}, Reason: reason}, t0)
+		if got == nil || got.Text["ru"] != want[0] || got.Text["en"] != want[1] {
+			t.Errorf("reason %q: %+v, want %q / %q", reason, got, want[0], want[1])
+		}
+	}
+}
