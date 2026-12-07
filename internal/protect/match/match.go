@@ -51,7 +51,7 @@ func (o Own) IsOwn(p ptable.Proc) bool {
 
 // Match returns, per group ID, the trees of the processes the group's apps
 // match. A tree is the matched process plus every descendant (linked by
-// parent PID with a parent created strictly before the child), minus own
+// parent PID with a parent created no later than the child), minus own
 // processes. The walk passes through own processes, so a command run via
 // "zatvor run" stays in the tree of the terminal that started it. A process
 // belongs to the first group that claims it.
@@ -124,20 +124,27 @@ func Match(procs []ptable.Proc, groups []settings.Group, cat []catalog.App, own 
 
 // hasMatchedAncestor reports whether a linked ancestor of i is itself a
 // root candidate (so i is absorbed into that tree). Bounded by the number of
-// processes, so a PID cycle cannot loop.
+// processes, so a PID cycle cannot loop. Equal creation times can link a
+// cycle (two processes naming each other); when the walk comes back to i,
+// the cycle's first candidate in snapshot order is its root, so a cycle
+// never ends up with no root at all.
 func hasMatchedAncestor(i int, procs []ptable.Proc, byPID map[int]int, matched, claimed, isOwn []bool) bool {
-	cur := i
+	cur, found, earlier := i, false, false
 	for steps := 0; steps < len(procs); steps++ {
 		pi, ok := byPID[procs[cur].PPID]
 		if !ok || pi == cur || !linked(procs[pi], procs[cur]) {
-			return false
+			return found
+		}
+		if pi == i {
+			return earlier // i is on a cycle of its ancestors
 		}
 		if matched[pi] && !isOwn[pi] && !claimed[pi] {
-			return true
+			found = true
+			earlier = earlier || pi < i
 		}
 		cur = pi
 	}
-	return false
+	return found
 }
 
 // rule is one way to match a process.
@@ -278,9 +285,13 @@ func hasDirAfterKey(cmd, dir string) bool {
 }
 
 // linked reports whether parent really is the parent of child: its creation
-// time is known and strictly earlier (a reused PID gives a later one).
+// time is known and not later (a reused PID gives a later one). An equal
+// time counts: Windows creation times are coarse, and a parent that starts
+// a child at once (cmd /c, an npm .cmd shim, a launcher stub) often shares
+// its timestamp (final review I5). A PID reused within the same tick by a
+// process the child still names is not realistic.
 func linked(parent, child ptable.Proc) bool {
-	return !parent.ID.Created.IsZero() && parent.ID.Created.Before(child.ID.Created)
+	return !parent.ID.Created.IsZero() && !parent.ID.Created.After(child.ID.Created)
 }
 
 // indexFoldASCII finds an ASCII key in s ignoring ASCII case and returns a
@@ -313,7 +324,7 @@ func asciiEqualFold(a, b string) bool {
 
 // Descendants returns, in snapshot order, the processes of procs that are
 // one of roots (same PID and creation time) or a descendant of one (linked
-// by parent PID with a parent created strictly before the child), minus
+// by parent PID with a parent created no later than the child), minus
 // own processes. It is how an ad-hoc "zatvor run" group follows the tree of
 // the process the CLI registered: a root that is gone drops out, but its
 // children stay reachable while they are themselves roots.
@@ -409,7 +420,9 @@ func Held(procs []ptable.Proc, seen []Seen, exited []Exit, own Own) []ptable.Pro
 			continue
 		}
 		for i, p := range procs {
-			if p.PPID == e.ID.PID && p.ID.Created.After(e.ID.Created) && p.ID.Created.Before(e.At) {
+			// Same-tick times count on both ends (I5): the held handle keeps
+			// the PID from being reused before the exit.
+			if p.PPID == e.ID.PID && !p.ID.Created.Before(e.ID.Created) && !p.ID.Created.After(e.At) {
 				push(i)
 			}
 		}

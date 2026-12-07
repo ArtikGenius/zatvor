@@ -182,10 +182,10 @@ func TestPidReuseBreaksParentLink(t *testing.T) {
 		pr(10, 1, 5, `C:\node\node.exe`, `node @anthropic-ai/claude-code`),
 		pr(11, 10, 6, `C:\a\child.exe`, ``),
 		pr(12, 10, 2, `C:\a\older-than-parent.exe`, ``), // PPID names a process created after it
-		pr(13, 10, 5, `C:\a\same-time.exe`, ``),
+		pr(13, 10, 5, `C:\a\same-time.exe`, ``), // same tick: a child (I5)
 	}
 	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "@anthropic-ai/claude-code"})}, nil, Own{})
-	if _, all := pids(got["g"]); !eq(all, []int{10, 11}) {
+	if _, all := pids(got["g"]); !eq(all, []int{10, 11, 13}) {
 		t.Fatalf("got %v", all)
 	}
 }
@@ -196,8 +196,43 @@ func TestPidCycleTerminates(t *testing.T) {
 		pr(11, 10, 1, `C:\a\b.exe`, ``),
 	}
 	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "marker"})}, nil, Own{})
-	if _, all := pids(got["g"]); !eq(all, []int{10}) {
-		t.Fatalf("got %v", all)
+	if roots, all := pids(got["g"]); !eq(roots, []int{10}) || !eq(all, []int{10, 11}) {
+		t.Fatalf("roots %v all %v", roots, all)
+	}
+	// Both matched: the cycle still has one root, not none.
+	procs[1].Cmdline = `marker`
+	got = Match(procs, []settings.Group{grp("g", settings.AppRef{Args: "marker"})}, nil, Own{})
+	if roots, all := pids(got["g"]); len(roots) != 1 || !eq(all, []int{10, 11}) {
+		t.Fatalf("both matched: roots %v all %v", roots, all)
+	}
+}
+
+// Final review I5: Windows creation times are coarse, so a child started
+// at once (cmd /c curl, an npm .cmd shim) can carry its parent's creation
+// time. It is still the parent's child: in the tree, in a run's tree and
+// in a run's held processes.
+func TestSameTickChildLinked(t *testing.T) {
+	procs := []ptable.Proc{
+		pr(10, 1, 5, `C:\Windows\System32\cmd.exe`, `cmd /c codex.cmd`),
+		pr(11, 10, 5, `C:\node\node.exe`, `node @openai/codex`),
+		pr(12, 11, 5, `C:\Windows\curl.exe`, ``),
+	}
+	got := Match(procs, []settings.Group{grp("g", settings.AppRef{Exe: "cmd.exe"})}, nil, Own{})
+	if _, all := pids(got["g"]); !eq(all, []int{10, 11, 12}) {
+		t.Fatalf("Match: %v", all)
+	}
+	var d []int
+	for _, p := range Descendants(procs, []sysapi.ProcID{procs[0].ID}, Own{}) {
+		d = append(d, p.ID.PID)
+	}
+	if !eq(d, []int{10, 11, 12}) {
+		t.Fatalf("Descendants: %v", d)
+	}
+	// A launcher that exited in the same tick its child started.
+	exited := []Exit{{ID: sysapi.ProcID{PID: 9, Created: t0.Add(5 * time.Second)}, At: t0.Add(5 * time.Second)}}
+	kids := []ptable.Proc{pr(20, 9, 5, `C:\node\node.exe`, ``)}
+	if h := Held(kids, nil, exited, Own{}); len(h) != 1 {
+		t.Fatalf("Held: %v", h)
 	}
 }
 
