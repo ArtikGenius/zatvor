@@ -901,7 +901,7 @@ func TestRoutesReachBackend(t *testing.T) {
 	}
 	check("POST", "/v1/devtools", `{"on":true}`, `{"targets":[{"name":"claude","path":"/x/settings.json","state":"on"}]}`)
 	check("PUT", "/v1/settings", `{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"logLevel":"info"}`,
-		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":"","hideIP":false},"protection":{"enabled":false,"mode":"","keepFrozen":false,"onQuit":"","closeAfterSec":0,"groups":null,"trusted":null,"failover":{"enabled":false,"profiles":null}}}`)
+		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":"","hideIP":false},"protection":{"enabled":false,"mode":"","keepFrozen":false,"onQuit":"","closeAfterSec":0,"groups":[],"trusted":[],"failover":{"enabled":false,"profiles":[]}}}`)
 	check("POST", "/v1/show", "", `{"ok":true}`)
 	if f.connected != "p1" || f.updated != "s7" || f.removed != "s8" || f.devtools == nil || !*f.devtools ||
 		f.force == nil || *f.force || f.shows != 1 || f.set.LogLevel != "info" {

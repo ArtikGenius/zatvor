@@ -367,3 +367,21 @@ test.describe("screenshots", () => {
     }
   }
 });
+
+// Stage 2 acceptance: a fresh daemon sends its empty lists as null (Go nil
+// slices). Every section must still open, and keep opening after another.
+test("every section opens with a fresh daemon's null lists", async ({ page }) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error" && !m.text().startsWith("Failed to load resource")) consoleErrors.push(m.text());
+  });
+  await open(page, "go-nulls");
+  const sections = ["overview", "profiles", "routing", "apps", "allowed", "networks", "checks", "stats", "settings", "about"];
+  for (const s of [...sections, ...sections]) {
+    await page.locator(`nav a[href="#${s}"]`).click();
+    await expect(page.locator(`nav a[href="#${s}"]`), s).toHaveAttribute("aria-current", "page");
+    await expect(page.locator(".shell main h1"), s).toBeVisible();
+    await expect(page.locator("#section-error"), s).toHaveCount(0);
+  }
+  expect(consoleErrors).toEqual([]);
+});

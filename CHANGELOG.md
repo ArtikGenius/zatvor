@@ -4,6 +4,11 @@ All notable changes to Zatvor are recorded here.
 
 ## Unreleased
 
+### Fixes after stage 2 acceptance
+
+- Панели Программы, Разрешённые адреса и Сети были пустыми на свежей установке: the daemon sent empty lists of the protection settings and state as JSON `null` (Go nil slices), and the panel read them as arrays and failed to render. The daemon now always sends `[]`; the UI also turns `null` lists into arrays where the data arrives, and a section that fails to render shows an error instead of an empty pane, and no longer blanks the next section.
+- Tests: Go tests that the protection settings and state carry no `null`; a Playwright test that opens every panel section against responses shaped like a fresh Go daemon; the Windows selftest now opens every panel section against the live daemon.
+
 ### Stage 2 (app protection, Windows)
 
 - `protect`: apps the user chooses (Claude, Claude Code, Codex, Cursor, Gemini CLI, browsers, messengers, work apps, or any path, exe name or command-line fragment) are frozen, whole process tree at once, when the tunnel drops, the exit address leaves the allowed set or a protected service sees the wrong address. They resume only after a fresh positive check of the current network. Without an address back in 60 s they are closed while still frozen; "Не закрывать программы" keeps them frozen. One pure automaton per group, groups independent ([ADR 0015](docs/decisions/0015-protection-engine.md)).

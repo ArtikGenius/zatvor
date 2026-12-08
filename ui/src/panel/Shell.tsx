@@ -12,6 +12,7 @@ import { Networks } from "./Networks";
 import { Overview } from "./Overview";
 import { Profiles } from "./Profiles";
 import { Routing } from "./Routing";
+import { SectionBoundary } from "./SectionBoundary";
 import { Settings } from "./Settings";
 import { History } from "./Stats";
 
@@ -69,7 +70,8 @@ export function Shell() {
         {unavailable ? (
           <DaemonDown snap={snap} />
         ) : snap.state ? (
-          section === "overview" ? (
+          <SectionBoundary key={section}>
+            {section === "overview" ? (
             <Overview snap={snap} />
           ) : section === "profiles" ? (
             <Profiles snap={snap} />
@@ -89,7 +91,8 @@ export function Shell() {
             <Settings snap={snap} />
           ) : (
             <About snap={snap} />
-          )
+          )}
+          </SectionBoundary>
         ) : (
           <div aria-busy="true" />
         )}
