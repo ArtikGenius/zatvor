@@ -46,15 +46,17 @@ const (
 	OpProcTerminate = "proc.terminate"
 )
 
-// Error codes.
+// Error codes on the wire. They never reach the UI: zatvord's helper
+// client turns them into its own status and API codes, so they are not
+// api.Codes().
 const (
-	CodeBadRequest         = "bad_request"
-	CodeForbidden          = "forbidden"
-	CodeUnsupportedVersion = "unsupported_version"
-	CodeNotFound           = "not_found"
-	CodeAccessDenied       = "access_denied"
-	CodeGone               = "gone"
-	CodeInternal           = "internal"
+	BadRequest         = "bad_request"
+	Forbidden          = "forbidden"
+	UnsupportedVersion = "unsupported_version"
+	NotFound           = "not_found"
+	AccessDenied       = "access_denied"
+	Gone               = "gone"
+	Internal           = "internal"
 )
 
 // WFP states in StatusResult.

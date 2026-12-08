@@ -213,14 +213,14 @@ func (s *Server) Serve(conn Conn) {
 	client, err := s.deps.Verify(conn)
 	if err != nil {
 		s.deps.Logf("helper: refused a client: %v", err)
-		s.reply(conn, requestID(first), nil, &proto.Error{Code: proto.CodeForbidden, Message: "this client may not use the helper"})
+		s.reply(conn, requestID(first), nil, &proto.Error{Code: proto.Forbidden, Message: "this client may not use the helper"})
 		return
 	}
 	hello := false
 	for msg := first; ; {
 		var req proto.Request
 		if err := json.Unmarshal(msg, &req); err != nil {
-			s.reply(conn, requestID(msg), nil, &proto.Error{Code: proto.CodeBadRequest, Message: "malformed request"})
+			s.reply(conn, requestID(msg), nil, &proto.Error{Code: proto.BadRequest, Message: "malformed request"})
 		} else {
 			res, perr, keep := s.handle(client, &hello, req)
 			if s.reply(conn, req.ID, res, perr) != nil || !keep {
@@ -238,7 +238,7 @@ func (s *Server) reply(w io.Writer, id uint64, res any, perr *proto.Error) error
 	if perr == nil && res != nil {
 		b, err := json.Marshal(res)
 		if err != nil {
-			resp = proto.Response{ID: id, Error: &proto.Error{Code: proto.CodeInternal, Message: "encoding the result"}}
+			resp = proto.Response{ID: id, Error: &proto.Error{Code: proto.Internal, Message: "encoding the result"}}
 		} else {
 			resp.Result = b
 		}
@@ -262,39 +262,39 @@ func errorf(code, format string, args ...any) *proto.Error {
 // handle runs one request. keep false closes the connection after the reply.
 func (s *Server) handle(c Client, hello *bool, req proto.Request) (res any, perr *proto.Error, keep bool) {
 	if req.Op != proto.OpHello && !*hello {
-		return nil, errorf(proto.CodeBadRequest, "hello first"), true
+		return nil, errorf(proto.BadRequest, "hello first"), true
 	}
 	switch req.Op {
 	case proto.OpHello:
 		var a proto.HelloArgs
 		if err := proto.DecodeArgs(req.Args, &a); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "hello: %v", err), true
+			return nil, errorf(proto.BadRequest, "hello: %v", err), true
 		}
 		if a.Proto != proto.Version {
-			return nil, errorf(proto.CodeUnsupportedVersion, "helper speaks proto %d, client %d", proto.Version, a.Proto), false
+			return nil, errorf(proto.UnsupportedVersion, "helper speaks proto %d, client %d", proto.Version, a.Proto), false
 		}
 		*hello = true
 		return proto.HelloResult{Proto: proto.Version, Version: s.deps.Version}, nil, true
 	case proto.OpStatus:
 		if err := proto.DecodeArgs(req.Args, &struct{}{}); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "status: %v", err), true
+			return nil, errorf(proto.BadRequest, "status: %v", err), true
 		}
 		return s.status(c), nil, true
 	case proto.OpBlocksSet, proto.OpConnsReset, proto.OpProcSuspend, proto.OpProcResume, proto.OpProcTerminate:
 		if !c.Full {
-			return nil, errorf(proto.CodeForbidden, "%s: only zatvord may change state", req.Op), true
+			return nil, errorf(proto.Forbidden, "%s: only zatvord may change state", req.Op), true
 		}
 	default:
-		return nil, errorf(proto.CodeNotFound, "unknown op"), true
+		return nil, errorf(proto.NotFound, "unknown op"), true
 	}
 	switch req.Op {
 	case proto.OpBlocksSet:
 		var a proto.BlocksSetArgs
 		if err := proto.DecodeArgs(req.Args, &a); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "blocks.set: %v", err), true
+			return nil, errorf(proto.BadRequest, "blocks.set: %v", err), true
 		}
 		if err := a.Validate(); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "blocks.set: %v", err), true
+			return nil, errorf(proto.BadRequest, "blocks.set: %v", err), true
 		}
 		if perr := s.setBlocks(c, a.Blocks); perr != nil {
 			return nil, perr, true
@@ -303,10 +303,10 @@ func (s *Server) handle(c Client, hello *bool, req proto.Request) (res any, perr
 	case proto.OpConnsReset:
 		var a proto.ConnsResetArgs
 		if err := proto.DecodeArgs(req.Args, &a); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "conns.reset: %v", err), true
+			return nil, errorf(proto.BadRequest, "conns.reset: %v", err), true
 		}
 		if err := a.Validate(); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "conns.reset: %v", err), true
+			return nil, errorf(proto.BadRequest, "conns.reset: %v", err), true
 		}
 		if perr := s.resetConns(c, a.PIDs); perr != nil {
 			return nil, perr, true
@@ -315,10 +315,10 @@ func (s *Server) handle(c Client, hello *bool, req proto.Request) (res any, perr
 	default: // proc.*
 		var id proto.ProcArgs
 		if err := proto.DecodeArgs(req.Args, &id); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "%s: %v", req.Op, err), true
+			return nil, errorf(proto.BadRequest, "%s: %v", req.Op, err), true
 		}
 		if err := proto.ValidateProcID(id); err != nil {
-			return nil, errorf(proto.CodeBadRequest, "%s: %v", req.Op, err), true
+			return nil, errorf(proto.BadRequest, "%s: %v", req.Op, err), true
 		}
 		op := map[string]func(Client, sysapi.ProcID) error{
 			proto.OpProcSuspend:   s.deps.Proc.Suspend,
@@ -333,14 +333,14 @@ func (s *Server) handle(c Client, hello *bool, req proto.Request) (res any, perr
 }
 
 func procError(op string, err error) *proto.Error {
-	code := proto.CodeInternal
+	code := proto.Internal
 	switch {
 	case errors.Is(err, ErrNotOwned):
-		code = proto.CodeForbidden
+		code = proto.Forbidden
 	case errors.Is(err, sysapi.ErrAccessDenied):
-		code = proto.CodeAccessDenied
+		code = proto.AccessDenied
 	case errors.Is(err, sysapi.ErrGone):
-		code = proto.CodeGone
+		code = proto.Gone
 	}
 	return errorf(code, "%s: %v", op, err)
 }
@@ -374,14 +374,14 @@ func (s *Server) setBlocks(c Client, bs []rules.GroupBlock) *proto.Error {
 				}
 			}
 			if len(next.Owners) >= MaxOwners {
-				return errorf(proto.CodeInternal, "blocks.set: the helper holds state for too many logons")
+				return errorf(proto.Internal, "blocks.set: the helper holds state for too many logons")
 			}
 		}
 		next.Owners[c.Owner] = OwnerState{SID: c.SID, Session: c.Session, Blocks: bs}
 	}
 	if err := s.commit(next); err != nil {
 		s.deps.Logf("helper: blocks.set failed: %v", err)
-		return errorf(proto.CodeInternal, "blocks.set: %v", err)
+		return errorf(proto.Internal, "blocks.set: %v", err)
 	}
 	return nil
 }
@@ -406,7 +406,7 @@ func (s *Server) resetConns(c Client, pids []int) *proto.Error {
 	}
 	if err := s.deps.Reset(own); err != nil {
 		s.deps.Logf("helper: conns.reset of %d pids failed: %v", len(own), err)
-		return errorf(proto.CodeInternal, "conns.reset: %v", err)
+		return errorf(proto.Internal, "conns.reset: %v", err)
 	}
 	return nil
 }

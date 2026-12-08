@@ -232,7 +232,7 @@ func TestRefusesUnverified(t *testing.T) {
 	s := New(f.deps(sp))
 	f.verifyErr = errors.New("image is not zatvord.exe")
 	c := dial(t, s, "A")
-	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.CodeForbidden)
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.Forbidden)
 	// The connection is closed after the refusal.
 	if _, err := proto.ReadFrame(c.c); err == nil {
 		t.Fatal("connection still open after forbidden")
@@ -252,9 +252,9 @@ func TestCLIOnlyHelloStatus(t *testing.T) {
 	c := dial(t, s, "cliA")
 	c.hello()
 	status(t, c)
-	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.CodeForbidden)
-	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.CodeForbidden)
-	wantCode(t, c.call(proto.OpProcSuspend, sysapi.ProcID{PID: 100, Created: time.Now()}), proto.CodeForbidden)
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.Forbidden)
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.Forbidden)
+	wantCode(t, c.call(proto.OpProcSuspend, sysapi.ProcID{PID: 100, Created: time.Now()}), proto.Forbidden)
 	if f.applyCount() != n || len(f.resets) != 0 || len(f.proc.calls) != 0 {
 		t.Fatal("CLI changed something")
 	}
@@ -320,14 +320,14 @@ func TestBadRequestBeforeApply(t *testing.T) {
 		{Group: "g", Paths: []string{`C:\a.exe`}, Level: "everything"},
 		{Group: "", Paths: []string{`C:\a.exe`}, Level: rules.LevelCut},
 	} {
-		wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{bad}}), proto.CodeBadRequest)
+		wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{bad}}), proto.BadRequest)
 	}
 	// Malformed and unknown-field args, unknown ops.
-	wantCode(t, c.call(proto.OpBlocksSet, map[string]any{"blocks": "x"}), proto.CodeBadRequest)
-	wantCode(t, c.call(proto.OpBlocksSet, map[string]any{"blocks": nil, "cmd": "calc.exe"}), proto.CodeBadRequest)
-	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{0}}), proto.CodeBadRequest)
-	wantCode(t, c.call(proto.OpProcTerminate, sysapi.ProcID{PID: 100}), proto.CodeBadRequest)
-	wantCode(t, c.call("exec", nil), proto.CodeNotFound)
+	wantCode(t, c.call(proto.OpBlocksSet, map[string]any{"blocks": "x"}), proto.BadRequest)
+	wantCode(t, c.call(proto.OpBlocksSet, map[string]any{"blocks": nil, "cmd": "calc.exe"}), proto.BadRequest)
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{0}}), proto.BadRequest)
+	wantCode(t, c.call(proto.OpProcTerminate, sysapi.ProcID{PID: 100}), proto.BadRequest)
+	wantCode(t, c.call("exec", nil), proto.NotFound)
 	if f.applyCount() != n || len(f.resets) != 0 || len(f.proc.calls) != 0 {
 		t.Fatal("a bad request reached a dependency")
 	}
@@ -337,7 +337,7 @@ func TestHelloRequiredFirst(t *testing.T) {
 	f, sp := newFakes(t)
 	s := start(t, f, sp)
 	c := dial(t, s, "A")
-	wantCode(t, c.call(proto.OpStatus, nil), proto.CodeBadRequest)
+	wantCode(t, c.call(proto.OpStatus, nil), proto.BadRequest)
 }
 
 func TestProtoMismatch(t *testing.T) {
@@ -345,7 +345,7 @@ func TestProtoMismatch(t *testing.T) {
 	s := start(t, f, sp)
 	c := dial(t, s, "A")
 	r := c.call(proto.OpHello, proto.HelloArgs{Proto: proto.Version + 1})
-	wantCode(t, r, proto.CodeUnsupportedVersion)
+	wantCode(t, r, proto.UnsupportedVersion)
 	if _, err := proto.ReadFrame(c.c); err == nil {
 		t.Fatal("connection open after a version mismatch")
 	}
@@ -521,7 +521,7 @@ func TestApplyFailureKeepsOldState(t *testing.T) {
 	f.mu.Lock()
 	f.applyErr = errors.New("FwpmTransactionCommit0: boom")
 	f.mu.Unlock()
-	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\other.exe`)}}), proto.CodeInternal)
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\other.exe`)}}), proto.Internal)
 	after, _ := os.ReadFile(sp)
 	if string(after) != string(before) {
 		t.Fatalf("state changed after a failed apply:\n%s\n%s", before, after)
@@ -545,7 +545,7 @@ func TestConnsResetOwnOnly(t *testing.T) {
 	c := dial(t, s, "A")
 	c.hello()
 	// 300 is gone: skipped. 200 is B's: the whole request is refused.
-	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100, 200}}), proto.CodeForbidden)
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100, 200}}), proto.Forbidden)
 	if len(f.resets) != 0 {
 		t.Fatalf("reset called: %v", f.resets)
 	}
@@ -554,7 +554,7 @@ func TestConnsResetOwnOnly(t *testing.T) {
 		t.Fatalf("resets %v", f.resets)
 	}
 	f.resetErr = errors.New("SetTcpEntry failed")
-	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.CodeInternal)
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.Internal)
 }
 
 func TestProcOpsErrorCodes(t *testing.T) {
@@ -567,10 +567,10 @@ func TestProcOpsErrorCodes(t *testing.T) {
 	wantOK(t, c.call(proto.OpProcResume, id))
 	wantOK(t, c.call(proto.OpProcTerminate, id))
 	for err, code := range map[error]string{
-		fmt.Errorf("x: %w", ErrNotOwned):            proto.CodeForbidden,
-		fmt.Errorf("x: %w", sysapi.ErrAccessDenied): proto.CodeAccessDenied,
-		fmt.Errorf("x: %w", sysapi.ErrGone):         proto.CodeGone,
-		errors.New("other"):                         proto.CodeInternal,
+		fmt.Errorf("x: %w", ErrNotOwned):            proto.Forbidden,
+		fmt.Errorf("x: %w", sysapi.ErrAccessDenied): proto.AccessDenied,
+		fmt.Errorf("x: %w", sysapi.ErrGone):         proto.Gone,
+		errors.New("other"):                         proto.Internal,
 	} {
 		f.proc.err = err
 		wantCode(t, c.call(proto.OpProcSuspend, id), code)
@@ -593,7 +593,7 @@ func TestBadJSONKeepsConnection(t *testing.T) {
 	if err := proto.ReadMessage(c.c, &r); err != nil {
 		t.Fatal(err)
 	}
-	wantCode(t, r, proto.CodeBadRequest)
+	wantCode(t, r, proto.BadRequest)
 	status(t, c)
 }
 
