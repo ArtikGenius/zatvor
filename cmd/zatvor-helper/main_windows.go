@@ -99,6 +99,7 @@ func startHelper(c config, extraLog io.Writer) (*helper, error) {
 		return nil, fmt.Errorf("network backend: %w", err)
 	}
 	srv := server.New(server.Deps{
+		Admit:    server.CallerCheck{Dir: c.trustDir}.Admit,
 		Verify:   server.CallerCheck{Dir: c.trustDir}.Verify,
 		Apply:    backend.Apply,
 		Reset:    backend.Reset,

@@ -23,9 +23,13 @@ const (
 	CLIExe    = "zatvor.exe"  // hello and status only
 )
 
-// CallerCheck is the real Deps.Verify: a client is served only if its
-// process image is Dir\zatvord.exe (Full) or Dir\zatvor.exe (CLI),
-// compared case-insensitively after GetFinalPathNameByHandle on both. The
+// CallerCheck is the real Deps.Admit and Deps.Verify: a client is served
+// only if its process image is Dir\zatvord.exe (Full) or Dir\zatvor.exe
+// (CLI). The client's raw image path (QueryFullProcessImageName) is
+// compared case-insensitively with the trusted file's
+// GetFinalPathNameByHandle path; the client's path is never opened or
+// resolved, because the client may control the directories on it (a
+// junction swapped in after start would resolve to the trusted file). The
 // owner is the impersonated client token's user SID and logon LUID; its
 // session is the token's session. The process token must have the same
 // SID and session as the impersonation token.
@@ -33,28 +37,52 @@ type CallerCheck struct {
 	Dir string // the helper's own directory, or a test's
 }
 
+// Admit checks the client's image right after accept; it needs nothing
+// from the client.
+func (cc CallerCheck) Admit(c Conn) error {
+	pc, ok := c.(PipeConn)
+	if !ok {
+		return errors.New("not a pipe connection")
+	}
+	_, h, _, err := cc.client(pc)
+	if err != nil {
+		return err
+	}
+	windows.CloseHandle(h)
+	return nil
+}
+
+// client opens the client process and matches its image.
+func (cc CallerCheck) client(pc PipeConn) (pid uint32, h windows.Handle, full bool, err error) {
+	pid, err = pc.ClientPID()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	h, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("client pid %d: OpenProcess: %w", pid, err)
+	}
+	image, err := processImage(h)
+	if err == nil {
+		full, err = cc.match(image)
+	}
+	if err != nil {
+		windows.CloseHandle(h)
+		return 0, 0, false, fmt.Errorf("client pid %d: %w", pid, err)
+	}
+	return pid, h, full, nil
+}
+
 func (cc CallerCheck) Verify(c Conn) (Client, error) {
 	pc, ok := c.(PipeConn)
 	if !ok {
 		return Client{}, errors.New("not a pipe connection")
 	}
-	pid, err := pc.ClientPID()
+	pid, h, full, err := cc.client(pc)
 	if err != nil {
 		return Client{}, err
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return Client{}, fmt.Errorf("client pid %d: OpenProcess: %w", pid, err)
-	}
 	defer windows.CloseHandle(h)
-	image, err := processImage(h)
-	if err != nil {
-		return Client{}, fmt.Errorf("client pid %d: %w", pid, err)
-	}
-	full, err := cc.match(image)
-	if err != nil {
-		return Client{}, fmt.Errorf("client pid %d: %w", pid, err)
-	}
 	psid, psession, err := processToken(h)
 	if err != nil {
 		return Client{}, fmt.Errorf("client pid %d: %w", pid, err)
@@ -85,15 +113,12 @@ func (cc CallerCheck) Verify(c Conn) (Client, error) {
 	return cl, nil
 }
 
-// match reports whether image is the trusted daemon (true) or CLI (false);
-// anything else is an error.
+// match reports whether the raw image path is the trusted daemon (true) or
+// CLI (false); anything else is an error. Only the trusted side is
+// resolved.
 func (cc CallerCheck) match(image string) (full bool, err error) {
 	if cc.Dir == "" {
 		return false, errors.New("no trusted directory")
-	}
-	got, err := finalPath(image)
-	if err != nil {
-		return false, fmt.Errorf("client image: %w", err)
 	}
 	for _, c := range []struct {
 		name string
@@ -103,7 +128,7 @@ func (cc CallerCheck) match(image string) (full bool, err error) {
 		if err != nil {
 			continue // not installed
 		}
-		if strings.EqualFold(got, want) {
+		if sameImagePath(image, want) {
 			return c.full, nil
 		}
 	}

@@ -3,6 +3,8 @@
 package server_test
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +37,9 @@ import (
 // a test run. TestPipeCallerCheck starts copies of the test binary with it.
 const clientEnv = "ZATVOR_HELPER_TEST_CLIENT_PIPE"
 
+// clientWaitEnv=1 makes the client wait for a line on stdin before dialing.
+const clientWaitEnv = "ZATVOR_HELPER_TEST_CLIENT_WAIT"
+
 func TestMain(m *testing.M) {
 	if name := os.Getenv(clientEnv); name != "" {
 		os.Exit(clientMain(name))
@@ -47,26 +53,23 @@ const testPath = `C:\zatvor-helper-systemtest\does-not-exist.exe`
 // clientMain connects to the pipe, sends hello and then blocks.set, and
 // prints one line per reply: "hello=<ok|code>" and "set=<ok|code>".
 func clientMain(name string) int {
-	p, err := windows.UTF16PtrFromString(name)
-	if err != nil {
-		return 3
+	if os.Getenv(clientWaitEnv) == "1" {
+		bufio.NewReader(os.Stdin).ReadString('\n')
 	}
-	h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	f, err := pipe.Dial(name, 10*time.Second)
 	if err != nil {
 		fmt.Printf("dial=%v\n", err)
 		return 3
 	}
-	f := os.NewFile(uintptr(h), name)
 	defer f.Close()
 	call := func(label string, id uint64, op string, args any) bool {
 		b, _ := json.Marshal(args)
-		if err := proto.WriteMessage(f, proto.Request{ID: id, Op: op, Args: b}); err != nil {
-			fmt.Printf("%s=write:%v\n", label, err)
-			return false
-		}
+		// A write error is not final: a refused client gets "forbidden"
+		// before the helper closes, which may beat this write.
+		werr := proto.WriteMessage(f, proto.Request{ID: id, Op: op, Args: b})
 		var r proto.Response
 		if err := proto.ReadMessage(f, &r); err != nil {
-			fmt.Printf("%s=read:%v\n", label, err)
+			fmt.Printf("%s=read:%v (write:%v)\n", label, err, werr)
 			return false
 		}
 		if r.OK {
@@ -117,25 +120,34 @@ type recorder struct {
 // trustDir) on a fresh pipe; Apply and Reset only record.
 func startServer(t *testing.T, trustDir string) (string, *recorder) {
 	t.Helper()
+	rec := &recorder{}
+	check := server.CallerCheck{Dir: trustDir}
+	name := startServerWith(t, pipe.SDDL, rec, check.Admit, func(c server.Conn) (server.Client, error) {
+		cl, err := check.Verify(c)
+		if err != nil {
+			t.Logf("verify refused: %v", err)
+			return cl, err
+		}
+		rec.mu.Lock()
+		rec.clients = append(rec.clients, cl)
+		rec.mu.Unlock()
+		return cl, nil
+	})
+	return name, rec
+}
+
+// startServerWith runs the real core on a fresh pipe with the given DACL
+// and client checks.
+func startServerWith(t *testing.T, sddl string, rec *recorder, admit func(server.Conn) error, verify func(server.Conn) (server.Client, error)) string {
+	t.Helper()
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		t.Fatal(err)
 	}
 	name := `\\.\pipe\zatvor-helper-test-` + hex.EncodeToString(b)
-	rec := &recorder{}
-	check := server.CallerCheck{Dir: trustDir}
 	srv := server.New(server.Deps{
-		Verify: func(c server.Conn) (server.Client, error) {
-			cl, err := check.Verify(c)
-			if err != nil {
-				t.Logf("verify refused: %v", err)
-				return cl, err
-			}
-			rec.mu.Lock()
-			rec.clients = append(rec.clients, cl)
-			rec.mu.Unlock()
-			return cl, nil
-		},
+		Admit:  admit,
+		Verify: verify,
 		Apply: func(rs []rules.Rule) error {
 			rec.mu.Lock()
 			defer rec.mu.Unlock()
@@ -146,14 +158,14 @@ func startServer(t *testing.T, trustDir string) (string, *recorder) {
 		Proc:     server.WinProcOps{},
 		State:    server.FileStore{Path: filepath.Join(t.TempDir(), "state.json")},
 		Sessions: server.LogonSessions,
-		Clock:    server.BootClock{},
+		Clock:    testBoot{},
 		Version:  "systemtest",
 		Logf:     t.Logf,
 	})
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	ln, err := pipe.Listen(name, pipe.SDDL)
+	ln, err := pipe.Listen(name, sddl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +181,7 @@ func startServer(t *testing.T, trustDir string) (string, *recorder) {
 		}
 	}()
 	t.Cleanup(func() { ln.Close(); <-done })
-	return name, rec
+	return name
 }
 
 func runClient(t *testing.T, exe, pipeName string) string {
@@ -248,6 +260,76 @@ func TestPipeCallerCheck(t *testing.T) {
 	}
 }
 
+// TestPipeCallerCheckJunctionSwap: a client started from an untrusted
+// x\zatvord.exe, whose exe is then moved out and whose directory x is
+// replaced by a junction to the trusted directory, is refused: its image
+// path is not resolved through the file system it controls.
+func TestPipeCallerCheckJunctionSwap(t *testing.T) {
+	systest.Require(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	trust := filepath.Join(dir, "trust")
+	x := filepath.Join(dir, "x")
+	copyFile(t, self, filepath.Join(trust, server.DaemonExe))
+	copyFile(t, self, filepath.Join(x, server.DaemonExe))
+	name, rec := startServer(t, trust)
+
+	cmd := exec.Command(filepath.Join(x, server.DaemonExe))
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), clientEnv+"="+name, clientWaitEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+
+	// Move the running exe out, then swap x for a junction to trust.
+	if err := os.Rename(filepath.Join(x, server.DaemonExe), filepath.Join(dir, "moved.exe")); err != nil {
+		t.Fatalf("moving the running exe out: %v", err)
+	}
+	if err := os.Remove(x); err != nil {
+		t.Fatalf("removing x: %v", err)
+	}
+	if o, err := exec.Command("cmd", "/c", "mklink", "/J", x, trust).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J: %v %s", err, o)
+	}
+	a, err1 := os.Stat(filepath.Join(x, server.DaemonExe))
+	b, err2 := os.Stat(filepath.Join(trust, server.DaemonExe))
+	if err1 != nil || err2 != nil || !os.SameFile(a, b) {
+		t.Fatalf("the junction does not lead to the trusted exe: %v %v", err1, err2)
+	}
+	if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid)); err == nil {
+		buf := make([]uint16, windows.MAX_LONG_PATH)
+		n := uint32(len(buf))
+		if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) == nil {
+			t.Logf("client image path after the swap: %s", windows.UTF16ToString(buf[:n]))
+		}
+		windows.CloseHandle(h)
+	}
+
+	stdin.Write([]byte("go\n"))
+	stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("client: %v (output %q)", err, out.String())
+	}
+	if got := strings.ReplaceAll(out.String(), "\r\n", "\n"); got != "hello=forbidden\n" {
+		t.Fatalf("swapped client: %q, want hello=forbidden", got)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.clients) != 0 || len(rec.applied) > 1 {
+		t.Fatalf("the swapped client was served: clients %+v", rec.clients)
+	}
+}
+
 func TestWinProcOpsOwnChild(t *testing.T) {
 	systest.Require(t)
 	id := testguard.Spawn(t, "child")
@@ -311,3 +393,118 @@ func findProcess(t *testing.T, exe string) int {
 	}
 	return 0
 }
+
+var procCreateRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
+
+// withoutAdmins runs fn on a locked thread impersonating this process's
+// token with BUILTIN\Administrators deny-only: a standard user's access to
+// the pipe. It reports whether that token has the Interactive SID.
+func withoutAdmins(t *testing.T, fn func(interactive bool)) {
+	t.Helper()
+	var proc windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY, &proc); err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Close()
+	ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable := []windows.SIDAndAttributes{{Sid: ba}}
+	var restricted windows.Token
+	if r, _, e := procCreateRestrictedToken.Call(uintptr(proc), 0, 1, uintptr(unsafe.Pointer(&disable[0])),
+		0, 0, 0, 0, uintptr(unsafe.Pointer(&restricted))); r == 0 {
+		t.Fatalf("CreateRestrictedToken: %v", e)
+	}
+	defer restricted.Close()
+	var imp windows.Token
+	if err := windows.DuplicateTokenEx(restricted, windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY, nil,
+		windows.SecurityImpersonation, windows.TokenImpersonation, &imp); err != nil {
+		t.Fatal(err)
+	}
+	defer imp.Close()
+	if isAdmin, err := imp.IsMember(ba); err != nil || isAdmin {
+		t.Fatalf("restricted token is still an administrator (%v)", err)
+	}
+	iu, err := windows.CreateWellKnownSid(windows.WinInteractiveSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interactive, err := imp.IsMember(iu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread() // not unlocked: the thread dies with the goroutine if revert fails
+		if err := windows.SetThreadToken(nil, imp); err != nil {
+			t.Errorf("SetThreadToken: %v", err)
+			return
+		}
+		defer func() {
+			if err := windows.RevertToSelf(); err != nil {
+				t.Errorf("RevertToSelf: %v", err)
+				return
+			}
+			runtime.UnlockOSThread()
+		}()
+		fn(interactive)
+	}()
+	<-done
+}
+
+// TestDialWithoutAdministrators: a standard (non-admin) user reaches the
+// helper with pipe.Dial; GENERIC_WRITE (which carries
+// FILE_CREATE_PIPE_INSTANCE) is refused to it.
+func TestDialWithoutAdministrators(t *testing.T) {
+	systest.Require(t)
+	sid, session := ownIdentity(t)
+	served := server.Client{Owner: server.OwnerKey(sid, "0000000000000001"), SID: sid, Session: session}
+	verify := func(server.Conn) (server.Client, error) { return served, nil }
+
+	// The shipped DACL with "interactive users" replaced by this user: the
+	// same access mask, whatever kind of logon the runner has.
+	perUser := strings.Replace(pipe.SDDL, ";;;IU)", ";;;"+sid+")", 1)
+	if perUser == pipe.SDDL {
+		t.Fatalf("SDDL %q has no IU ACE", pipe.SDDL)
+	}
+	sddls := map[string]string{"per-user": perUser}
+	withoutAdmins(t, func(interactive bool) {
+		if interactive {
+			sddls["shipped"] = pipe.SDDL
+		} else {
+			t.Logf("the runner's token has no Interactive SID: the shipped DACL is checked through the per-user copy only")
+		}
+	})
+	for label, sddl := range sddls {
+		name := startServerWith(t, sddl, &recorder{}, nil, verify)
+		withoutAdmins(t, func(bool) {
+			p, _ := windows.UTF16PtrFromString(name)
+			if h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0); err == nil {
+				windows.CloseHandle(h)
+				t.Errorf("%s: GENERIC_WRITE open succeeded without Administrators", label)
+			} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				t.Errorf("%s: GENERIC_WRITE open: %v, want access denied", label, err)
+			}
+			c, err := pipe.Dial(name, 5*time.Second)
+			if err != nil {
+				t.Errorf("%s: Dial without Administrators: %v", label, err)
+				return
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(10 * time.Second))
+			if err := proto.WriteMessage(c, proto.Request{ID: 1, Op: proto.OpHello, Args: json.RawMessage(`{"proto":1}`)}); err != nil {
+				t.Errorf("%s: write hello: %v", label, err)
+				return
+			}
+			var r proto.Response
+			if err := proto.ReadMessage(c, &r); err != nil || !r.OK {
+				t.Errorf("%s: hello = %+v, %v", label, r, err)
+			}
+		})
+	}
+}
+
+// testBoot is the boot identity of the in-process test servers.
+type testBoot = server.BootClock
