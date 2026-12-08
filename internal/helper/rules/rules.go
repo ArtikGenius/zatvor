@@ -76,7 +76,7 @@ type Rule struct {
 	Path     string
 	Action   Action
 	Weight   uint64
-	Loopback bool   // condition: FWP_CONDITION_FLAG_IS_LOOPBACK set
+	Loopback bool   // condition: remote address is loopback (127.0.0.0/8, ::1)
 	Port     uint16 // remote port condition, 0 = none
 }
 

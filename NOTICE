@@ -41,6 +41,17 @@ github.com/tailscale/hujson (BSD-3-Clause)
   parses JSON with comments (VS Code and Claude Code settings) so that they
   are edited in place.
 
+github.com/tailscale/wf (BSD-3-Clause)
+  https://github.com/tailscale/wf  v0.0.0-20261208041903-2a699f50a08e
+  Copyright (c) 2021 The Inet.af AUTHORS. Go module, compiled into
+  zatvor-helper.exe: the Windows Filtering Platform API for per-app network
+  blocks.
+
+go4.org/netipx (BSD-3-Clause)
+  https://github.com/go4org/netipx  v0.0.0-20260823151212-3075585bcbeb
+  Copyright (c) 2020 The Inet.af AUTHORS. Go module, dependency of
+  github.com/tailscale/wf, compiled into zatvor-helper.exe.
+
 Prototype-only components (proto/tun, stage 0c; not part of any Zatvor
 release unless ADR 0003 picks variant B):
 
