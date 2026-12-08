@@ -68,6 +68,8 @@ export const SCENARIOS = [
   "health",
   "health-hide",
   "health-empty",
+  // The safe build's history: its app actions are marked as only recorded.
+  "health-safe",
   "checks-mixed",
   "checks-unknown",
   // A fresh daemon as Go encodes it: settings and protection send every empty list as null.
@@ -349,7 +351,7 @@ function healthChecks(): ProtectionView["checks"] {
   };
 }
 
-function healthScript(s: "health" | "health-hide" | "health-empty" | "checks-mixed" | "checks-unknown"): Script {
+function healthScript(s: "health" | "health-hide" | "health-empty" | "health-safe" | "checks-mixed" | "checks-unknown"): Script {
   let checks = healthChecks();
   let warnings: string[] = [];
   const empty: CheckView = { status: "", at: "0001-01-01T00:00:00Z", gen: 0 };
@@ -373,7 +375,7 @@ function healthScript(s: "health" | "health-hide" | "health-empty" | "checks-mix
     trusted: [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }],
     gateway: "3c:84:6a:5e:10:f2",
     stats: s === "health-empty" ? ZERO_STATS : WEEK,
-    history: s === "health-empty" ? [] : EVENTS(),
+    history: s === "health-empty" ? [] : s === "health-safe" ? EVENTS().map((e) => (["frozen", "resumed", "closed"].includes(e.kind) ? { ...e, safe: true } : e)) : EVENTS(),
   };
 }
 
@@ -543,6 +545,7 @@ function script(s: Scenario): Script {
     case "health":
     case "health-hide":
     case "health-empty":
+    case "health-safe":
     case "checks-mixed":
     case "checks-unknown":
       return healthScript(s);

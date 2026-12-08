@@ -715,6 +715,7 @@
   "hist.empty.filtered": "В этой группе событий нет.",
   "hist.list": "События",
   "hist.dur": "длилось {d}",
+  "hist.safe": "(пробная сборка: только запись, ничего не сделано)",
   "hist.group": "Группа «{name}»",
   "hist.ev.tunnel_down": "Туннель упал",
   "hist.ev.tunnel_up": "Туннель вернулся",

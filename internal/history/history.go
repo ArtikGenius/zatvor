@@ -53,6 +53,19 @@ type Event struct {
 	Dur time.Duration
 	// Exit is the exit country or label the event concerns, when known.
 	Exit string
+	// Safe marks an app action (AppAction) taken in safe mode: it was only
+	// recorded, no process was frozen, resumed or closed.
+	Safe bool
+}
+
+// AppAction reports whether kind is an action on the apps' processes:
+// one that safe mode only records.
+func AppAction(kind string) bool {
+	switch kind {
+	case KindFrozen, KindFreezeFailed, KindResumed, KindClosed:
+		return true
+	}
+	return false
 }
 
 // eventJSON is Event on disk and on the wire; Dur is in milliseconds.
@@ -64,10 +77,11 @@ type eventJSON struct {
 	Reason string    `json:"reason,omitempty"`
 	DurMs  int64     `json:"durMs,omitempty"`
 	Exit   string    `json:"exit,omitempty"`
+	Safe   bool      `json:"safe,omitempty"`
 }
 
 func (e Event) MarshalJSON() ([]byte, error) {
-	return json.Marshal(eventJSON{e.At, e.Kind, e.Group, e.Apps, e.Reason, e.Dur.Milliseconds(), e.Exit})
+	return json.Marshal(eventJSON{e.At, e.Kind, e.Group, e.Apps, e.Reason, e.Dur.Milliseconds(), e.Exit, e.Safe})
 }
 
 func (e *Event) UnmarshalJSON(b []byte) error {
@@ -75,7 +89,7 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
 	}
-	*e = Event{j.At, j.Kind, j.Group, j.Apps, j.Reason, time.Duration(j.DurMs) * time.Millisecond, j.Exit}
+	*e = Event{j.At, j.Kind, j.Group, j.Apps, j.Reason, time.Duration(j.DurMs) * time.Millisecond, j.Exit, j.Safe}
 	return nil
 }
 

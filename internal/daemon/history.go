@@ -19,6 +19,9 @@ func (b *backend) record(e history.Event) {
 	if e.At.IsZero() {
 		e.At = now
 	}
+	if b.safe && history.AppAction(e.Kind) {
+		e.Safe = true // safe mode froze or closed nothing: it only recorded
+	}
 	b.hist.Add(e)
 	if n := b.notifier.Decide(e, now); n != nil {
 		b.fan.publish(api.NotifyEvent(*n))

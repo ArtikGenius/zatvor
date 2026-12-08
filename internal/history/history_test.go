@@ -1,6 +1,7 @@
 package history
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -236,6 +237,45 @@ func TestFrozenNoticeSaysWhy(t *testing.T) {
 		got := n.Decide(Event{Kind: KindFrozen, Apps: []string{"Claude"}, Reason: reason}, t0)
 		if got == nil || got.Text["ru"] != want[0] || got.Text["en"] != want[1] {
 			t.Errorf("reason %q: %+v, want %q / %q", reason, got, want[0], want[1])
+		}
+	}
+}
+
+func TestSafeClosesAreNotCounted(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	ev := []Event{
+		{At: now.Add(-time.Hour), Kind: KindClosed, Apps: []string{"Claude"}},
+		{At: now.Add(-2 * time.Hour), Kind: KindClosed, Apps: []string{"Claude"}, Safe: true},
+		{At: now.Add(-3 * time.Hour), Kind: KindClosed, Safe: true},
+	}
+	if s := ComputeStats(ev, now); s.Closed != 1 {
+		t.Fatalf("closed %d, want 1: safe mode closed nothing", s.Closed)
+	}
+}
+
+func TestSafeRoundTrip(t *testing.T) {
+	in := Event{At: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), Kind: KindFrozen, Safe: true}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"safe":true`) {
+		t.Fatalf("json %s", b)
+	}
+	var out Event
+	if err := json.Unmarshal(b, &out); err != nil || !out.Safe {
+		t.Fatalf("round trip %+v %v", out, err)
+	}
+	b, _ = json.Marshal(Event{Kind: KindFrozen})
+	if strings.Contains(string(b), "safe") {
+		t.Fatalf("a live event says safe: %s", b)
+	}
+}
+
+func TestAppAction(t *testing.T) {
+	for k, want := range map[string]bool{KindFrozen: true, KindFreezeFailed: true, KindResumed: true, KindClosed: true, KindTunnelDown: false, KindLeak: false, KindProfile: false} {
+		if AppAction(k) != want {
+			t.Errorf("AppAction(%q) = %v", k, !want)
 		}
 	}
 }

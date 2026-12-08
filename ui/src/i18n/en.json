@@ -715,6 +715,7 @@
   "hist.empty.filtered": "No events of this kind.",
   "hist.list": "Events",
   "hist.dur": "lasted {d}",
+  "hist.safe": "(safe build: recorded only, nothing was done)",
   "hist.group": "Group \"{name}\"",
   "hist.ev.tunnel_down": "The tunnel dropped",
   "hist.ev.tunnel_up": "The tunnel came back",

@@ -142,6 +142,18 @@ test("history: newest first with time and duration; a filter shows one kind", as
   await expect(page.locator("#history-list .event")).toHaveCount(9);
 });
 
+test("history-safe: the safe build's app actions say they were only recorded", async ({ page }) => {
+  await panel(page, "health-safe", "stats");
+  await expect(page.locator(".event[data-kind=closed]")).toContainText(ru["hist.safe"]);
+  await expect(page.locator(".event[data-kind=frozen]").first()).toContainText(ru["hist.safe"]);
+  await expect(page.locator(".event[data-kind=tunnel_up] .event-safe")).toHaveCount(0);
+});
+
+test("history: real app actions carry no safe-build note", async ({ page }) => {
+  await panel(page, "health", "stats");
+  await expect(page.locator("#history-list .event-safe")).toHaveCount(0);
+});
+
 test("hide-ip: no IP or MAC text anywhere in the popup and the panel when screen-share mode is on", async ({ page }) => {
   const ip4 = /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/;
   const mac = /\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b/i;

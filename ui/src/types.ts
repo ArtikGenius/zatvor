@@ -306,6 +306,8 @@ export interface HistoryEvent {
   /** The length of the pause a tunnel_up ends, in ms. */
   durMs?: number;
   exit?: string;
+  /** An app action of the safe build: only recorded, nothing was frozen or closed. */
+  safe?: boolean;
 }
 
 /** GET stats: the VPN health of the last week (internal/history Stats). */

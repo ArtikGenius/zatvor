@@ -15,7 +15,8 @@ type Stats struct {
 	Drops, DropsPrevWeek int
 	// AvgPause averages the Dur of the tunnel_up events of the last 7 days.
 	AvgPause time.Duration
-	// Closed counts closed events (one per event, not per app).
+	// Closed counts closed events (one per event, not per app); those of
+	// safe mode closed nothing and are not counted.
 	Closed int
 	// ByHour counts tunnel_down events by local hour of the day.
 	ByHour [24]int
@@ -50,7 +51,9 @@ func ComputeStats(events []Event, now time.Time) Stats {
 				pauses += e.Dur
 				ups++
 			case KindClosed:
-				s.Closed++
+				if !e.Safe {
+					s.Closed++
+				}
 			}
 		case e.At.After(prev) && e.Kind == KindTunnelDown:
 			s.DropsPrevWeek++
