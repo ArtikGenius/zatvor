@@ -1,6 +1,7 @@
 import { buildChecks, type CheckItem } from "../checks";
 import { formatWhen } from "../format";
 import { getLang, t } from "../i18n";
+import { protectionOnly } from "../protection";
 import { store, type Snapshot } from "../store";
 import { useNow } from "../useNow";
 
@@ -56,7 +57,7 @@ export function Checks({ snap }: { snap: Snapshot }) {
       <div class="page-head">
         <h1>{t("chk.title")}</h1>
         <div class="page-actions">
-          <button class="button" id="check-now" disabled={snap.checking || snap.state?.phase === "disconnected"} onClick={() => void store.check()}>
+          <button class="button" id="check-now" disabled={snap.checking || (snap.state?.phase === "disconnected" && !protectionOnly(snap.protection))} onClick={() => void store.check()}>
             {snap.checking ? t("chk.running") : t("chk.now")}
           </button>
         </div>

@@ -1,6 +1,7 @@
 import { countryName, formatBytes, formatDate, formatDuration, formatSpeed, formatWhen } from "../format";
 import { errorText, getLang, t } from "../i18n";
 import { Iris, toneOf } from "../popup/Iris";
+import { canCheck } from "../protection";
 import { store, type Snapshot } from "../store";
 import type { EngineState, SubscriptionInfo } from "../types";
 import { useNow } from "../useNow";
@@ -71,7 +72,7 @@ function Hero({ snap, now }: { snap: Snapshot; now: number }) {
         )}
       </div>
       <div class="panel-hero-actions">
-        <button class="button button-lg" disabled={st.phase !== "connected" || snap.checking} onClick={() => void store.check()}>
+        <button class="button button-lg" disabled={!canCheck(st.phase, snap.protection, !!snap.checking)} onClick={() => void store.check()}>
           {t("ov.check")}
         </button>
         <button class="button button-lg button-strong" disabled={!live && !store.activeId()} onClick={() => void store.toggle()}>

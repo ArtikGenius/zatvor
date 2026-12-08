@@ -355,3 +355,18 @@ test.describe("screenshots", () => {
     }
   }
 });
+
+test("protection-only, nothing running: no endless connecting, and Проверить fills the address", async ({ page }) => {
+  await page.goto("/popup.html?fake=protection-only-idle");
+  await page.locator("#state-line").waitFor();
+  await expect(page.locator("#state-line")).toHaveText("Защита включена");
+  await expect(page.locator("#only-note")).toContainText("пока работает защищаемая программа");
+  const check = page.locator("#check");
+  await expect(check).toBeEnabled();
+  await check.click();
+  await expect(page.locator("#exit-ip")).toHaveText("185.12.40.17");
+  await expect(page.locator("#only-note")).toHaveCount(0);
+  // The panel's Проверка screen checks too, with our tunnel off.
+  await page.goto("/panel.html?fake=protection-only-idle#checks");
+  await expect(page.locator("#check-now")).toBeEnabled();
+});

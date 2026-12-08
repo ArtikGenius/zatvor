@@ -7,6 +7,7 @@ All notable changes to Zatvor are recorded here.
 ### Fixes after stage 2 acceptance
 
 - Панели Программы, Разрешённые адреса и Сети были пустыми на свежей установке: the daemon sent empty lists of the protection settings and state as JSON `null` (Go nil slices), and the panel read them as arrays and failed to render. The daemon now always sends `[]`; the UI also turns `null` lists into arrays where the data arrives, and a section that fails to render shows an error instead of an empty pane, and no longer blanks the next section.
+- «Только защита» без запущенных защищаемых программ: the popup said «Подключаюсь… / Проверяю адрес…» forever and «Проверить» was greyed out. The address is probed only for running protected apps, and the button waited for our tunnel, which this mode does not use. «Проверить» (popup, Обзор, Проверка) now checks the address once on the system path in this mode (`protect.CheckAddress`), and the popup says «Защита включена» with a hint to press it instead of an endless spinner; a check that got no answer says so.
 - Tests: Go tests that the protection settings and state carry no `null`; a Playwright test that opens every panel section against responses shaped like a fresh Go daemon; the Windows selftest now opens every panel section against the live daemon.
 
 ### Stage 2 (app protection, Windows)

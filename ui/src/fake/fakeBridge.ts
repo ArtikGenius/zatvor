@@ -55,6 +55,8 @@ export const SCENARIOS = [
   "protected-safe",
   "paused-safe",
   "protection-only",
+  // The same with no protected app running: no address until "Проверить".
+  "protection-only-idle",
   "elevated",
   "bypass",
   "giveup",
@@ -475,6 +477,16 @@ function script(s: Scenario): Script {
         rules: [{ tunnelOnly: false, countries: ["DE", "NL"], cidrs: [] }],
       };
     }
+    case "protection-only-idle": {
+      const apps = [app("claude", "Claude", "not_running", 0), app("chatgpt", "ChatGPT", "not_running", 0)];
+      const base_ = protectionView([group("g1", "Claude и ChatGPT", apps, { state: "idle" })], { mode: "protection-only" });
+      return {
+        state: base("disconnected"),
+        devTools: false,
+        protection: { ...base_, checks: { ...base_.checks, tunnel: { status: "", at: "0001-01-01T00:00:00Z", gen: 0 } } },
+        rules: [{ tunnelOnly: false, countries: ["NL"], cidrs: [] }],
+      };
+    }
     case "elevated":
       return {
         state: connected(),
@@ -690,6 +702,12 @@ export function fakeBridge(name: string): Bridge {
         }
         case "check": {
           const check = { status: "ok" as const, ipv4: "185.12.40.17", at: new Date().toISOString() };
+          if (prot?.enabled && prot.mode === "protection-only") {
+            // The system path, not our tunnel (protect.CheckAddress).
+            await wait(150);
+            setProt({ ...prot, checks: { ...prot.checks, tunnel: ck("ok", { value: check.ipv4, country: "NL", at: check.at }) } });
+            return { ...check, gen: 1 } as T;
+          }
           setState({ ...state, check });
           return { ...check, gen: 1 } as T;
         }

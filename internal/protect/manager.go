@@ -1771,6 +1771,44 @@ func (m *Manager) Pause(d time.Duration) error {
 	return nil
 }
 
+// CheckAddress is "Проверить" in the protection-only mode: one check of
+// the address on the system path, the way the apps that use the system
+// proxy go. The user asked for it, so it runs also while no protected app
+// is running (the regular rounds probe only for running apps, README
+// "What Zatvor sends"); its result is the hero's address and the IPv4 and
+// IPv6 checks. ok is false outside the protection-only mode.
+func (m *Manager) CheckAddress(ctx context.Context) (res engine.CheckResult, ok bool) {
+	m.mu.Lock()
+	if !m.p.Enabled || m.p.Mode != settings.ModeProtectionOnly {
+		m.mu.Unlock()
+		return engine.CheckResult{}, false
+	}
+	m.seq++
+	r := round{paths: []PathSpec{{Kind: PathSystem}}, scoped: true, seq: m.seq}
+	ps := m.d.Probe
+	m.mu.Unlock()
+
+	out := runRound(ctx, ps, r)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.d.Clock.Now()
+	m.updateChecks(now, out)
+	m.changed()
+	pair := out.ip[r.paths[0]]
+	v6 := pair.ipv6()
+	res = engine.CheckResult{Status: engine.Status(pair.v4.Status), IPv6Status: engine.Status(v6.Status), At: now}
+	if len(pair.v4.Answers) > 0 {
+		res.IPv4 = pair.v4.Answers[0].Addr.String()
+		c := m.ipCheck(pair.v4, now)
+		res.Agree, res.Total = c.Agree, c.Total
+	}
+	if len(v6.Answers) > 0 {
+		res.IPv6 = v6.Answers[0].Addr.String()
+	}
+	return res, true
+}
+
 // Resume ends a pause early.
 func (m *Manager) Resume() {
 	m.mu.Lock()

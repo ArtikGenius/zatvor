@@ -125,6 +125,8 @@
   "protect.only.text": "Another client holds the tunnel (Happ, the system proxy). Zatvor checks the address the same way your apps do.",
   "protect.only.help": "How to protect apps that do not see the proxy",
   "protect.only.checking": "Checking the address…",
+  "protect.only.idle": "The address is checked while a protected app runs. Press \"Check\" to check it now.",
+  "protect.only.unknown": "Could not get the address. Make sure your VPN is on and press \"Check\".",
   "protect.pause.menu": "Pause protection",
   "protect.pause.15": "For 15 minutes",
   "protect.pause.60": "For 1 hour",

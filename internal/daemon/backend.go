@@ -523,12 +523,19 @@ func (b *backend) Show() {
 // journal and stops the API, and Run returns nil.
 func (b *backend) Quit() { b.onQuit() }
 
-// Check runs a fresh tunnel check through the connected tunnel.
+// Check runs a fresh tunnel check through the connected tunnel; in the
+// protection-only mode, where another client holds the tunnel, it checks
+// the address on the system path instead (protect.CheckAddress).
 func (b *backend) Check(ctx context.Context) (engine.CheckResult, error) {
 	ctx, done, err := b.enter(ctx)
 	defer done()
 	if err != nil {
 		return engine.CheckResult{}, err
+	}
+	if b.prot != nil {
+		if res, ok := b.prot.CheckAddress(ctx); ok {
+			return res, nil
+		}
 	}
 	return b.eng.Recheck(ctx)
 }
