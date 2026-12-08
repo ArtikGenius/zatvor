@@ -31,11 +31,13 @@ func (l Level) rank() int {
 	return 0
 }
 
+// GroupBlock is one group's desired block. Its JSON form is the helper
+// wire form (blocks.set, status, state.json).
 type GroupBlock struct {
-	Group             string   // stable group id
-	Paths             []string // absolute exe paths, Windows form
-	Level             Level
-	DenyLoopbackPorts []uint16 // used only by "cut"
+	Group             string   `json:"group"` // stable group id
+	Paths             []string `json:"paths"` // absolute exe paths, Windows form
+	Level             Level    `json:"level"`
+	DenyLoopbackPorts []uint16 `json:"denyLoopbackPorts,omitempty"` // used only by "cut"
 }
 
 type Action string
