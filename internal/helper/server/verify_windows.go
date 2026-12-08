@@ -17,19 +17,14 @@ type PipeConn interface {
 	Impersonate(func(windows.Token) error) error
 }
 
-// Executable names the caller check trusts, in the helper's directory.
-const (
-	DaemonExe = "zatvord.exe" // full access
-	CLIExe    = "zatvor.exe"  // hello and status only
-)
-
 // CallerCheck is the real Deps.Admit and Deps.Verify: a client is served
 // only if its process image is Dir\zatvord.exe (Full) or Dir\zatvor.exe
-// (CLI). The client's raw image path (QueryFullProcessImageName) is
-// compared case-insensitively with the trusted file's
-// GetFinalPathNameByHandle path; the client's path is never opened or
-// resolved, because the client may control the directories on it (a
-// junction swapped in after start would resolve to the trusted file). The
+// (CLI). The client's raw image path (QueryFullProcessImageName), with
+// only its 8.3 short names expanded (GetLongPathName), is compared
+// case-insensitively with the trusted file's GetFinalPathNameByHandle
+// path; the client's path is never opened or resolved through links,
+// because the client may control the directories on it (a junction swapped
+// in after start would resolve to the trusted file). The
 // owner is the impersonated client token's user SID and logon LUID; its
 // session is the token's session. The process token must have the same
 // SID and session as the impersonation token.
@@ -114,25 +109,36 @@ func (cc CallerCheck) Verify(c Conn) (Client, error) {
 }
 
 // match reports whether the raw image path is the trusted daemon (true) or
-// CLI (false); anything else is an error. Only the trusted side is
-// resolved.
+// CLI (false); anything else is an error. The client's path only has its
+// 8.3 names expanded (longPath); only the trusted side is resolved.
 func (cc CallerCheck) match(image string) (full bool, err error) {
 	if cc.Dir == "" {
 		return false, errors.New("no trusted directory")
 	}
-	for _, c := range []struct {
-		name string
-		full bool
-	}{{DaemonExe, true}, {CLIExe, false}} {
-		want, err := finalPath(filepath.Join(cc.Dir, c.name))
-		if err != nil {
-			continue // not installed
-		}
-		if sameImagePath(image, want) {
-			return c.full, nil
-		}
+	return matchImage(image, longPath, func(name string) (string, error) {
+		return finalPath(filepath.Join(cc.Dir, name))
+	})
+}
+
+// longPath is GetLongPathName: 8.3 short components expanded to their long
+// names. It looks each component up in its parent directory and returns
+// the entry's own long name, so a junction or symbolic link on the path
+// stays as named and is never replaced by its target (unlike
+// GetFinalPathNameByHandle, which must never see a client's path).
+func longPath(p string) (string, error) {
+	p16, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return "", err
 	}
-	return false, errors.New("client image is not a trusted Zatvor executable")
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(p16, &buf[0], uint32(len(buf)))
+	if err != nil {
+		return "", fmt.Errorf("GetLongPathName: %w", err)
+	}
+	if n == 0 || int(n) >= len(buf) {
+		return "", errors.New("GetLongPathName: path too long")
+	}
+	return windows.UTF16ToString(buf[:n]), nil
 }
 
 // GetFinalPathNameByHandle flags.

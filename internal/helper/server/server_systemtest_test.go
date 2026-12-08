@@ -224,6 +224,12 @@ func TestPipeCallerCheck(t *testing.T) {
 		copyFile(t, self, p)
 	}
 	name, rec := startServer(t, trust)
+	// The two sides of the comparison: the client's image path is the path
+	// it was started with (often with 8.3 names on the runner), expanded by
+	// GetLongPathName; the trusted side is GetFinalPathNameByHandle.
+	long, lerr := server.LongPath(daemon)
+	final, ferr := server.FinalPath(daemon)
+	t.Logf("daemon started as %s; long %q (%v); trusted final %q (%v)", daemon, long, lerr, final, ferr)
 
 	// The daemon copy in the trusted directory is served in full.
 	if out := runClient(t, daemon, name); out != "hello=ok\nset=ok\n" {
@@ -265,6 +271,14 @@ func TestPipeCallerCheck(t *testing.T) {
 // x\zatvord.exe, whose exe is then moved out and whose directory x is
 // replaced by a junction to the trusted directory, is refused: its image
 // path is not resolved through the file system it controls.
+//
+// On the Windows Server runner (CI run 48182082834) QueryFullProcessImageName
+// already reports the image's current name after the rename (...\moved.exe),
+// so this refusal does not depend on the caller check alone there. The test
+// stays as a guard for Windows versions that report the name the process
+// was started with (...\x\zatvord.exe, which now leads through the junction
+// to the trusted file): GetLongPathName keeps x as named, and
+// GetFinalPathNameByHandle is never applied to a client's path.
 func TestPipeCallerCheckJunctionSwap(t *testing.T) {
 	systest.Require(t)
 	self, err := os.Executable()
@@ -311,7 +325,9 @@ func TestPipeCallerCheckJunctionSwap(t *testing.T) {
 		buf := make([]uint16, windows.MAX_LONG_PATH)
 		n := uint32(len(buf))
 		if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) == nil {
-			t.Logf("client image path after the swap: %s", windows.UTF16ToString(buf[:n]))
+			raw := windows.UTF16ToString(buf[:n])
+			long, err := server.LongPath(raw)
+			t.Logf("client image path after the swap: %s; long %q (%v)", raw, long, err)
 		}
 		windows.CloseHandle(h)
 	}

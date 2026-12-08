@@ -13,3 +13,8 @@ func TargetInfoOf(pid int) (TargetInfo, error) {
 	defer windows.CloseHandle(h)
 	return targetInfo(h)
 }
+
+// LongPath and FinalPath are the two sides of the caller check's image
+// comparison, for the system tests' diagnostics.
+func LongPath(p string) (string, error)  { return longPath(p) }
+func FinalPath(p string) (string, error) { return finalPath(p) }
