@@ -1,7 +1,9 @@
-// Package pipe is the helper's named-pipe listener (Windows): synchronous
-// I/O, one connection per Accept, a DACL from SDDL, remote clients
-// rejected, and the client's identity (process id, impersonation token).
-// Other OSes have no implementation: Listen returns ErrUnsupported.
+// Package pipe is the helper's named pipe (Windows): a listener with one
+// connection per Accept, a DACL from SDDL and remote clients rejected; the
+// client's identity (process id, impersonation token); Dial for clients;
+// overlapped I/O, so that SetDeadline can cancel a read or write that a
+// silent peer would otherwise block forever.
+// Other OSes have no implementation: Listen and Dial return ErrUnsupported.
 package pipe
 
 import "errors"
