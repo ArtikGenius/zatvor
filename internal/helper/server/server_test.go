@@ -1,0 +1,614 @@
+package server
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/helper/proto"
+	"github.com/ArtikGenius/zatvor/internal/helper/rules"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+// fakes records every dependency call.
+type fakes struct {
+	mu        sync.Mutex
+	verifyErr error
+	clients   map[string]Client // Verify answers by conn name
+	applyErr  error
+	applied   [][]rules.Rule
+	resetErr  error
+	resets    [][]int
+	sessions  map[string]bool
+	boot      time.Time
+	proc      *fakeProc
+	verified  int
+}
+
+type fakeProc struct {
+	mu    sync.Mutex
+	calls []string
+	owner map[int]string // pid -> SID
+	err   error
+}
+
+func (p *fakeProc) do(op string, c Client, id sysapi.ProcID) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, fmt.Sprintf("%s %d %s", op, id.PID, c.Owner))
+	return p.err
+}
+func (p *fakeProc) Suspend(c Client, id sysapi.ProcID) error   { return p.do("suspend", c, id) }
+func (p *fakeProc) Resume(c Client, id sysapi.ProcID) error    { return p.do("resume", c, id) }
+func (p *fakeProc) Terminate(c Client, id sysapi.ProcID) error { return p.do("terminate", c, id) }
+func (p *fakeProc) Owned(c Client, pid int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sid, ok := p.owner[pid]
+	if !ok {
+		return fmt.Errorf("pid %d: %w", pid, sysapi.ErrGone)
+	}
+	if sid != c.SID {
+		return fmt.Errorf("pid %d: %w", pid, ErrNotOwned)
+	}
+	return nil
+}
+
+type namedConn struct {
+	net.Conn
+	name string
+}
+
+var (
+	userA = Client{Owner: "S-1-5-21-1-1001:000000000000aaaa", SID: "S-1-5-21-1-1001", Session: 1, Full: true}
+	userB = Client{Owner: "S-1-5-21-1-1002:000000000000bbbb", SID: "S-1-5-21-1-1002", Session: 2, Full: true}
+	cliA  = Client{Owner: userA.Owner, SID: userA.SID, Session: 1, Full: false}
+)
+
+type bootClock time.Time
+
+func (b bootClock) BootTime() time.Time { return time.Time(b) }
+
+func newFakes(t *testing.T) (*fakes, string) {
+	t.Helper()
+	f := &fakes{
+		clients:  map[string]Client{"A": userA, "B": userB, "cliA": cliA},
+		sessions: map[string]bool{"000000000000aaaa": true, "000000000000bbbb": true},
+		boot:     time.Unix(1765000000, 0),
+		proc:     &fakeProc{owner: map[int]string{100: userA.SID, 200: userB.SID}},
+	}
+	return f, filepath.Join(t.TempDir(), "state.json")
+}
+
+func (f *fakes) deps(statePath string) Deps {
+	return Deps{
+		Verify: func(c Conn) (Client, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.verified++
+			if f.verifyErr != nil {
+				return Client{}, f.verifyErr
+			}
+			return f.clients[c.(*namedConn).name], nil
+		},
+		Apply: func(rs []rules.Rule) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.applyErr != nil {
+				return f.applyErr
+			}
+			f.applied = append(f.applied, append([]rules.Rule(nil), rs...))
+			return nil
+		},
+		Reset: func(pids []int) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.resets = append(f.resets, append([]int(nil), pids...))
+			return f.resetErr
+		},
+		Proc:     f.proc,
+		State:    FileStore{Path: statePath},
+		Sessions: func() map[string]bool { f.mu.Lock(); defer f.mu.Unlock(); return f.sessions },
+		Clock:    bootClock(f.boot),
+		Version:  "1.2.3",
+	}
+}
+
+func (f *fakes) lastApplied(t *testing.T) []rules.Rule {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.applied) == 0 {
+		t.Fatal("Apply never called")
+	}
+	return f.applied[len(f.applied)-1]
+}
+
+func (f *fakes) applyCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.applied)
+}
+
+// client is the test side of one connection.
+type client struct {
+	t    *testing.T
+	c    net.Conn
+	next uint64
+	done chan struct{}
+}
+
+func dial(t *testing.T, s *Server, name string) *client {
+	t.Helper()
+	cs, ss := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); s.Serve(&namedConn{Conn: ss, name: name}) }()
+	cl := &client{t: t, c: cs, done: done}
+	t.Cleanup(func() { cs.Close(); <-done })
+	_ = cs.SetDeadline(time.Now().Add(10 * time.Second))
+	return cl
+}
+
+func (c *client) call(op string, args any) proto.Response {
+	c.t.Helper()
+	c.next++
+	req := proto.Request{ID: c.next, Op: op}
+	if args != nil {
+		b, err := json.Marshal(args)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		req.Args = b
+	}
+	if err := proto.WriteMessage(c.c, req); err != nil {
+		c.t.Fatalf("%s: write: %v", op, err)
+	}
+	var resp proto.Response
+	if err := proto.ReadMessage(c.c, &resp); err != nil {
+		c.t.Fatalf("%s: read: %v", op, err)
+	}
+	if resp.ID != req.ID {
+		c.t.Fatalf("%s: response id %d, want %d", op, resp.ID, req.ID)
+	}
+	return resp
+}
+
+func (c *client) hello() {
+	c.t.Helper()
+	if r := c.call(proto.OpHello, proto.HelloArgs{Proto: proto.Version}); !r.OK {
+		c.t.Fatalf("hello: %+v", r.Error)
+	}
+}
+
+func wantCode(t *testing.T, r proto.Response, code string) {
+	t.Helper()
+	if r.OK || r.Error == nil || r.Error.Code != code {
+		t.Fatalf("response %+v (error %+v), want error %q", r, r.Error, code)
+	}
+}
+
+func wantOK(t *testing.T, r proto.Response) {
+	t.Helper()
+	if !r.OK {
+		t.Fatalf("response error %+v", r.Error)
+	}
+}
+
+func start(t *testing.T, f *fakes, statePath string) *Server {
+	t.Helper()
+	s := New(f.deps(statePath))
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return s
+}
+
+func cut(group string, paths ...string) rules.GroupBlock {
+	return rules.GroupBlock{Group: group, Paths: paths, Level: rules.LevelCut, DenyLoopbackPorts: []uint16{10808}}
+}
+
+func status(t *testing.T, c *client) proto.StatusResult {
+	t.Helper()
+	r := c.call(proto.OpStatus, nil)
+	wantOK(t, r)
+	var st proto.StatusResult
+	if err := json.Unmarshal(r.Result, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestRefusesUnverified(t *testing.T) {
+	f, sp := newFakes(t)
+	s := New(f.deps(sp))
+	f.verifyErr = errors.New("image is not zatvord.exe")
+	c := dial(t, s, "A")
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.CodeForbidden)
+	// The connection is closed after the refusal.
+	if _, err := proto.ReadFrame(c.c); err == nil {
+		t.Fatal("connection still open after forbidden")
+	}
+	if f.applyCount() != 0 || len(f.resets) != 0 || len(f.proc.calls) != 0 {
+		t.Fatalf("deps called: apply %d reset %d proc %v", f.applyCount(), len(f.resets), f.proc.calls)
+	}
+	if _, err := os.Stat(sp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state written: %v", err)
+	}
+}
+
+func TestCLIOnlyHelloStatus(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	n := f.applyCount()
+	c := dial(t, s, "cliA")
+	c.hello()
+	status(t, c)
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.CodeForbidden)
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.CodeForbidden)
+	wantCode(t, c.call(proto.OpProcSuspend, sysapi.ProcID{PID: 100, Created: time.Now()}), proto.CodeForbidden)
+	if f.applyCount() != n || len(f.resets) != 0 || len(f.proc.calls) != 0 {
+		t.Fatal("CLI changed something")
+	}
+}
+
+func rulePaths(rs []rules.Rule) map[string]bool {
+	m := map[string]bool{}
+	for _, r := range rs {
+		m[r.Path] = true
+	}
+	return m
+}
+
+func TestOwnersIsolated(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	a, b := dial(t, s, "A"), dial(t, s, "B")
+	a.hello()
+	b.hello()
+	wantOK(t, a.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
+	wantOK(t, b.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\b.exe`)}}))
+
+	want := append(rules.Compile(userA.Owner, []rules.GroupBlock{cut("g", `C:\a.exe`)}),
+		rules.Compile(userB.Owner, []rules.GroupBlock{cut("g", `C:\b.exe`)})...)
+	if got := f.lastApplied(t); !sameRules(got, want) {
+		t.Fatalf("Apply got %d rules, want the union %d", len(got), len(want))
+	}
+	// A replaces its set with nothing: B's rules stay.
+	wantOK(t, a.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: nil}))
+	if p := rulePaths(f.lastApplied(t)); p[`C:\a.exe`] || !p[`C:\b.exe`] {
+		t.Fatalf("after A cleared: paths %v", p)
+	}
+	// Status shows only own blocks, and the owner count.
+	stA, stB := status(t, a), status(t, b)
+	if len(stA.Blocks) != 0 || stA.Owners != 1 || stA.WFP != proto.WFPOK || stA.Version != "1.2.3" {
+		t.Fatalf("A status %+v", stA)
+	}
+	if len(stB.Blocks) != 1 || stB.Blocks[0].Paths[0] != `C:\b.exe` {
+		t.Fatalf("B status %+v", stB)
+	}
+}
+
+func sameRules(a, b []rules.Rule) bool {
+	ka, kb := map[string]rules.Rule{}, map[string]rules.Rule{}
+	for _, r := range a {
+		ka[r.Key] = r
+	}
+	for _, r := range b {
+		kb[r.Key] = r
+	}
+	return len(a) == len(b) && reflect.DeepEqual(ka, kb)
+}
+
+func TestBadRequestBeforeApply(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	n := f.applyCount()
+	c := dial(t, s, "A")
+	c.hello()
+	for _, bad := range []rules.GroupBlock{
+		{Group: "g", Paths: []string{`relative\a.exe`}, Level: rules.LevelCut},
+		{Group: "g", Paths: []string{`C:\a\..\b.exe`}, Level: rules.LevelCut},
+		{Group: "g", Paths: []string{`C:\a.exe`}, Level: "everything"},
+		{Group: "", Paths: []string{`C:\a.exe`}, Level: rules.LevelCut},
+	} {
+		wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{bad}}), proto.CodeBadRequest)
+	}
+	// Malformed and unknown-field args, unknown ops.
+	wantCode(t, c.call(proto.OpBlocksSet, map[string]any{"blocks": "x"}), proto.CodeBadRequest)
+	wantCode(t, c.call(proto.OpBlocksSet, map[string]any{"blocks": nil, "cmd": "calc.exe"}), proto.CodeBadRequest)
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{0}}), proto.CodeBadRequest)
+	wantCode(t, c.call(proto.OpProcTerminate, sysapi.ProcID{PID: 100}), proto.CodeBadRequest)
+	wantCode(t, c.call("exec", nil), proto.CodeNotFound)
+	if f.applyCount() != n || len(f.resets) != 0 || len(f.proc.calls) != 0 {
+		t.Fatal("a bad request reached a dependency")
+	}
+}
+
+func TestHelloRequiredFirst(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	wantCode(t, c.call(proto.OpStatus, nil), proto.CodeBadRequest)
+}
+
+func TestProtoMismatch(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	r := c.call(proto.OpHello, proto.HelloArgs{Proto: proto.Version + 1})
+	wantCode(t, r, proto.CodeUnsupportedVersion)
+	if _, err := proto.ReadFrame(c.c); err == nil {
+		t.Fatal("connection open after a version mismatch")
+	}
+	c2 := dial(t, s, "A")
+	r = c2.call(proto.OpHello, proto.HelloArgs{Proto: proto.Version})
+	wantOK(t, r)
+	var h proto.HelloResult
+	if err := json.Unmarshal(r.Result, &h); err != nil || h.Proto != proto.Version || h.Version != "1.2.3" {
+		t.Fatalf("hello result %s %v", r.Result, err)
+	}
+}
+
+func TestOversizeMessageClosed(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], proto.MaxMessage+1)
+	if _, err := c.c.Write(hdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proto.ReadFrame(c.c); err == nil {
+		t.Fatal("got a response to an oversize message")
+	}
+	select {
+	case <-c.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+	// Oversize as the very first message: closed before Verify.
+	f.mu.Lock()
+	before := f.verified
+	f.mu.Unlock()
+	c2 := dial(t, s, "A")
+	if _, err := c2.c.Write(hdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	<-c2.done
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.verified != before {
+		t.Fatal("Verify called for an oversize first message")
+	}
+}
+
+func readState(t *testing.T, p string) State {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st State
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestStateWritten(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	wantOK(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
+	st := readState(t, sp)
+	o, ok := st.Owners[userA.Owner]
+	if st.Boot != f.boot.Unix() || !ok || o.SID != userA.SID || o.Session != 1 || len(o.Blocks) != 1 {
+		t.Fatalf("state %+v", st)
+	}
+}
+
+func writeState(t *testing.T, p string, st State) {
+	t.Helper()
+	if err := (FileStore{Path: p}).Save(st); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStateReplayOnStart(t *testing.T) {
+	f, sp := newFakes(t)
+	writeState(t, sp, State{Boot: f.boot.Unix(), Owners: map[string]OwnerState{
+		userA.Owner: {SID: userA.SID, Session: 1, Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}},
+		userB.Owner: {SID: userB.SID, Session: 2, Blocks: []rules.GroupBlock{cut("g", `C:\b.exe`)}},
+		// Logon session gone: dropped.
+		"S-1-5-21-1-1003:000000000000cccc": {SID: "S-1-5-21-1-1003", Session: 3, Blocks: []rules.GroupBlock{cut("g", `C:\c.exe`)}},
+		// Invalid blocks (hand-edited file): dropped.
+		"S-1-5-21-1-1004:000000000000aaaa": {SID: "S-1-5-21-1-1004", Session: 1, Blocks: []rules.GroupBlock{{Group: "g", Paths: []string{"rel.exe"}, Level: rules.LevelCut}}},
+	}})
+	start(t, f, sp)
+	p := rulePaths(f.lastApplied(t))
+	if !p[`C:\a.exe`] || !p[`C:\b.exe`] || p[`C:\c.exe`] || p["rel.exe"] || len(p) != 2 {
+		t.Fatalf("replayed paths %v", p)
+	}
+	st := readState(t, sp)
+	if len(st.Owners) != 2 {
+		t.Fatalf("state after start has %d owners", len(st.Owners))
+	}
+}
+
+func TestStateReplayWithinBootTolerance(t *testing.T) {
+	f, sp := newFakes(t)
+	writeState(t, sp, State{Boot: f.boot.Unix() - 60, Owners: map[string]OwnerState{
+		userA.Owner: {SID: userA.SID, Session: 1, Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}},
+	}})
+	start(t, f, sp)
+	if p := rulePaths(f.lastApplied(t)); !p[`C:\a.exe`] {
+		t.Fatalf("a one-minute rounding difference dropped the state: %v", p)
+	}
+}
+
+func TestStateDroppedOnNewBoot(t *testing.T) {
+	f, sp := newFakes(t)
+	writeState(t, sp, State{Boot: f.boot.Add(-time.Hour).Unix(), Owners: map[string]OwnerState{
+		userA.Owner: {SID: userA.SID, Session: 1, Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}},
+	}})
+	start(t, f, sp)
+	if got := f.lastApplied(t); len(got) != 0 {
+		t.Fatalf("applied %d rules from a previous boot", len(got))
+	}
+	st := readState(t, sp)
+	if st.Boot != f.boot.Unix() || len(st.Owners) != 0 {
+		t.Fatalf("state %+v", st)
+	}
+}
+
+func TestStateCorruptStartsEmpty(t *testing.T) {
+	f, sp := newFakes(t)
+	if err := os.WriteFile(sp, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start(t, f, sp)
+	if got := f.lastApplied(t); len(got) != 0 {
+		t.Fatalf("applied %d rules", len(got))
+	}
+}
+
+func TestLogoffDropsOwner(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	a, b := dial(t, s, "A"), dial(t, s, "B")
+	a.hello()
+	b.hello()
+	wantOK(t, a.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
+	wantOK(t, b.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\b.exe`)}}))
+	if err := s.SessionLogoff(1); err != nil {
+		t.Fatal(err)
+	}
+	if p := rulePaths(f.lastApplied(t)); p[`C:\a.exe`] || !p[`C:\b.exe`] {
+		t.Fatalf("after logoff of session 1: %v", p)
+	}
+	st := readState(t, sp)
+	if _, ok := st.Owners[userA.Owner]; ok || len(st.Owners) != 1 {
+		t.Fatalf("state %+v", st)
+	}
+	// A logoff of a session with no owners changes nothing.
+	n := f.applyCount()
+	if err := s.SessionLogoff(9); err != nil || f.applyCount() != n {
+		t.Fatalf("logoff of an unknown session: err %v, applies %d -> %d", err, n, f.applyCount())
+	}
+}
+
+func TestApplyFailureKeepsOldState(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	wantOK(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
+	before, err := os.ReadFile(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.applyErr = errors.New("FwpmTransactionCommit0: boom")
+	f.mu.Unlock()
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\other.exe`)}}), proto.CodeInternal)
+	after, _ := os.ReadFile(sp)
+	if string(after) != string(before) {
+		t.Fatalf("state changed after a failed apply:\n%s\n%s", before, after)
+	}
+	st := status(t, c)
+	if st.WFP != proto.WFPError || len(st.Blocks) != 1 || st.Blocks[0].Paths[0] != `C:\a.exe` {
+		t.Fatalf("status after failed apply %+v", st)
+	}
+	f.mu.Lock()
+	f.applyErr = nil
+	f.mu.Unlock()
+	wantOK(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\other.exe`)}}))
+	if st := status(t, c); st.WFP != proto.WFPOK {
+		t.Fatalf("wfp after a good apply %q", st.WFP)
+	}
+}
+
+func TestConnsResetOwnOnly(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	// 300 is gone: skipped. 200 is B's: the whole request is refused.
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100, 200}}), proto.CodeForbidden)
+	if len(f.resets) != 0 {
+		t.Fatalf("reset called: %v", f.resets)
+	}
+	wantOK(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100, 300}}))
+	if !reflect.DeepEqual(f.resets, [][]int{{100}}) {
+		t.Fatalf("resets %v", f.resets)
+	}
+	f.resetErr = errors.New("SetTcpEntry failed")
+	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.CodeInternal)
+}
+
+func TestProcOpsErrorCodes(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	id := sysapi.ProcID{PID: 100, Created: time.Unix(1765000000, 5)}
+	wantOK(t, c.call(proto.OpProcSuspend, id))
+	wantOK(t, c.call(proto.OpProcResume, id))
+	wantOK(t, c.call(proto.OpProcTerminate, id))
+	for err, code := range map[error]string{
+		fmt.Errorf("x: %w", ErrNotOwned):            proto.CodeForbidden,
+		fmt.Errorf("x: %w", sysapi.ErrAccessDenied): proto.CodeAccessDenied,
+		fmt.Errorf("x: %w", sysapi.ErrGone):         proto.CodeGone,
+		errors.New("other"):                         proto.CodeInternal,
+	} {
+		f.proc.err = err
+		wantCode(t, c.call(proto.OpProcSuspend, id), code)
+	}
+	want := []string{"suspend 100 " + userA.Owner, "resume 100 " + userA.Owner, "terminate 100 " + userA.Owner}
+	if !reflect.DeepEqual(f.proc.calls[:3], want) {
+		t.Fatalf("calls %v", f.proc.calls)
+	}
+}
+
+func TestBadJSONKeepsConnection(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	if err := proto.WriteFrame(c.c, []byte("{nope")); err != nil {
+		t.Fatal(err)
+	}
+	var r proto.Response
+	if err := proto.ReadMessage(c.c, &r); err != nil {
+		t.Fatal(err)
+	}
+	wantCode(t, r, proto.CodeBadRequest)
+	status(t, c)
+}
+
+func TestPanicInDepClosesOnlyThatConnection(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	f.proc.err = nil
+	c := dial(t, s, "A")
+	c.hello()
+	s.deps.Reset = func([]int) error { panic("boom") }
+	if err := proto.WriteMessage(c.c, proto.Request{ID: 9, Op: proto.OpConnsReset, Args: json.RawMessage(`{"pids":[100]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proto.ReadFrame(c.c); err != io.EOF && err == nil {
+		t.Fatal("expected the connection to close")
+	}
+	<-c.done
+}
