@@ -5,7 +5,10 @@ import (
 	"testing"
 )
 
-const exe = `C:\Apps\Code\Code.exe`
+const (
+	exe = `C:\Apps\Code\Code.exe`
+	sid = "S-1-5-21-1-2-3-1001"
+)
 
 func count(rs []Rule, f func(Rule) bool) int {
 	n := 0
@@ -18,7 +21,7 @@ func count(rs []Rule, f func(Rule) bool) int {
 }
 
 func TestCompileProxyOnly(t *testing.T) {
-	rs := Compile("o", []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelProxyOnly}})
+	rs := Compile("o", sid, []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelProxyOnly}})
 	if len(rs) != 8 {
 		t.Fatalf("want 8 rules (2 per layer x 4), got %d", len(rs))
 	}
@@ -33,7 +36,7 @@ func TestCompileProxyOnly(t *testing.T) {
 }
 
 func TestCompileCutDeniesOurPorts(t *testing.T) {
-	rs := Compile("o", []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelCut, DenyLoopbackPorts: []uint16{1080, 8080}}})
+	rs := Compile("o", sid, []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelCut, DenyLoopbackPorts: []uint16{1080, 8080}}})
 	// connect: 2 deny + permit + block = 4 each x2; accept: 2 each x2
 	if len(rs) != 12 {
 		t.Fatalf("want 12, got %d", len(rs))
@@ -51,7 +54,7 @@ func TestCompileCutDeniesOurPorts(t *testing.T) {
 }
 
 func TestStrongestLevelWins(t *testing.T) {
-	rs := Compile("o", []GroupBlock{
+	rs := Compile("o", sid, []GroupBlock{
 		{Group: "a", Paths: []string{exe}, Level: LevelProxyOnly},
 		{Group: "b", Paths: []string{strings.ToUpper(exe)}, Level: LevelCut, DenyLoopbackPorts: []uint16{1}},
 		{Group: "c", Paths: []string{exe}, Level: LevelCut, DenyLoopbackPorts: []uint16{2, 1}},
@@ -64,7 +67,7 @@ func TestStrongestLevelWins(t *testing.T) {
 		t.Fatalf("port 2 deny %d", n)
 	}
 	// a proxy-only group must not add ports from a weaker level
-	rs = Compile("o", []GroupBlock{
+	rs = Compile("o", sid, []GroupBlock{
 		{Group: "a", Paths: []string{exe}, Level: LevelProxyOnly, DenyLoopbackPorts: []uint16{9}},
 		{Group: "b", Paths: []string{exe}, Level: LevelCut, DenyLoopbackPorts: []uint16{1}},
 	})
@@ -75,7 +78,7 @@ func TestStrongestLevelWins(t *testing.T) {
 
 func TestKeysStable(t *testing.T) {
 	in := []GroupBlock{{Group: "g", Paths: []string{exe, `C:\x\y.exe`}, Level: LevelCut, DenyLoopbackPorts: []uint16{5}}}
-	a, b := Compile("o1", in), Compile("o1", in)
+	a, b := Compile("o1", sid, in), Compile("o1", sid, in)
 	if len(a) != len(b) {
 		t.Fatal("len")
 	}
@@ -89,9 +92,12 @@ func TestKeysStable(t *testing.T) {
 		}
 		seen[a[i].Key] = true
 	}
-	c := Compile("o2", in)
+	c := Compile("o2", sid, in)
 	if c[0].Key == a[0].Key {
 		t.Fatal("owner not in key")
+	}
+	if d := Compile("o1", "S-1-5-21-1-2-3-1002", in); d[0].Key == a[0].Key {
+		t.Fatal("sid not in key")
 	}
 	if a[0].GUIDBytes() == a[1].GUIDBytes() {
 		t.Fatal("guid collision")
@@ -142,7 +148,19 @@ func TestValidateRejects(t *testing.T) {
 }
 
 func TestNoneEmitsNothing(t *testing.T) {
-	if rs := Compile("o", []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelNone}}); len(rs) != 0 {
+	if rs := Compile("o", sid, []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelNone}}); len(rs) != 0 {
 		t.Fatalf("got %d", len(rs))
+	}
+}
+
+func TestCompileCarriesSID(t *testing.T) {
+	rs := Compile("o", sid, []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelCut, DenyLoopbackPorts: []uint16{1}}})
+	if len(rs) == 0 {
+		t.Fatal("no rules")
+	}
+	for _, r := range rs {
+		if r.SID != sid {
+			t.Fatalf("rule without the owner SID: %+v", r)
+		}
 	}
 }

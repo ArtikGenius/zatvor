@@ -281,8 +281,8 @@ func TestOwnersIsolated(t *testing.T) {
 	wantOK(t, a.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
 	wantOK(t, b.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\b.exe`)}}))
 
-	want := append(rules.Compile(userA.Owner, []rules.GroupBlock{cut("g", `C:\a.exe`)}),
-		rules.Compile(userB.Owner, []rules.GroupBlock{cut("g", `C:\b.exe`)})...)
+	want := append(rules.Compile(userA.Owner, userA.SID, []rules.GroupBlock{cut("g", `C:\a.exe`)}),
+		rules.Compile(userB.Owner, userB.SID, []rules.GroupBlock{cut("g", `C:\b.exe`)})...)
 	if got := f.lastApplied(t); !sameRules(got, want) {
 		t.Fatalf("Apply got %d rules, want the union %d", len(got), len(want))
 	}

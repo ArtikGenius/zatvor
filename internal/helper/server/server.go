@@ -510,7 +510,7 @@ func (s *Server) resetConns(c Client, pids []int) *proto.Error {
 func union(st State) []rules.Rule {
 	var out []rules.Rule
 	for _, owner := range sortedOwners(st) {
-		out = append(out, rules.Compile(owner, st.Owners[owner].Blocks)...)
+		out = append(out, rules.Compile(owner, st.Owners[owner].SID, st.Owners[owner].Blocks)...)
 	}
 	return out
 }

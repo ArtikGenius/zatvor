@@ -70,7 +70,8 @@ const (
 )
 
 type Rule struct {
-	Key      string // deterministic hex sha256 of (owner, group, path, layer, kind, port)
+	Key      string // deterministic hex sha256 of (owner, sid, group, path, layer, kind, port)
+	SID      string // owner's user SID: the filter matches only this user's processes
 	Layer    Layer
 	Path     string
 	Action   Action
@@ -166,7 +167,9 @@ type pathState struct {
 // Compile turns validated blocks into a deterministic, sorted rule list.
 // Paths are de-duplicated case-insensitively across groups; the strongest
 // level wins, and for cut the deny ports are the union over cut groups.
-func Compile(owner string, bs []GroupBlock) []Rule {
+// sid is the owner's token user SID: every rule carries it, so the filters
+// built from them match only that user's processes.
+func Compile(owner, sid string, bs []GroupBlock) []Rule {
 	byPath := map[string]*pathState{}
 	for _, g := range bs {
 		if g.Level.rank() == 0 {
@@ -202,11 +205,11 @@ func Compile(owner string, bs []GroupBlock) []Rule {
 			connect := l == LayerConnect4 || l == LayerConnect6
 			if st.level == LevelCut && connect {
 				for _, p := range ports {
-					out = append(out, mk(owner, st, l, "deny-port", ActionBlock, weightDeny, true, p))
+					out = append(out, mk(owner, sid, st, l, "deny-port", ActionBlock, weightDeny, true, p))
 				}
 			}
-			out = append(out, mk(owner, st, l, "permit-loopback", ActionPermit, weightPermit, true, 0))
-			out = append(out, mk(owner, st, l, "block", ActionBlock, weightBlock, false, 0))
+			out = append(out, mk(owner, sid, st, l, "permit-loopback", ActionPermit, weightPermit, true, 0))
+			out = append(out, mk(owner, sid, st, l, "block", ActionBlock, weightBlock, false, 0))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -225,12 +228,12 @@ func Compile(owner string, bs []GroupBlock) []Rule {
 	return out
 }
 
-func mk(owner string, st *pathState, l Layer, kind string, a Action, w uint64, lb bool, port uint16) Rule {
+func mk(owner, sid string, st *pathState, l Layer, kind string, a Action, w uint64, lb bool, port uint16) Rule {
 	h := sha256.New()
-	for _, f := range []string{owner, st.group, strings.ToLower(st.path), string(l), kind, strconv.Itoa(int(port))} {
+	for _, f := range []string{owner, sid, st.group, strings.ToLower(st.path), string(l), kind, strconv.Itoa(int(port))} {
 		h.Write([]byte(strconv.Itoa(len(f))))
 		h.Write([]byte{':'})
 		h.Write([]byte(f))
 	}
-	return Rule{Key: hex.EncodeToString(h.Sum(nil)), Layer: l, Path: st.path, Action: a, Weight: w, Loopback: lb, Port: port}
+	return Rule{Key: hex.EncodeToString(h.Sum(nil)), SID: sid, Layer: l, Path: st.path, Action: a, Weight: w, Loopback: lb, Port: port}
 }
