@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 
 	"github.com/ArtikGenius/zatvor/internal/helper/pipe"
 	"github.com/ArtikGenius/zatvor/internal/helper/server"
@@ -22,15 +23,6 @@ import (
 const (
 	stateFile = "state.json"
 	logFile   = "helper.log"
-)
-
-// Security descriptors of the state directories. The owner is
-// Administrators (SYSTEM and an elevated admin may both set it), the DACL
-// is protected: %ProgramData%\Zatvor gives users read only, the helper
-// directory gives users nothing.
-const (
-	sddlZatvorDir = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
-	sddlHelperDir = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 )
 
 func elevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
@@ -43,7 +35,8 @@ type config struct {
 }
 
 type dirSpec struct {
-	path, sddl string
+	path      string
+	usersRead bool // Users may read and traverse (%ProgramData%\Zatvor)
 }
 
 func defaultConfig() (config, error) {
@@ -59,7 +52,7 @@ func defaultConfig() (config, error) {
 	return config{
 		pipe:     pipe.DefaultName,
 		trustDir: filepath.Dir(exe),
-		dirs:     []dirSpec{{zd, sddlZatvorDir}, {filepath.Join(zd, "helper"), sddlHelperDir}},
+		dirs:     []dirSpec{{zd, true}, {filepath.Join(zd, "helper"), false}},
 	}, nil
 }
 
@@ -87,13 +80,19 @@ func newLogger(stateDir string, extra io.Writer) *log.Logger {
 // listening. A failed replay apply does not stop the helper: status shows
 // wfp "error" and zatvord falls back to freezing.
 func startHelper(c config, extraLog io.Writer) (*helper, error) {
+	// Until the state directory is secure there is no log file: messages
+	// about securing it are kept and logged once it is.
+	var early []string
 	for _, d := range c.dirs {
-		if err := secureDir(d.path, d.sddl); err != nil {
+		if err := secureDir(d.path, d.usersRead, func(f string, a ...any) { early = append(early, fmt.Sprintf(f, a...)) }); err != nil {
 			return nil, fmt.Errorf("state directory: %w", err)
 		}
 	}
 	lg := newLogger(c.stateDir(), extraLog)
 	logf := lg.Printf
+	for _, m := range early {
+		logf("%s", m)
+	}
 	logf("zatvor-helper %s starting (pid %d)", version, os.Getpid())
 	backend, err := newNetBackend()
 	if err != nil {
@@ -152,74 +151,6 @@ func (h *helper) stop() {
 	h.logf("helper: stopped; blocks kept")
 }
 
-// secureDir creates dir if needed and makes it ours: it must be a real
-// directory (no reparse point: a junction planted by a user would redirect
-// our writes and our DACL change), then it gets owner Administrators and the
-// protected DACL of sddl, set through the same handle. If the directory
-// existed with another owner (a user may pre-create folders in
-// %ProgramData%), the files in it are not ours and are removed.
-func secureDir(dir, sddl string) error {
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	p16, err := windows.UTF16PtrFromString(dir)
-	if err != nil {
-		return err
-	}
-	h, err := windows.CreateFile(p16, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", dir, err)
-	}
-	defer windows.CloseHandle(h)
-	var fi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
-		return fmt.Errorf("%s: %w", dir, err)
-	}
-	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		return fmt.Errorf("%s is not a plain directory", dir)
-	}
-	cur, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	if err != nil {
-		return fmt.Errorf("%s: owner: %w", dir, err)
-	}
-	owner, _, err := cur.Owner()
-	trusted := err == nil && owner != nil &&
-		(owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid))
-	sd, err := windows.SecurityDescriptorFromString(sddl)
-	if err != nil {
-		return err
-	}
-	newOwner, _, err := sd.Owner()
-	if err != nil {
-		return err
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		newOwner, nil, dacl, nil); err != nil {
-		return fmt.Errorf("%s: set security: %w", dir, err)
-	}
-	if !trusted {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if !e.IsDir() {
-				if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-					return fmt.Errorf("%s had another owner; removing its files: %w", dir, err)
-				}
-			}
-		}
-	}
-	return nil
-}
-
 // runService runs under the service manager.
 func runService(stderr io.Writer) int {
 	isSvc, err := svc.IsWindowsService()
@@ -243,10 +174,7 @@ func (*service) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Sta
 	}
 	h, err := startHelper(c, nil)
 	if err != nil {
-		// The log may not exist yet; the service manager records the exit code.
-		if lg := tryLog(c); lg != nil {
-			lg.Printf("helper: start failed: %v", err)
-		}
+		eventLogError(fmt.Sprintf("zatvor-helper: start failed: %v", err))
 		return true, 1
 	}
 	s <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange}
@@ -293,13 +221,16 @@ func (h *helper) logoff() {
 	}()
 }
 
-// tryLog opens the log if the state directory exists, for errors before
-// startHelper set it up.
-func tryLog(c config) *log.Logger {
-	if fi, err := os.Stat(c.stateDir()); err != nil || !fi.IsDir() {
-		return nil
+// eventLogError reports a start failure to the Application event log. The
+// helper's own log is not used: the failure may be that its directory is
+// not safe to write to.
+func eventLogError(msg string) {
+	l, err := eventlog.Open(serviceName)
+	if err != nil {
+		return
 	}
-	return newLogger(c.stateDir(), nil)
+	defer l.Close()
+	_ = l.Error(1, msg)
 }
 
 // runConsole runs the helper in the foreground until Ctrl+C (system tests).
@@ -316,7 +247,7 @@ func runConsole(o options, stdout, stderr io.Writer) int {
 		c.trustDir = o.trustDir
 	}
 	if o.stateDir != "" {
-		c.dirs = []dirSpec{{o.stateDir, sddlHelperDir}}
+		c.dirs = []dirSpec{{o.stateDir, false}}
 	}
 	h, err := startHelper(c, stderr)
 	if err != nil {
