@@ -29,6 +29,11 @@ const Version = 1
 // MaxMessage is the largest message body in bytes (1 MiB).
 const MaxMessage = 1 << 20
 
+// MaxFirstMessage is the largest first message of a connection: it is
+// read before the client is verified, and the first message must be hello,
+// which is tiny.
+const MaxFirstMessage = 4 << 10
+
 // MaxPIDs is the most pids one conns.reset may name.
 const MaxPIDs = 4096
 
@@ -146,23 +151,40 @@ func ValidateProcID(id sysapi.ProcID) error {
 
 func validPID(p int) bool { return p > 0 && int64(p) <= math.MaxUint32 }
 
-// ReadFrame reads one frame body. A clean end of stream before the header
-// is io.EOF; a frame over MaxMessage is ErrTooLarge (its body is not read).
-func ReadFrame(r io.Reader) ([]byte, error) {
+// ReadFrame reads one frame body of at most MaxMessage bytes.
+func ReadFrame(r io.Reader) ([]byte, error) { return ReadFrameMax(r, MaxMessage) }
+
+// readChunk is how much ReadFrameMax reads (and allocates) at a time.
+const readChunk = 32 << 10
+
+// ReadFrameMax reads one frame body of at most max bytes. A clean end of
+// stream before the header is io.EOF; a frame over max is ErrTooLarge (its
+// body is not read). The body is allocated as it arrives, not up front from
+// the announced length, so a peer that announces a large frame and sends
+// nothing costs nothing.
+func ReadFrameMax(r io.Reader, max int) ([]byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
-	n := binary.LittleEndian.Uint32(hdr[:])
-	if n > MaxMessage {
+	n := int64(binary.LittleEndian.Uint32(hdr[:]))
+	if n > int64(max) {
 		return nil, ErrTooLarge
 	}
-	b := make([]byte, n)
-	if _, err := io.ReadFull(r, b); err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
+	b := make([]byte, 0, min(n, readChunk))
+	for int64(len(b)) < n {
+		k := min(n-int64(len(b)), readChunk)
+		if int64(cap(b)-len(b)) < k {
+			b = append(b, make([]byte, k)...)[:len(b)]
 		}
-		return nil, err
+		m, err := io.ReadFull(r, b[len(b):int64(len(b))+k])
+		b = b[:len(b)+m]
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
 	}
 	return b, nil
 }

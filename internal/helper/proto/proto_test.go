@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
 	"time"
 
@@ -103,5 +104,39 @@ func TestProcIDRoundTripKeepsNanoseconds(t *testing.T) {
 	var out sysapi.ProcID
 	if err := DecodeArgs(b, &out); err != nil || !out.Created.Equal(id.Created) {
 		t.Fatalf("%s -> %+v %v", b, out, err)
+	}
+}
+
+func TestReadFrameMaxLimit(t *testing.T) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], MaxFirstMessage+1)
+	if _, err := ReadFrameMax(bytes.NewReader(hdr[:]), MaxFirstMessage); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrTooLarge", err)
+	}
+	binary.LittleEndian.PutUint32(hdr[:], 3)
+	if b, err := ReadFrameMax(bytes.NewReader(append(hdr[:], 'a', 'b', 'c')), MaxFirstMessage); err != nil || string(b) != "abc" {
+		t.Fatalf("small frame: %q %v", b, err)
+	}
+	if MaxFirstMessage > 4096 {
+		t.Fatalf("MaxFirstMessage %d: hello is tiny", MaxFirstMessage)
+	}
+}
+
+// A header that announces 1 MiB and then sends nothing must not make the
+// reader allocate the announced size.
+func TestReadFrameAllocatesIncrementally(t *testing.T) {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], MaxMessage)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 16; i++ {
+		if _, err := ReadFrame(bytes.NewReader(append(hdr[:], 1, 2, 3))); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 4<<20 {
+		t.Fatalf("16 truncated 1 MiB frames allocated %d bytes", got)
 	}
 }
