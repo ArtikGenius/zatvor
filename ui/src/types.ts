@@ -247,8 +247,17 @@ export interface GroupView {
   apps: AppView[];
 }
 
+/** What one IP service saw. */
+export interface AnswerView {
+  service: string;
+  value: string;
+  country?: string;
+}
+
 export interface CheckView {
   status: "ok" | "bad" | "unknown" | "none" | "";
+  /** Each service's answer (the protection's own IP check); every one counts. */
+  answers?: AnswerView[];
   value?: string;
   country?: string;
   /** How many of the services that answered name `value` ("3 из 3"); absent when the check has no count. */

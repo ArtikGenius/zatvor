@@ -95,10 +95,21 @@ type CheckView struct {
 	Country string `json:"country,omitempty"`
 	// Agree and Total: how many of the services that answered name Value
 	// ("3 of 3 services agree"); 0 when the check has no such count.
-	Agree int       `json:"agree,omitempty"`
-	Total int       `json:"total,omitempty"`
-	At    time.Time `json:"at"`
-	Gen   uint64    `json:"gen"`
+	Agree int `json:"agree,omitempty"`
+	Total int `json:"total,omitempty"`
+	// Answers is what each service saw, in the order they came: every one
+	// counts in the verdict (K15), so a service that saw another address is
+	// shown, not only the first answer.
+	Answers []AnswerView `json:"answers,omitempty"`
+	At      time.Time    `json:"at"`
+	Gen     uint64       `json:"gen"`
+}
+
+// AnswerView is one IP service's answer: its host, the address, the country.
+type AnswerView struct {
+	Service string `json:"service"`
+	Value   string `json:"value"`
+	Country string `json:"country,omitempty"`
 }
 
 // TraceView is one route trace.

@@ -33,6 +33,9 @@ func TestCheckAddressWithNothingRunning(t *testing.T) {
 	if c.Value != nlIP.String() || c.Country != "NL" || c.Status != "ok" {
 		t.Fatalf("tunnel check %+v after CheckAddress", c)
 	}
+	if len(c.Answers) != 3 || c.Answers[2].Value != nlIP.String() || c.Answers[2].Country != "NL" {
+		t.Fatalf("answers %+v, want each service's address and country", c.Answers)
+	}
 	for _, p := range h.pr.usedPaths() {
 		if p.Kind != PathSystem {
 			t.Fatalf("probed path %v, want the system path only", p)

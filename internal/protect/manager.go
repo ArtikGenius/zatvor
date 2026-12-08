@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1748,9 +1749,19 @@ func (m *Manager) ipCheck(r probe.Result, now time.Time) CheckView {
 			if b.Addr == a {
 				c.Agree++
 			}
+			c.Answers = append(c.Answers, AnswerView{Service: serviceHost(b.Service), Value: b.Addr.String(), Country: m.d.Probe.Country(b.Addr)})
 		}
 	}
 	return c
+}
+
+// serviceHost is the host of an IP service URL ("https://api.ipify.org"
+// gives "api.ipify.org"); anything else is kept as it is.
+func serviceHost(s string) string {
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return s
 }
 
 // ---- commands ----
