@@ -28,6 +28,8 @@
   "check.bad": "The check failed: the services named different addresses",
   "check.ok": "The tunnel works: {ip}",
   "check.ok.noip": "The tunnel works",
+  "check.only.ok": "Exit address: {ip}",
+  "check.only.ok.noip": "The exit address is checked",
   "check.running": "Checking…",
   "check.unknown": "Could not check: too few answers",
   "conflict.conn": "Connection: {name}.",

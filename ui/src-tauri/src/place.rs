@@ -45,6 +45,41 @@ pub fn place(w: &WebviewWindow, rect: Option<Rect>) {
     }
 }
 
+/// The panel's preferred and least size in logical pixels.
+pub const PANEL_W: f64 = 1040.0;
+pub const PANEL_H: f64 = 720.0;
+pub const PANEL_MIN_W: f64 = 720.0;
+pub const PANEL_MIN_H: f64 = 480.0;
+
+/// The panel's opening size for a work area of ww×wh logical pixels: the
+/// preferred size, shrunk to 92% of the work area on a small or scaled
+/// screen (a 1080p screen at 150% has 1280×~690), never below the least size
+/// unless the work area itself is smaller.
+pub fn panel_size(ww: f64, wh: f64) -> (f64, f64) {
+    let fit = |pref: f64, least: f64, work: f64| {
+        if !(work > 0.0) {
+            return pref;
+        }
+        pref.min((work * 0.92).floor()).max(least.min(work))
+    };
+    (fit(PANEL_W, PANEL_MIN_W, ww), fit(PANEL_H, PANEL_MIN_H, wh))
+}
+
+/// Sizes the panel to its monitor's work area (panel_size) and centres it.
+pub fn fit_panel(w: &WebviewWindow) {
+    let mon = w.current_monitor().ok().flatten().or_else(|| w.primary_monitor().ok().flatten());
+    let Some(m) = mon else { return };
+    let scale = m.scale_factor();
+    let (pw, ph) = panel_size(m.work_area().size.width as f64 / scale, m.work_area().size.height as f64 / scale);
+    let _ = w.set_size(tauri::LogicalSize::new(pw, ph));
+    // Centre in the work area, not the whole monitor: the taskbar stays clear.
+    let wa = m.work_area();
+    let x = wa.position.x as f64 + (wa.size.width as f64 - pw * scale) / 2.0;
+    let y = wa.position.y as f64 + (wa.size.height as f64 - ph * scale) / 2.0;
+    let _ =
+        w.set_position(PhysicalPosition::new(x.max(wa.position.x as f64) as i32, y.max(wa.position.y as f64) as i32));
+}
+
 /// A monitor in physical pixels: full bounds, work area, scale factor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mon {
@@ -105,6 +140,26 @@ pub fn popup_position(tray: Option<(f64, f64, f64, f64)>, mons: &[Mon], primary:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_fits_a_scaled_1080p_screen() {
+        // 1920×1080 at 150% with a bottom taskbar: 1280×688 logical.
+        let (w, h) = panel_size(1280.0, 688.0);
+        assert_eq!((w, h), (1040.0, 632.0));
+    }
+
+    #[test]
+    fn panel_keeps_its_size_on_a_big_screen() {
+        assert_eq!(panel_size(2560.0, 1400.0), (PANEL_W, PANEL_H));
+    }
+
+    #[test]
+    fn panel_never_below_least_size_nor_above_the_screen() {
+        assert_eq!(panel_size(800.0, 500.0), (736.0, PANEL_MIN_H));
+        assert_eq!(panel_size(760.0, 500.0), (PANEL_MIN_W, PANEL_MIN_H));
+        assert_eq!(panel_size(600.0, 400.0), (600.0, 400.0));
+        assert_eq!(panel_size(0.0, 0.0), (PANEL_W, PANEL_H));
+    }
 
     // MacBook Pro 14" Retina: 1512x982 points at scale 2, menu bar 37 points.
     fn retina() -> Mon {

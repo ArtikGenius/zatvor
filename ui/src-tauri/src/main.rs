@@ -328,14 +328,21 @@ pub fn show_panel(app: &AppHandle) {
     }
     let b = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
         .title("Zatvor")
-        .inner_size(1040.0, 720.0)
-        .min_inner_size(960.0, 640.0)
+        .inner_size(place::PANEL_W, place::PANEL_H)
+        .min_inner_size(place::PANEL_MIN_W, place::PANEL_MIN_H)
+        // Hidden until it is sized to its screen: 1040×720 does not fit a
+        // 1080p screen at 150% (1280×~690 logical) and opened past its edge.
+        .visible(false)
         // The page takes a dropped file itself (the import box); Tauri's own
         // handler would swallow the drop on Windows.
         .disable_drag_drop_handler();
     #[cfg(feature = "selftest")]
     let b = selftest::decorate(b);
-    let _ = b.build();
+    if let Ok(w) = b.build() {
+        place::fit_panel(&w);
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 /// Whether any group of a protection view is frozen (state "suspect").

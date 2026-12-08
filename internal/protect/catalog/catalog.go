@@ -16,9 +16,13 @@ type App struct {
 	Name     string   `json:"name"`   // Russian
 	NameEN   string   `json:"nameEn"` // English
 	Category string   `json:"category"`
-	Exe      []string `json:"exe,omitempty"`   // image base names
-	Args     []string `json:"args,omitempty"`  // command-line substrings
-	Paths    []string `json:"paths,omitempty"` // with %VAR% placeholders
+	Exe      []string `json:"exe,omitempty"`  // image base names
+	Args     []string `json:"args,omitempty"` // command-line substrings
+	// Paths are files or directories, with %VAR% placeholders; a "*" stands
+	// for any part of one path element (a Microsoft Store package folder
+	// such as WindowsApps\Claude_1.2.3.0_x64__<publisher>, whose version
+	// changes with every update).
+	Paths    []string `json:"paths,omitempty"`
 	Services []string `json:"services,omitempty"`
 	Proxy    string   `json:"proxy"` // "system" or "env"
 }
@@ -62,13 +66,24 @@ func Expand(path string, env func(string) string) (string, bool) {
 	return strings.ReplaceAll(b.String(), `\`, string(filepath.Separator)), true
 }
 
-// Installed reports whether any of the app's Paths exists. It only stats.
+// Installed reports whether any of the app's Paths exists. It only stats
+// (and, for a path with "*", lists the parent directories; WindowsApps
+// itself cannot be listed without admin rights, so a Store app also names
+// its per-user package data folder).
 func Installed(a App, env func(string) string) bool {
 	for _, p := range a.Paths {
-		if full, ok := Expand(p, env); ok {
-			if _, err := os.Stat(full); err == nil {
+		full, ok := Expand(p, env)
+		if !ok {
+			continue
+		}
+		if strings.Contains(full, "*") {
+			if m, _ := filepath.Glob(full); len(m) > 0 {
 				return true
 			}
+			continue
+		}
+		if _, err := os.Stat(full); err == nil {
+			return true
 		}
 	}
 	return false

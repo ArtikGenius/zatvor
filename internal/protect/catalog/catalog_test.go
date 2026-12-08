@@ -61,3 +61,28 @@ func TestInstalledReadOnly(t *testing.T) {
 		t.Fatalf("Installed created files: %v", ents)
 	}
 }
+
+func TestInstalledStorePackage(t *testing.T) {
+	local := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(local, "Packages", "Claude_pzs8sxrjxfjjc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var claude App
+	for _, a := range Load() {
+		if a.ID == "claude" {
+			claude = a
+		}
+	}
+	env := func(k string) string {
+		switch k {
+		case "LOCALAPPDATA":
+			return local
+		case "ProgramFiles":
+			return filepath.Join(local, "no-such")
+		}
+		return ""
+	}
+	if !Installed(claude, env) {
+		t.Fatal("a Store Claude (its package data folder) should count as installed")
+	}
+}

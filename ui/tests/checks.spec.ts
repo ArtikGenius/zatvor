@@ -366,6 +366,9 @@ test("protection-only, nothing running: no endless connecting, and Провер�
   await check.click();
   await expect(page.locator("#exit-ip")).toHaveText("185.12.40.17");
   await expect(page.locator("#only-note")).toHaveCount(0);
+  // Not "Туннель работает": the tunnel here is another client's.
+  await expect(page.getByText("Адрес выхода: 185.12.40.17")).toBeVisible();
+  await expect(page.getByText(/Туннель работает/)).toHaveCount(0);
   // The panel's Проверка screen checks too, with our tunnel off.
   await page.goto("/panel.html?fake=protection-only-idle#checks");
   await expect(page.locator("#check-now")).toBeEnabled();

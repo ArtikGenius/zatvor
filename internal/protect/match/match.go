@@ -151,6 +151,7 @@ func hasMatchedAncestor(i int, procs []ptable.Proc, byPID map[int]int, matched, 
 type rule struct {
 	path  string // exact image path, normalised
 	dir   string // image under this directory, normalised (catalog paths)
+	glob  string // image under a directory with "*" in its elements, normalised
 	exe   string // base name, lower case
 	args  string // normalised command-line substring
 	both  bool   // exe/path AND args must hold (user rule with both set)
@@ -173,6 +174,10 @@ func refRules(ref settings.AppRef, cat map[string]catalog.App) []rule {
 		for _, p := range a.Paths {
 			if full, ok := catalog.Expand(p, os.Getenv); ok {
 				n := normPath(full)
+				if strings.Contains(n, "*") {
+					rs = append(rs, rule{glob: n})
+					continue
+				}
 				rs = append(rs, rule{path: n, dir: n})
 			}
 		}
@@ -205,11 +210,50 @@ func (r rule) matches(p ptable.Proc) bool {
 	case r.path != "":
 		img := normPath(p.Image)
 		idOK = p.Image != "" && (img == r.path || (r.dir != "" && strings.HasPrefix(img, r.dir+`\`)))
+	case r.glob != "":
+		idOK = p.Image != "" && underGlob(normPath(p.Image), r.glob)
 	}
 	if r.both {
 		return idOK && argOK
 	}
 	return idOK
+}
+
+// underGlob: img is the path pattern or lies under it, element by element;
+// "*" in a pattern element matches any run of characters of that element
+// only, never a separator. Both are normalised (normPath).
+func underGlob(img, pattern string) bool {
+	pe, ie := strings.Split(pattern, `\`), strings.Split(img, `\`)
+	if len(ie) < len(pe) {
+		return false
+	}
+	for i, p := range pe {
+		if !starMatch(p, ie[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// starMatch matches s against p, where "*" is any run of characters.
+func starMatch(p, s string) bool {
+	parts := strings.Split(p, "*")
+	if len(parts) == 1 {
+		return p == s
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	last := parts[len(parts)-1]
+	for _, mid := range parts[1 : len(parts)-1] {
+		i := strings.Index(s, mid)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(mid):]
+	}
+	return len(s) >= len(last) && strings.HasSuffix(s, last)
 }
 
 func normArgs(s string) string {

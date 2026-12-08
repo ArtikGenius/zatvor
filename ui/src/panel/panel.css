@@ -48,6 +48,7 @@
   box-sizing: border-box;
   padding: 20px 12px;
   border-right: 1px solid var(--panel-line);
+  overflow-y: auto; /* a low window: the list scrolls, "О программе" stays reachable */
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -72,6 +73,13 @@
   background: var(--panel-sel);
   color: var(--text);
   font-weight: 500;
+}
+/* A small window (down to the least size, 720 px): a narrower section list. */
+@media (max-width: 900px) {
+  .shell nav {
+    width: 184px;
+    padding: 16px 8px;
+  }
 }
 .shell nav .nav-about {
   margin-top: auto;

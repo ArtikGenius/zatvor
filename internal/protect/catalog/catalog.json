@@ -5,7 +5,9 @@
     "nameEn": "Claude",
     "category": "ai",
     "paths": [
-      "%LOCALAPPDATA%\\AnthropicClaude"
+      "%LOCALAPPDATA%\\AnthropicClaude",
+      "%ProgramFiles%\\WindowsApps\\Claude_*",
+      "%LOCALAPPDATA%\\Packages\\Claude_*"
     ],
     "services": [
       "claude.ai",

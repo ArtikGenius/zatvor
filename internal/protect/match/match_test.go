@@ -284,3 +284,45 @@ func TestDescendantsFollowsRootsAndSkipsOwn(t *testing.T) {
 		t.Fatalf("stale root matched: %+v", got)
 	}
 }
+
+// Claude from the Microsoft Store runs from a package folder whose name
+// carries the version: WindowsApps\Claude_<version>_x64__<publisher>.
+func TestCatalogStorePackage(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", `C:\Users\a\AppData\Local`)
+	t.Setenv("USERPROFILE", `C:\Users\a`)
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	cat := catalog.Load()
+	procs := []ptable.Proc{
+		pr(20, 1, 1, `C:\Program Files\WindowsApps\Claude_1.0.3218.0_x64__pzs8sxrjxfjjc\app\claude.exe`, ""),
+		pr(21, 1, 2, `C:\Program Files\WindowsApps\ClaudeHelper_1.0.0.0_x64__abc\claude.exe`, ""),
+		pr(22, 1, 3, `C:\Program Files\WindowsApps\claude.exe`, ""),
+		pr(23, 1, 4, `C:\Users\a\.local\bin\claude.exe`, ""),
+	}
+	got := Match(procs, []settings.Group{grp("a", settings.AppRef{Catalog: "claude"}), grp("b", settings.AppRef{Catalog: "claude-code"})}, cat, Own{})
+	if _, all := pids(got["a"]); !eq(all, []int{20}) {
+		t.Fatalf("a: %v", all)
+	}
+	if _, all := pids(got["b"]); !eq(all, []int{23}) {
+		t.Fatalf("b: %v", all)
+	}
+}
+
+func TestUnderGlob(t *testing.T) {
+	for _, c := range []struct {
+		img, pat string
+		want     bool
+	}{
+		{`c:\a\claude_1_x64__p\app\x.exe`, `c:\a\claude_*`, true},
+		{`c:\a\claude_1\x.exe`, `c:\a\claude_*__p`, false},
+		{`c:\a\claude_1__p\x.exe`, `c:\a\claude_*__p`, true},
+		{`c:\a\claude_`, `c:\a\claude_*`, true},
+		{`c:\a\claud\x.exe`, `c:\a\claude_*`, false},
+		{`c:\b\claude_1\x.exe`, `c:\a\claude_*`, false},
+		{`c:\a`, `c:\a\claude_*`, false},
+		{`c:\a\x_y_z`, `c:\a\*_*_*`, true},
+	} {
+		if got := underGlob(c.img, c.pat); got != c.want {
+			t.Errorf("underGlob(%q, %q) = %v", c.img, c.pat, got)
+		}
+	}
+}
