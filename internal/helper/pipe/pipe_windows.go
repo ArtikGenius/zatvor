@@ -267,7 +267,9 @@ func (c *Conn) ServerPID() (uint32, error) {
 
 // ClientAccess is the access Dial asks for: read, and write without
 // FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE), which SDDL denies to
-// non-admin users. GENERIC_WRITE would include it and fail for them.
+// non-admin users. A client never needs that right; asking only for what
+// it uses keeps Dial independent of whether the pipe file system checks it
+// on a client open (the Windows runner did not).
 const ClientAccess = windows.FILE_GENERIC_READ | windows.FILE_WRITE_DATA
 
 // Dial connects to the pipe name as a client, waiting up to timeout while

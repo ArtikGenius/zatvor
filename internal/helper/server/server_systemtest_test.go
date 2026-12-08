@@ -486,9 +486,19 @@ func withoutAdmins(t *testing.T, fn func(interactive bool)) {
 	<-done
 }
 
-// TestDialWithoutAdministrators: a standard (non-admin) user reaches the
-// helper with pipe.Dial; GENERIC_WRITE (which carries
-// FILE_CREATE_PIPE_INSTANCE) is refused to it.
+// TestDialWithoutAdministrators: what the shipped DACL exists for, checked
+// with a standard user's (non-admin) token:
+//
+//   - such a user reaches the helper with pipe.Dial and gets hello=ok;
+//   - such a user cannot create a server instance of the pipe name (pipe
+//     squatting: receiving other users' zatvord connections), because the
+//     DACL withholds FILE_CREATE_PIPE_INSTANCE; the same CreateNamedPipe as
+//     an administrator succeeds, so the refusal is the DACL's.
+//
+// A client open with GENERIC_WRITE is not refused to such a user: the
+// Windows runner granted it (CI run 48182082834), i.e. the pipe file system
+// does not demand FILE_CREATE_PIPE_INSTANCE (in FILE_GENERIC_WRITE) from a
+// client. The test only logs that open and the access it was granted.
 func TestDialWithoutAdministrators(t *testing.T) {
 	systest.Require(t)
 	sid, session := ownIdentity(t)
@@ -511,14 +521,32 @@ func TestDialWithoutAdministrators(t *testing.T) {
 	})
 	for label, sddl := range sddls {
 		name := startServerWith(t, sddl, &recorder{}, nil, verify)
+
+		// Control: an administrator may add a server instance.
+		if h, err := createInstance(name); err != nil {
+			t.Errorf("%s: CreateNamedPipe as administrator: %v", label, err)
+		} else {
+			windows.CloseHandle(h)
+		}
 		withoutAdmins(t, func(bool) {
+			if h, err := createInstance(name); err == nil {
+				windows.CloseHandle(h)
+				t.Errorf("%s: a standard user created a server instance of the helper pipe", label)
+			} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				t.Errorf("%s: CreateNamedPipe as a standard user: %v, want access denied", label, err)
+			} else {
+				t.Logf("%s: CreateNamedPipe as a standard user refused: %v", label, err)
+			}
+
+			// Diagnostic only: a GENERIC_WRITE client open.
 			p, _ := windows.UTF16PtrFromString(name)
 			if h, err := windows.CreateFile(p, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0); err == nil {
+				t.Logf("%s: GENERIC_READ|GENERIC_WRITE client open as a standard user: granted %s", label, grantedAccess(h))
 				windows.CloseHandle(h)
-				t.Errorf("%s: GENERIC_WRITE open succeeded without Administrators", label)
-			} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-				t.Errorf("%s: GENERIC_WRITE open: %v, want access denied", label, err)
+			} else {
+				t.Logf("%s: GENERIC_READ|GENERIC_WRITE client open as a standard user: %v", label, err)
 			}
+
 			c, err := pipe.Dial(name, 5*time.Second)
 			if err != nil {
 				t.Errorf("%s: Dial without Administrators: %v", label, err)
@@ -536,6 +564,33 @@ func TestDialWithoutAdministrators(t *testing.T) {
 			}
 		})
 	}
+}
+
+// createInstance creates another server instance of an existing pipe name
+// the way the helper's listener does (pipe.Listener.create, not first).
+func createInstance(name string) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	return windows.CreateNamedPipe(p, windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_OVERLAPPED,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
+		windows.PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, nil)
+}
+
+var procNtQueryObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryObject")
+
+// grantedAccess is the handle's granted access mask
+// (NtQueryObject ObjectBasicInformation), for the log.
+func grantedAccess(h windows.Handle) string {
+	// PUBLIC_OBJECT_BASIC_INFORMATION: Attributes, GrantedAccess, ... (56 bytes).
+	var info [64]byte
+	var n uint32
+	st, _, _ := procNtQueryObject.Call(uintptr(h), 0, uintptr(unsafe.Pointer(&info[0])), 56, uintptr(unsafe.Pointer(&n)))
+	if st != 0 {
+		return fmt.Sprintf("unknown (NTSTATUS %#x)", st)
+	}
+	return fmt.Sprintf("%#x", *(*uint32)(unsafe.Pointer(&info[4])))
 }
 
 // testBoot is the boot identity of the in-process test servers.
