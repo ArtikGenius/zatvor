@@ -1,6 +1,6 @@
 # Status
 
-Stage 2 (app protection on Windows) is done on branch `stage-2` and waits for Artur's check. Stage 1c (UI and delivery) was accepted on 2026-12-03 and is merged; stages 1b, 1a and 0c are complete.
+Stage 2 (app protection on Windows) is merged and accepted on Artur's PC on 2026-12-08 (parts 1 and 3 of the checklist; part 2 needs his other VPN off and stays with him). Acceptance fixes: PR #7. Stage 1c (UI and delivery) was accepted on 2026-12-03 and is merged; stages 1b, 1a and 0c are complete.
 Plan of 2: [docs/superpowers/plans/2026-12-03-stage-2-app-protection.md](superpowers/plans/2026-12-03-stage-2-app-protection.md).
 What to check: [docs/checklists/stage-2.md](checklists/stage-2.md) (Russian: the portable safe build on his Windows PC, protection-only mode against his own VPN; nothing is frozen or closed there).
 Plan of 1c: [docs/superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md](superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md).
@@ -196,6 +196,14 @@ Windows app protection, in the order of the plan (Tasks 1 to 16):
 - UI: the paused popup, tray and notifications; first-run step 3 (what to protect); panels Программы, Разрешённые адреса, Сети, Проверка, Статистика и история; the settings (mode, keep frozen, failover, `OnQuit`, screen-share mode).
 - CI: protection system tests on Windows runners, the K1 selftest with our own WebView2 beside a protected copy, idle budgets. Two consecutive green runs (12 of 12 jobs): 47664437339 and 47666747956. Evidence: [docs/checklists/stage-2.md](checklists/stage-2.md).
 - Pitfalls K1 to K29 each name their test or the stage that owns them ([known-pitfalls](known-pitfalls.md)).
+
+## Stage 2 acceptance (2026-12-08, Artur's PC, portable safe build next to Happ in TUN mode)
+
+- Part 1 (protection-only), steps 1 to 12: passed on dev.219 and dev.229 (PR #7). Not-allowed country pauses within a second; «Не закрывать» keeps; the allowed country resumes (as many resumes as suspends); protection pause and early resume; killed daemon child back in 1 to 2 s through the supervisor; system proxy never touched; Claude and ChatGPT had no suspended thread at any point (safe build).
+- Part 3: `chatgpt.com`, `api.openai.com`, `claude.ai` and `api.anthropic.com` all serve `/cdn-cgi/trace` with `ip=` and `loc=`.
+- Part 2 (tunnel mode) on the existing subscription, without a new one: Zatvor's tunnel inside Happ's TUN fails the volume probe on every profile (VPN in VPN); the checklist now says to switch the other VPN off. Artur runs it himself.
+- Fixed in PR #7: endless «Проверяю адрес…» and a dead «Проверить» in protection-only mode (`protect.CheckAddress`); Claude and ChatGPT from the Microsoft Store (catalog `*` globs, `notUnder` so ChatGPT's bundled `codex.exe` is not terminal Codex); every IP service answer shown with its country; the split-routing rule (`ip_split` warning when one IP service bypasses the VPN but the group's own route traces are allowed, protection-only only); DNS row names the Windows resolver; panel window fits the screen (min 720×480); the safe build marks its app actions `safe` in the history and the closes counter skips them; a second `zatvor-ui` launch starts a stopped daemon; dated supervisor log lines.
+- Seen and left as designed: `zatvor quit` stops the daemon but not the tray UI; Claude Code started by the Claude desktop app is part of Claude's tree (its own row says «не запущен»); «средняя пауза» is the VPN drop pause only; protection pause and resume are not history events.
 
 ## Rulings in stage 2
 
