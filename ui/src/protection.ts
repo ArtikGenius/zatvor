@@ -107,3 +107,25 @@ export function formatAgo(ms: number, lang: Lang): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   return s < 60 ? t("protect.ago.sec", { n: s }) : formatDuration(ms, lang);
 }
+
+/** The protection-only mode is on: another client holds the tunnel, Zatvor only checks and protects. */
+export function protectionOnly(v: ProtectionView | undefined): boolean {
+  return !!v?.enabled && v.mode === "protection-only";
+}
+
+/**
+ * "Проверить" works: through our connected tunnel, or, in the protection-only
+ * mode, on the system path whatever our tunnel does (there is none).
+ */
+export function canCheck(phase: string | undefined, v: ProtectionView | undefined, checking: boolean): boolean {
+  if (checking) return false;
+  return phase === "connected" || protectionOnly(v);
+}
+
+/**
+ * Some group probes by itself: one of its apps runs (checking, ok, suspect).
+ * Without one the protection-only hero has no address until "Проверить".
+ */
+export function anyProbing(v: ProtectionView | undefined): boolean {
+  return !!v?.groups.some((g) => g.state === "checking" || g.state === "ok" || g.state === "suspect");
+}

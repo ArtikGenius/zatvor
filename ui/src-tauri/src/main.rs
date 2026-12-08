@@ -328,14 +328,21 @@ pub fn show_panel(app: &AppHandle) {
     }
     let b = WebviewWindowBuilder::new(app, "panel", WebviewUrl::App("panel.html".into()))
         .title("Zatvor")
-        .inner_size(1040.0, 720.0)
-        .min_inner_size(960.0, 640.0)
+        .inner_size(place::PANEL_W, place::PANEL_H)
+        .min_inner_size(place::PANEL_MIN_W, place::PANEL_MIN_H)
+        // Hidden until it is sized to its screen: 1040×720 does not fit a
+        // 1080p screen at 150% (1280×~690 logical) and opened past its edge.
+        .visible(false)
         // The page takes a dropped file itself (the import box); Tauri's own
         // handler would swallow the drop on Windows.
         .disable_drag_drop_handler();
     #[cfg(feature = "selftest")]
     let b = selftest::decorate(b);
-    let _ = b.build();
+    if let Ok(w) = b.build() {
+        place::fit_panel(&w);
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 /// Whether any group of a protection view is frozen (state "suspect").
@@ -430,6 +437,22 @@ impl Sink for AppSink {
     }
 }
 
+/// Zatvor was started again while this UI runs: show the panel and, unless
+/// it is the start at login, start the daemon if it is not running (it was
+/// stopped with `zatvor quit` or killed), as a first start would.
+fn second_launch(app: &AppHandle, argv: &[String]) {
+    show_panel(app);
+    if argv.iter().any(|a| a == "--autostart") {
+        return;
+    }
+    let d = app.state::<Core>().inner().clone();
+    std::thread::spawn(move || {
+        if d.ensure().is_ok() {
+            d.wake(); // the event stream finds the daemon now, not after its back-off
+        }
+    });
+}
+
 /// Starts the daemon if needed, applies --autostart and the tray language,
 /// then follows the event stream for the rest of the run.
 fn run_core(app: AppHandle, d: Core, args: Args) {
@@ -461,7 +484,7 @@ fn main() {
     let core: Core = Arc::new(Daemon::new(daemon::run_dir(&base), daemon::spawner(args.safe, args.data_dir.clone())));
 
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_panel(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| second_launch(app, &argv)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(core.clone())

@@ -128,3 +128,30 @@ func TestHistoryThroughAPI(t *testing.T) {
 		t.Fatalf("stats: %d %s", st, body)
 	}
 }
+
+// In safe mode the app actions are marked: nothing was frozen or closed.
+func TestRecordMarksSafeAppActions(t *testing.T) {
+	for _, safe := range []bool{false, true} {
+		clk := &manualClock{now: time.Unix(4_000_000, 0)}
+		hl, err := history.Open(filepath.Join(t.TempDir(), history.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &backend{clock: clk, hist: hl, fan: newFanout(), safe: safe}
+		b.record(history.Event{Kind: history.KindTunnelDown})
+		b.record(history.Event{Kind: history.KindFrozen, Apps: []string{"Claude"}})
+		b.record(history.Event{Kind: history.KindClosed, Apps: []string{"Claude"}})
+		got := b.History(time.Time{})
+		if len(got) != 3 || got[0].Safe || got[1].Safe != safe || got[2].Safe != safe {
+			t.Fatalf("safe=%v: %+v", safe, got)
+		}
+		want := 1
+		if safe {
+			want = 0
+		}
+		if s := b.Stats(); s.Closed != want {
+			t.Fatalf("safe=%v: closed %d", safe, s.Closed)
+		}
+		hl.Close()
+	}
+}

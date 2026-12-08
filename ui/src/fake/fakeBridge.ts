@@ -55,6 +55,8 @@ export const SCENARIOS = [
   "protected-safe",
   "paused-safe",
   "protection-only",
+  // The same with no protected app running: no address until "Проверить".
+  "protection-only-idle",
   "elevated",
   "bypass",
   "giveup",
@@ -66,6 +68,8 @@ export const SCENARIOS = [
   "health",
   "health-hide",
   "health-empty",
+  // The safe build's history: its app actions are marked as only recorded.
+  "health-safe",
   "checks-mixed",
   "checks-unknown",
   // A fresh daemon as Go encodes it: settings and protection send every empty list as null.
@@ -347,7 +351,7 @@ function healthChecks(): ProtectionView["checks"] {
   };
 }
 
-function healthScript(s: "health" | "health-hide" | "health-empty" | "checks-mixed" | "checks-unknown"): Script {
+function healthScript(s: "health" | "health-hide" | "health-empty" | "health-safe" | "checks-mixed" | "checks-unknown"): Script {
   let checks = healthChecks();
   let warnings: string[] = [];
   const empty: CheckView = { status: "", at: "0001-01-01T00:00:00Z", gen: 0 };
@@ -371,7 +375,7 @@ function healthScript(s: "health" | "health-hide" | "health-empty" | "checks-mix
     trusted: [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }],
     gateway: "3c:84:6a:5e:10:f2",
     stats: s === "health-empty" ? ZERO_STATS : WEEK,
-    history: s === "health-empty" ? [] : EVENTS(),
+    history: s === "health-empty" ? [] : s === "health-safe" ? EVENTS().map((e) => (["frozen", "resumed", "closed"].includes(e.kind) ? { ...e, safe: true } : e)) : EVENTS(),
   };
 }
 
@@ -475,6 +479,16 @@ function script(s: Scenario): Script {
         rules: [{ tunnelOnly: false, countries: ["DE", "NL"], cidrs: [] }],
       };
     }
+    case "protection-only-idle": {
+      const apps = [app("claude", "Claude", "not_running", 0), app("chatgpt", "ChatGPT", "not_running", 0)];
+      const base_ = protectionView([group("g1", "Claude и ChatGPT", apps, { state: "idle" })], { mode: "protection-only" });
+      return {
+        state: base("disconnected"),
+        devTools: false,
+        protection: { ...base_, checks: { ...base_.checks, tunnel: { status: "", at: "0001-01-01T00:00:00Z", gen: 0 } } },
+        rules: [{ tunnelOnly: false, countries: ["NL"], cidrs: [] }],
+      };
+    }
     case "elevated":
       return {
         state: connected(),
@@ -531,6 +545,7 @@ function script(s: Scenario): Script {
     case "health":
     case "health-hide":
     case "health-empty":
+    case "health-safe":
     case "checks-mixed":
     case "checks-unknown":
       return healthScript(s);
@@ -690,6 +705,12 @@ export function fakeBridge(name: string): Bridge {
         }
         case "check": {
           const check = { status: "ok" as const, ipv4: "185.12.40.17", at: new Date().toISOString() };
+          if (prot?.enabled && prot.mode === "protection-only") {
+            // The system path, not our tunnel (protect.CheckAddress).
+            await wait(150);
+            setProt({ ...prot, checks: { ...prot.checks, tunnel: ck("ok", { value: check.ipv4, country: "NL", at: check.at }) } });
+            return { ...check, gen: 1 } as T;
+          }
           setState({ ...state, check });
           return { ...check, gen: 1 } as T;
         }

@@ -5,6 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, getLang, pickLang, setLang, t } from "./i18n";
 import { shown } from "./protectionEdit";
+import { protectionOnly } from "./protection";
 import type {
   CatalogApp,
   DevTarget,
@@ -426,7 +427,10 @@ export class Store {
       const r = await this.bridge.send<{ status: string; ipv4?: string; ipv6?: string }>("POST", "check");
       const ip = r.ipv4 || r.ipv6;
       const hide = !!this.snap.settings?.ui.hideIP;
-      if (r.status === "ok") this.info(ip ? t("check.ok", { ip: shown(ip, hide) }) : t("check.ok.noip"));
+      // In the protection-only mode another client holds the tunnel: the
+      // check found the exit address, it says nothing of a tunnel of ours.
+      const k = protectionOnly(this.snap.protection) ? "check.only.ok" : "check.ok";
+      if (r.status === "ok") this.info(ip ? t(k, { ip: shown(ip, hide) }) : t(`${k}.noip`));
       else this.info(t(r.status === "bad" ? "check.bad" : "check.unknown"));
     } catch (e) {
       this.fail(e);

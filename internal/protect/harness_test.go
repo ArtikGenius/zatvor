@@ -201,6 +201,9 @@ type fakeProbes struct {
 	// direct one (the OS has no IPv6 route).
 	ip6    probe.Status
 	direct map[PathKind]bool // path kinds that resolve to no proxy
+	// odd, when valid, is the third IPv4 service's answer: one service the
+	// user's VPN routes around (protection-only split routing).
+	odd netip.Addr
 }
 
 func newProbes() *fakeProbes {
@@ -237,7 +240,11 @@ func (f *fakeProbes) IP(ctx context.Context, p PathSpec, family int, gen uint64)
 	if !ok {
 		return probe.Result{Gen: gen, Status: probe.StatusUnknown}
 	}
-	return probe.Result{Gen: gen, Status: probe.StatusOK, Answers: []rules.Answer{{Service: "a", Addr: a}, {Service: "b", Addr: a}, {Service: "c", Addr: a}}}
+	c := a
+	if f.odd.IsValid() {
+		c = f.odd
+	}
+	return probe.Result{Gen: gen, Status: probe.StatusOK, Answers: []rules.Answer{{Service: "a", Addr: a}, {Service: "b", Addr: a}, {Service: "c", Addr: c}}}
 }
 
 func (f *fakeProbes) Trace(ctx context.Context, p PathSpec, host string, gen uint64) probe.TraceResult {

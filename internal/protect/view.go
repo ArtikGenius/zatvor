@@ -26,7 +26,10 @@ const (
 const (
 	warningTrustedProxyMode = "trusted_proxy_mode" // a trusted network while our proxy mode is on (K22)
 	warningDNSResolver      = "dns_resolver"       // whoami: the resolver is not in the exit country (D5: warning only)
-	warningGiveUp           = "giveup"             // the supervisor gave up and left apps frozen
+	// ip_split: an IP service saw a non-allowed address while the
+	// protected services saw the allowed exit (protection-only; ipVerdict).
+	warningIPSplit = "ip_split"
+	warningGiveUp  = "giveup" // the supervisor gave up and left apps frozen
 	// adopt_pending: the process table could not be read at start; what
 	// the previous run froze stays frozen, untouched, until it can be.
 	warningAdoptPending = "adopt_pending"
@@ -95,10 +98,21 @@ type CheckView struct {
 	Country string `json:"country,omitempty"`
 	// Agree and Total: how many of the services that answered name Value
 	// ("3 of 3 services agree"); 0 when the check has no such count.
-	Agree int       `json:"agree,omitempty"`
-	Total int       `json:"total,omitempty"`
-	At    time.Time `json:"at"`
-	Gen   uint64    `json:"gen"`
+	Agree int `json:"agree,omitempty"`
+	Total int `json:"total,omitempty"`
+	// Answers is what each service saw, in the order they came: every one
+	// counts in the verdict (K15), so a service that saw another address is
+	// shown, not only the first answer.
+	Answers []AnswerView `json:"answers,omitempty"`
+	At      time.Time    `json:"at"`
+	Gen     uint64       `json:"gen"`
+}
+
+// AnswerView is one IP service's answer: its host, the address, the country.
+type AnswerView struct {
+	Service string `json:"service"`
+	Value   string `json:"value"`
+	Country string `json:"country,omitempty"`
 }
 
 // TraceView is one route trace.

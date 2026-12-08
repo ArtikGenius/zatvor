@@ -82,4 +82,30 @@ describe("checks", () => {
     const st = { check: { status: "ok", ipv4: "185.12.40.17", at } } as never;
     expect(buildChecks(undefined, st, "ru", false)[1]).toMatchObject({ tone: "ok" });
   });
+
+  it("each service's answer is shown, and one in another country is a warning", () => {
+    const answers = [
+      { service: "api.ipify.org", value: "178.62.243.89", country: "NL" },
+      { service: "ipv4.icanhazip.com", value: "178.62.243.89", country: "NL" },
+      { service: "v4.ident.me", value: "95.24.1.2", country: "RU" },
+    ];
+    const c = byId(view({ tunnel: ck("ok", { value: "178.62.243.89", country: "NL", agree: 2, total: 3, answers }) }));
+    expect(c.ipv4).toMatchObject({ tone: "warn", text: "Не все сервисы видят одну страну: v4.ident.me видит Россия" });
+    expect(c.ipv4.rows).toEqual([
+      { host: "api.ipify.org", text: "178.62.243.89, Нидерланды" },
+      { host: "ipv4.icanhazip.com", text: "178.62.243.89, Нидерланды" },
+      { host: "v4.ident.me", text: "95.24.1.2, Россия" },
+    ]);
+    const same = answers.slice(0, 2);
+    expect(byId(view({ tunnel: ck("ok", { value: "178.62.243.89", country: "NL", agree: 2, total: 2, answers: same }) })).ipv4).toMatchObject({ tone: "ok" });
+  });
+
+  it("protection-only: the DNS row is the Windows DNS server and its country", () => {
+    const only = (dns: CheckView) => ({ ...view({ dns, dnsConfig: ck("") }), mode: "protection-only" as const });
+    const warn = byId(only(ck("ok", { value: "95.1.1.1", country: "RU" })));
+    expect(warn.dns).toMatchObject({ tone: "warn", text: "DNS-сервер Windows: 95.1.1.1, Россия, а выход: Нидерланды" });
+    expect(byId(only(ck("ok", { value: "1.2.3.4", country: "NL" }))).dns).toMatchObject({ tone: "ok", text: "DNS-сервер Windows: 1.2.3.4, Нидерланды" });
+    expect(byId(only(ck("unknown"))).dns).toMatchObject({ tone: "unknown" });
+    expect(byId(only(ck("ok", { value: "95.1.1.1", country: "RU" })), true).dns.text).not.toContain("95.1.1.1");
+  });
 });

@@ -131,7 +131,10 @@ test("history: newest first with time and duration; a filter shows one kind", as
   await expect(page.locator(".event[data-kind=tunnel_up]")).toContainText("длилось 6 с");
   await expect(page.locator(".event[data-kind=closed]")).toContainText("Claude");
   await expect(page.locator(".event[data-kind=leak]")).toContainText("Программа идёт мимо прокси");
-  await expect(page.locator(".event time").first()).toContainText("сегодня в");
+  // The newest event is two hours old: "today" only when that is still today on the page's clock.
+  const today = await page.evaluate(() => new Date(Date.now() - 2 * 3600_000).toDateString() === new Date().toDateString());
+  if (today) await expect(page.locator(".event time").first()).toContainText("сегодня в");
+  else await expect(page.locator(".event time").first()).not.toContainText("сегодня");
 
   await page.locator("#filter-drops").click();
   await expect(page.locator("#filter-drops")).toHaveAttribute("aria-pressed", "true");
@@ -140,6 +143,18 @@ test("history: newest first with time and duration; a filter shows one kind", as
   await expect(page.locator("#history-list .event")).toHaveCount(1);
   await page.locator("#filter-all").click();
   await expect(page.locator("#history-list .event")).toHaveCount(9);
+});
+
+test("history-safe: the safe build's app actions say they were only recorded", async ({ page }) => {
+  await panel(page, "health-safe", "stats");
+  await expect(page.locator(".event[data-kind=closed]")).toContainText(ru["hist.safe"]);
+  await expect(page.locator(".event[data-kind=frozen]").first()).toContainText(ru["hist.safe"]);
+  await expect(page.locator(".event[data-kind=tunnel_up] .event-safe")).toHaveCount(0);
+});
+
+test("history: real app actions carry no safe-build note", async ({ page }) => {
+  await panel(page, "health", "stats");
+  await expect(page.locator("#history-list .event-safe")).toHaveCount(0);
 });
 
 test("hide-ip: no IP or MAC text anywhere in the popup and the panel when screen-share mode is on", async ({ page }) => {
@@ -354,4 +369,22 @@ test.describe("screenshots", () => {
       });
     }
   }
+});
+
+test("protection-only, nothing running: no endless connecting, and Проверить fills the address", async ({ page }) => {
+  await page.goto("/popup.html?fake=protection-only-idle");
+  await page.locator("#state-line").waitFor();
+  await expect(page.locator("#state-line")).toHaveText("Защита включена");
+  await expect(page.locator("#only-note")).toContainText("пока работает защищаемая программа");
+  const check = page.locator("#check");
+  await expect(check).toBeEnabled();
+  await check.click();
+  await expect(page.locator("#exit-ip")).toHaveText("185.12.40.17");
+  await expect(page.locator("#only-note")).toHaveCount(0);
+  // Not "Туннель работает": the tunnel here is another client's.
+  await expect(page.getByText("Адрес выхода: 185.12.40.17")).toBeVisible();
+  await expect(page.getByText(/Туннель работает/)).toHaveCount(0);
+  // The panel's Проверка screen checks too, with our tunnel off.
+  await page.goto("/panel.html?fake=protection-only-idle#checks");
+  await expect(page.locator("#check-now")).toBeEnabled();
 });

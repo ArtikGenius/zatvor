@@ -284,3 +284,68 @@ func TestDescendantsFollowsRootsAndSkipsOwn(t *testing.T) {
 		t.Fatalf("stale root matched: %+v", got)
 	}
 }
+
+// Claude from the Microsoft Store runs from a package folder whose name
+// carries the version: WindowsApps\Claude_<version>_x64__<publisher>.
+func TestCatalogStorePackage(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", `C:\Users\a\AppData\Local`)
+	t.Setenv("USERPROFILE", `C:\Users\a`)
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	cat := catalog.Load()
+	procs := []ptable.Proc{
+		pr(20, 1, 1, `C:\Program Files\WindowsApps\Claude_1.0.3218.0_x64__pzs8sxrjxfjjc\app\claude.exe`, ""),
+		pr(21, 1, 2, `C:\Program Files\WindowsApps\ClaudeHelper_1.0.0.0_x64__abc\claude.exe`, ""),
+		pr(22, 1, 3, `C:\Program Files\WindowsApps\claude.exe`, ""),
+		pr(23, 1, 4, `C:\Users\a\.local\bin\claude.exe`, ""),
+	}
+	got := Match(procs, []settings.Group{grp("a", settings.AppRef{Catalog: "claude"}), grp("b", settings.AppRef{Catalog: "claude-code"})}, cat, Own{})
+	if _, all := pids(got["a"]); !eq(all, []int{20}) {
+		t.Fatalf("a: %v", all)
+	}
+	if _, all := pids(got["b"]); !eq(all, []int{23}) {
+		t.Fatalf("b: %v", all)
+	}
+}
+
+func TestUnderGlob(t *testing.T) {
+	for _, c := range []struct {
+		img, pat string
+		want     bool
+	}{
+		{`c:\a\claude_1_x64__p\app\x.exe`, `c:\a\claude_*`, true},
+		{`c:\a\claude_1\x.exe`, `c:\a\claude_*__p`, false},
+		{`c:\a\claude_1__p\x.exe`, `c:\a\claude_*__p`, true},
+		{`c:\a\claude_`, `c:\a\claude_*`, true},
+		{`c:\a\claud\x.exe`, `c:\a\claude_*`, false},
+		{`c:\b\claude_1\x.exe`, `c:\a\claude_*`, false},
+		{`c:\a`, `c:\a\claude_*`, false},
+		{`c:\a\x_y_z`, `c:\a\*_*_*`, true},
+	} {
+		if got := underGlob(c.img, c.pat); got != c.want {
+			t.Errorf("underGlob(%q, %q) = %v", c.img, c.pat, got)
+		}
+	}
+}
+
+// ChatGPT from the Microsoft Store (package OpenAI.Codex) ships its own
+// codex.exe: that copy is part of ChatGPT, not the terminal Codex, even
+// when the Codex group comes first.
+func TestCatalogBundledCodexBelongsToChatGPT(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", `C:\Users\a\AppData\Local`)
+	t.Setenv("APPDATA", `C:\Users\a\AppData\Roaming`)
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	cat := catalog.Load()
+	pkg := `C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app`
+	procs := []ptable.Proc{
+		pr(30, 1, 1, pkg+`\ChatGPT.exe`, ""),
+		pr(31, 30, 2, pkg+`\resources\codex.exe`, ""),
+		pr(32, 1, 3, `C:\Users\a\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.exe`, ""),
+	}
+	got := Match(procs, []settings.Group{grp("b", settings.AppRef{Catalog: "codex"}), grp("a", settings.AppRef{Catalog: "chatgpt"})}, cat, Own{})
+	if _, all := pids(got["b"]); !eq(all, []int{32}) {
+		t.Fatalf("codex: %v", all)
+	}
+	if _, all := pids(got["a"]); !eq(all, []int{30, 31}) {
+		t.Fatalf("chatgpt: %v", all)
+	}
+}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n";
+import { canCheck as checkable } from "../protection";
 import { store, type Snapshot } from "../store";
 
 type Step = { kind: "closed" } | { kind: "menu" } | { kind: "confirm"; minutes: 15 | 60 };
@@ -69,7 +70,7 @@ function PauseFlow({ step, setStep }: { step: Step; setStep: (s: Step) => void }
 }
 
 export function Footer({ snap }: { snap: Snapshot }) {
-  const canCheck = snap.state?.phase === "connected" && !snap.checking;
+  const canCheck = checkable(snap.state?.phase, snap.protection, !!snap.checking);
   const prot = snap.protection;
   const [step, setStep] = useState<Step>({ kind: "closed" });
   const protect = !!prot?.enabled;

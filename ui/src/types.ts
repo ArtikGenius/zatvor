@@ -247,8 +247,17 @@ export interface GroupView {
   apps: AppView[];
 }
 
+/** What one IP service saw. */
+export interface AnswerView {
+  service: string;
+  value: string;
+  country?: string;
+}
+
 export interface CheckView {
   status: "ok" | "bad" | "unknown" | "none" | "";
+  /** Each service's answer (the protection's own IP check); every one counts. */
+  answers?: AnswerView[];
   value?: string;
   country?: string;
   /** How many of the services that answered name `value` ("3 из 3"); absent when the check has no count. */
@@ -297,6 +306,8 @@ export interface HistoryEvent {
   /** The length of the pause a tunnel_up ends, in ms. */
   durMs?: number;
   exit?: string;
+  /** An app action of the safe build: only recorded, nothing was frozen or closed. */
+  safe?: boolean;
 }
 
 /** GET stats: the VPN health of the last week (internal/history Stats). */

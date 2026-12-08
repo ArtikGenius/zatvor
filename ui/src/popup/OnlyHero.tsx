@@ -1,6 +1,6 @@
 import { countryName } from "../format";
 import { getLang, t } from "../i18n";
-import { formatAgo } from "../protection";
+import { anyProbing, formatAgo } from "../protection";
 import { shown } from "../protectionEdit";
 import type { ProtectionView } from "../types";
 import { useNow } from "../useNow";
@@ -13,9 +13,14 @@ export function OnlyHero({ prot, hideIP }: { prot: ProtectionView; hideIP?: bool
   const c = prot.checks.tunnel;
   const ok = c.status === "ok";
   const bad = c.status === "bad";
-  const tone = ok ? "ok" : bad ? "bad" : "busy";
   const paused = !!prot.pausedUntil;
-  const label = paused ? "state.protected.paused" : ok ? "state.protected" : bad ? "state.error" : "state.connecting";
+  // No address and nothing that checks by itself: no protected app runs (the
+  // address is checked only for running apps) or the last check got no
+  // answer. That is a wait for "Проверить", not an endless "connecting".
+  const waiting = !c.value && !ok && !bad && (c.status === "unknown" || !anyProbing(prot));
+  const tone = ok ? "ok" : bad ? "bad" : waiting ? "off" : "busy";
+  const label = paused ? "state.protected.paused" : ok || waiting ? "state.protected" : bad ? "state.error" : "state.connecting";
+  const note = c.status === "unknown" ? "protect.only.unknown" : waiting ? "protect.only.idle" : "protect.only.checking";
   const route = prot.checks.route.find((r) => r.status === "ok");
   const ago = route ? Date.parse(route.at) : NaN;
   return (
@@ -41,7 +46,7 @@ export function OnlyHero({ prot, hideIP }: { prot: ProtectionView; hideIP?: bool
             )}
           </>
         ) : (
-          <div class="headline muted-headline">{t("protect.only.checking")}</div>
+          <div class="headline muted-headline" id="only-note">{t(note)}</div>
         )}
       </div>
     </section>

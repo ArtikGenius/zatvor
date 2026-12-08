@@ -143,6 +143,7 @@ export function History({ snap }: { snap: Snapshot }) {
                       <div class="event-title">
                         {t(`hist.ev.${e.kind}`)}
                         {!!e.durMs && <span class="muted tabular"> {t("hist.dur", { d: pauseText(e.durMs, lang) })}</span>}
+                        {e.safe && <span class="muted event-safe"> {t("hist.safe")}</span>}
                       </div>
                       {more && <div class="muted">{more}</div>}
                     </div>

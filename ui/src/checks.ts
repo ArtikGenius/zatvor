@@ -121,7 +121,7 @@ function routeItem(p: ProtectionView | undefined, lang: Lang, hide: boolean): Ch
   return { ...base, rows };
 }
 
-function ipv4Item(p: ProtectionView | undefined, st: EngineState | undefined, hide: boolean): CheckItem {
+function ipv4Item(p: ProtectionView | undefined, st: EngineState | undefined, hide: boolean, lang: Lang): CheckItem {
   const c = p?.checks.tunnel;
   // Without a protection view the engine's own tunnel check is all there is.
   const status = c ? c.status : st?.check.status;
@@ -131,6 +131,19 @@ function ipv4Item(p: ProtectionView | undefined, st: EngineState | undefined, hi
   if (status === "bad") return { ...base, tone: "bad", text: t("chk.ipv4.bad") };
   if (status !== "ok") return base;
   const count = c?.agree && c.total ? t("chk.ipv4.ok", { agree: c.agree, total: c.total }) : t("chk.ipv4.ok.nocount");
+  const answers = c?.answers ?? [];
+  if (answers.length > 0) {
+    // Every service's answer counts (one that saw another country is a leak
+    // for protection), so each is shown, and a country that differs is a warning.
+    const rows = answers.map((a) => ({ host: a.service, text: [shown(a.value, hide), place(a.country, lang)].filter(Boolean).join(", ") }));
+    const countries = new Set(answers.map((a) => (a.country ?? "").toUpperCase()));
+    if (countries.size > 1) {
+      const odd = answers.find((a) => (a.country ?? "").toUpperCase() !== (c?.country ?? "").toUpperCase());
+      const where = odd ? place(odd.country, lang) || t("chk.ipv4.nocountry") : "";
+      return { ...base, tone: "warn", rows, text: t("chk.ipv4.mixed", { service: odd?.service ?? "", where }) };
+    }
+    return { ...base, tone: "ok", text: count, rows };
+  }
   return { ...base, tone: "ok", text: count, rows: ip ? [{ host: "", text: t("chk.ipv4.value", { ip: shown(ip, hide) }) }] : undefined };
 }
 
@@ -158,7 +171,8 @@ function tzItem(p: ProtectionView | undefined, lang: Lang): CheckItem {
   return { ...base, tone: "warn", text: t("chk.tz.warn", { zone: name, country: countryFrom(exit, lang) }) };
 }
 
-function dnsItem(p: ProtectionView | undefined, hide: boolean): CheckItem {
+function dnsItem(p: ProtectionView | undefined, hide: boolean, lang: Lang): CheckItem {
+  if (p?.mode === "protection-only") return resolverItem(p, hide, lang);
   const cfg = p?.checks.dnsConfig;
   const base = unknownItem("dns", cfg?.at);
   if (none(cfg) || !known(cfg.status)) return base;
@@ -170,7 +184,25 @@ function dnsItem(p: ProtectionView | undefined, hide: boolean): CheckItem {
   return { ...base, tone: "ok", text: t("chk.dns.ok") };
 }
 
+/**
+ * DNS in the protection-only mode: another client's DNS routing cannot be
+ * read, so the row is the resolver check alone (whoami.akamai.net, the DNS
+ * server Windows uses): its address and country against the exit country.
+ * A warning at most, never bad.
+ */
+function resolverItem(p: ProtectionView, hide: boolean, lang: Lang): CheckItem {
+  const c = p.checks.dns;
+  const base = unknownItem("dns", c?.at);
+  if (none(c) || c.status !== "ok" || !c.value) return base;
+  const server = [shown(c.value, hide), place(c.country, lang)].filter(Boolean).join(", ");
+  const exit = p.checks.tunnel.status === "ok" ? p.checks.tunnel.country : undefined;
+  if (exit && c.country && exit.toUpperCase() !== c.country.toUpperCase()) {
+    return { ...base, tone: "warn", text: t("chk.dns.only.warn", { server, exit: place(exit, lang) }), rows: [{ host: "", text: t("chk.dns.only.hint") }] };
+  }
+  return { ...base, tone: "ok", text: t("chk.dns.only.ok", { server }) };
+}
+
 /** The five checks in the order of the Overview card. */
 export function buildChecks(p: ProtectionView | undefined, st: EngineState | undefined, lang: Lang, hide: boolean): CheckItem[] {
-  return [routeItem(p, lang, hide), ipv4Item(p, st, hide), ipv6Item(p), tzItem(p, lang), dnsItem(p, hide)];
+  return [routeItem(p, lang, hide), ipv4Item(p, st, hide, lang), ipv6Item(p), tzItem(p, lang), dnsItem(p, hide, lang)];
 }

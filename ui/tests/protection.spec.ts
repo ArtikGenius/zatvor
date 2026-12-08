@@ -53,10 +53,12 @@ test("without protection the footer keeps its two buttons", async ({ page }) => 
 });
 
 test("elevated and bypass apps are not protected, in words", async ({ page }) => {
+  // The rows come with the protection view, after the popup itself: poll
+  // instead of reading once (CI read an empty list).
   await open(page, "elevated");
-  expect((await rowText(page))[0]).toBe("Claude не защищён: запущен от администратора");
+  await expect.poll(async () => (await rowText(page))[0]).toBe("Claude не защищён: запущен от администратора");
   await open(page, "bypass");
-  expect(await rowText(page)).toEqual(["Claude работает", "Codex не защищён: идёт мимо прокси"]);
+  await expect.poll(() => rowText(page)).toEqual(["Claude работает", "Codex не защищён: идёт мимо прокси"]);
 });
 
 test("protection-only: the card, the rule by countries, the route and the help link", async ({ page }) => {

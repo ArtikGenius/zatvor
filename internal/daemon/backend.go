@@ -30,6 +30,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/ports"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/protect"
+	"github.com/ArtikGenius/zatvor/internal/safemode"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/store"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
@@ -77,6 +78,9 @@ type backend struct {
 	version     string                     // zatvord's version, for the diagnostics
 	journal     *journal.Journal           // the mode's journal, for the diagnostics
 	logPath     string                     // the daemon log, for the diagnostics
+	// safe: the daemon runs in safe mode, so the freezer only records;
+	// its frozen/resumed/closed events are marked Safe in the history.
+	safe bool
 
 	setMu sync.Mutex // guards st and the settings file
 	st    settings.Settings
@@ -115,7 +119,7 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st, netwatch: d.netwatchState,
 		xrayPath: d.opts.XrayPath, geoDir: d.opts.BundledGeo, latency: latency,
 		rnd: mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:])))),
-		ops: ops, stopOps: stop,
+		ops: ops, stopOps: stop, safe: d.opts.Mode != safemode.Live,
 	}
 }
 
@@ -523,12 +527,19 @@ func (b *backend) Show() {
 // journal and stops the API, and Run returns nil.
 func (b *backend) Quit() { b.onQuit() }
 
-// Check runs a fresh tunnel check through the connected tunnel.
+// Check runs a fresh tunnel check through the connected tunnel; in the
+// protection-only mode, where another client holds the tunnel, it checks
+// the address on the system path instead (protect.CheckAddress).
 func (b *backend) Check(ctx context.Context) (engine.CheckResult, error) {
 	ctx, done, err := b.enter(ctx)
 	defer done()
 	if err != nil {
 		return engine.CheckResult{}, err
+	}
+	if b.prot != nil {
+		if res, ok := b.prot.CheckAddress(ctx); ok {
+			return res, nil
+		}
 	}
 	return b.eng.Recheck(ctx)
 }
