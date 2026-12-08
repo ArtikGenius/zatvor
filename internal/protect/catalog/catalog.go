@@ -1,0 +1,75 @@
+// Package catalog is the embedded list of well-known apps a user can pick
+// for a protection group. The data lives in catalog.json.
+package catalog
+
+import (
+	_ "embed"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// App describes one catalog entry.
+type App struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`   // Russian
+	NameEN   string   `json:"nameEn"` // English
+	Category string   `json:"category"`
+	Exe      []string `json:"exe,omitempty"`   // image base names
+	Args     []string `json:"args,omitempty"`  // command-line substrings
+	Paths    []string `json:"paths,omitempty"` // with %VAR% placeholders
+	Services []string `json:"services,omitempty"`
+	Proxy    string   `json:"proxy"` // "system" or "env"
+}
+
+//go:embed catalog.json
+var raw []byte
+
+// Load returns the embedded catalog. A broken embed is a build defect, so
+// it panics rather than returning a silently empty list.
+func Load() []App {
+	var apps []App
+	if err := json.Unmarshal(raw, &apps); err != nil {
+		panic("catalog: bad catalog.json: " + err.Error())
+	}
+	return apps
+}
+
+// Expand replaces %VAR% placeholders using env. ok is false when a
+// variable is unset or empty. Backslashes become the OS separator.
+func Expand(path string, env func(string) string) (string, bool) {
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(path, '%')
+		if i < 0 {
+			b.WriteString(path)
+			break
+		}
+		j := strings.IndexByte(path[i+1:], '%')
+		if j < 0 {
+			b.WriteString(path)
+			break
+		}
+		v := env(path[i+1 : i+1+j])
+		if v == "" {
+			return "", false
+		}
+		b.WriteString(path[:i])
+		b.WriteString(v)
+		path = path[i+j+2:]
+	}
+	return strings.ReplaceAll(b.String(), `\`, string(filepath.Separator)), true
+}
+
+// Installed reports whether any of the app's Paths exists. It only stats.
+func Installed(a App, env func(string) string) bool {
+	for _, p := range a.Paths {
+		if full, ok := Expand(p, env); ok {
+			if _, err := os.Stat(full); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,10 +24,12 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/diag"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/gen"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/journal"
 	"github.com/ArtikGenius/zatvor/internal/ojson"
 	"github.com/ArtikGenius/zatvor/internal/ports"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/store"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
@@ -56,19 +59,24 @@ type backend struct {
 	store        *guardedStore // read by Diag only: the redaction needs the full URLs
 	dev          *devtools.Manager
 	fan          *fanout
-	onShow       func()
-	onQuit       func() // asks Run to shut down
-	xrayPath     string // the Xray binary of the latency tests
-	geoDir       string // the asset directory of the latency tests
-	latency      func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
-	latBusy      atomic.Bool // a latency test is running
-	xrayVerOnce  sync.Once
-	xrayVer      string // read on the first Info call; empty when unknown
-	clock        xrayrun.Clock
-	putState     func(path, v string) error // writeState; tests inject failures
-	version      string                     // zatvord's version, for the diagnostics
-	journal      *journal.Journal           // the mode's journal, for the diagnostics
-	logPath      string                     // the daemon log, for the diagnostics
+	hist         *history.Log     // nil when it could not be opened (every method then does nothing)
+	prot         *protect.Manager // nil when protection is unavailable (the freeze journal cannot be read)
+	notifier     history.Notifier
+	// netwatch is the state of the network and power watch (diag).
+	netwatch    func() string
+	onShow      func()
+	onQuit      func() // asks Run to shut down
+	xrayPath    string // the Xray binary of the latency tests
+	geoDir      string // the asset directory of the latency tests
+	latency     func(ctx context.Context, xrayPath, assetDir string, outbounds []*ojson.Object, url string, timeout time.Duration) []xrayrun.LatencyResult
+	latBusy     atomic.Bool // a latency test is running
+	xrayVerOnce sync.Once
+	xrayVer     string // read on the first Info call; empty when unknown
+	clock       xrayrun.Clock
+	putState    func(path, v string) error // writeState; tests inject failures
+	version     string                     // zatvord's version, for the diagnostics
+	journal     *journal.Journal           // the mode's journal, for the diagnostics
+	logPath     string                     // the daemon log, for the diagnostics
 
 	setMu sync.Mutex // guards st and the settings file
 	st    settings.Settings
@@ -104,7 +112,7 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 		clock: d.opts.Clock, putState: put,
 		logf: d.logf, settingsPath: settingsPath, stateFile: stateFile, dev: sys.dev,
 		version: d.opts.Version, journal: sys.journal, logPath: filepath.Join(d.opts.Dirs.Logs, LogFile), store: gs,
-		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st,
+		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st, netwatch: d.netwatchState,
 		xrayPath: d.opts.XrayPath, geoDir: d.opts.BundledGeo, latency: latency,
 		rnd: mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:])))),
 		ops: ops, stopOps: stop,
@@ -126,7 +134,7 @@ func (b *backend) saveSettings(edit func(*settings.Settings)) error {
 	defer b.setMu.Unlock()
 	next := b.st
 	edit(&next)
-	if next == b.st {
+	if reflect.DeepEqual(next, b.st) {
 		return nil
 	}
 	if err := settings.Save(b.settingsPath, next); err != nil {
@@ -383,6 +391,9 @@ func (b *backend) PutSettings(s settings.Settings) (settings.Settings, error) {
 	if s.LogLevel != "" && !logLevels[s.LogLevel] {
 		return settings.Settings{}, badRequest("logLevel must be one of debug, info, warning, error, none")
 	}
+	// Protection changes only through PUT /v1/protection, which validates
+	// and applies them (and keeps the undo step); here it stays as it is.
+	s.Protection = cur.Protection
 	if err := settings.Save(b.settingsPath, s); err != nil {
 		return settings.Settings{}, err
 	}
@@ -551,8 +562,17 @@ func (b *backend) Diag(ctx context.Context, w io.Writer) error {
 		XrayOutput:    b.eng.XrayOutput(),
 		State:         b.eng.State(),
 		Subscriptions: subs,
+		History:       b.hist.Last(diag.HistoryEvents),
+		Netwatch:      b.netwatchState(),
 		Now:           b.clock.Now(),
 	})
+}
+
+func (b *backend) netwatchState() string {
+	if b.netwatch == nil {
+		return ""
+	}
+	return b.netwatch()
 }
 
 // readLog is the daemon log with its rotated part (R44) before it; a
@@ -591,6 +611,106 @@ func (b *backend) updateOnStart(ctx context.Context) {
 	}
 }
 
+// ---- protection ----
+
+var errNoProtection = &api.Error{Code: api.CodeInternal, Message: "protection is unavailable: the freeze journal cannot be read"}
+
+func (b *backend) Protection() protect.View {
+	if b.prot == nil {
+		p := b.settings().Protection
+		return protect.View{Enabled: p.Enabled, Mode: p.Mode, Groups: []protect.GroupView{}, Warnings: []string{"unavailable"}}
+	}
+	return b.prot.View()
+}
+
+func (b *backend) PutProtection(p settings.Protection) (protect.View, error) {
+	if b.prot == nil {
+		return protect.View{}, errNoProtection
+	}
+	if err := b.prot.Configure(p); err != nil {
+		return protect.View{}, err
+	}
+	return b.prot.View(), nil
+}
+
+func (b *backend) protOp(f func(m *protect.Manager) error) error {
+	if b.prot == nil {
+		return errNoProtection
+	}
+	return f(b.prot)
+}
+
+func (b *backend) PauseProtection(d time.Duration) error {
+	return b.protOp(func(m *protect.Manager) error { return m.Pause(d) })
+}
+
+func (b *backend) ResumeProtection() error {
+	return b.protOp(func(m *protect.Manager) error { m.Resume(); return nil })
+}
+
+func (b *backend) UndoProtection() error { return b.protOp((*protect.Manager).Undo) }
+
+func (b *backend) CloseProtection(group string) error {
+	return b.protOp(func(m *protect.Manager) error { return m.CloseNow(group) })
+}
+
+func (b *backend) KeepProtection(group string) error {
+	return b.protOp(func(m *protect.Manager) error { return m.Keep(group) })
+}
+
+func (b *backend) RunCheck(group string) protect.RunDecision {
+	if b.prot == nil {
+		return protect.RunDecision{Reason: "protection_off", Message: "app protection is unavailable"}
+	}
+	return b.prot.RunCheck(group)
+}
+
+func (b *backend) StartRun(spec protect.RunSpec) (protect.RunHandle, error) {
+	if b.prot == nil {
+		return protect.RunHandle{}, errNoProtection
+	}
+	return b.prot.StartRun(spec)
+}
+
+func (b *backend) RunStatus(id string) (protect.RunStatus, error) {
+	if b.prot == nil {
+		return protect.RunStatus{}, errNoProtection
+	}
+	return b.prot.RunStatus(id)
+}
+
+func (b *backend) Apps() []protect.AppInfo {
+	if b.prot == nil {
+		return nil
+	}
+	return b.prot.Apps()
+}
+
+func (b *backend) Networks() protect.Networks {
+	if b.prot == nil {
+		return protect.Networks{}
+	}
+	return b.prot.Networks()
+}
+
+// failover is the engine's Deps.Failover (D7): the manager picks the
+// profile by its last confirmed exit country; it is looked up here.
+func (b *backend) failover() (profile.Profile, bool) {
+	if b.prot == nil {
+		return profile.Profile{}, false
+	}
+	id, ok := b.prot.NextProfile(b.eng.State().Profile)
+	if !ok {
+		return profile.Profile{}, false
+	}
+	for _, p := range b.Profiles() {
+		if p.ID == id && !p.Disabled {
+			return p, true
+		}
+	}
+	return profile.Profile{}, false
+}
+
 // ---- events ----
 
 // pump is the single reader of the engine's and subsvc's events. It fans
@@ -617,6 +737,7 @@ func (b *backend) pump(ctx context.Context) {
 		last, retry = want, nil
 	}
 	seen := map[string]bool{}
+	var tun tunnelTracker
 	for {
 		select {
 		case <-ctx.Done():
@@ -627,7 +748,13 @@ func (b *backend) pump(ctx context.Context) {
 		case e := <-subs:
 			b.fan.publish(api.SubscriptionEvent(e))
 		case s := <-states:
+			if b.prot != nil {
+				b.prot.EngineChanged() // a tunnel loss freezes with the event (spec §7)
+			}
 			b.fan.publish(api.StateEvent(s))
+			for _, e := range tun.observe(s, b.clock.Now()) {
+				b.record(e)
+			}
 			cur := map[string]bool{}
 			for _, w := range s.Warnings {
 				cur[w.Code] = true

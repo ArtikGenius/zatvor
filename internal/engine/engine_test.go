@@ -64,7 +64,20 @@ type world struct {
 	fetch     func(ctx context.Context, pg assets.ProfileGeo, dial subfetch.Dialer) error
 	testErr   func(cfg []byte) error
 	saved     []gen.Ports
-	kept      bool // LastRevert reports a connection changed by someone else
+	kept      bool         // LastRevert reports a connection changed by someone else
+	volume    func() error // the volume probe; nil: passes
+	volumes   int          // volume probes run
+}
+
+func (w *world) volumeProbe(context.Context, subfetch.Dialer) error {
+	w.mu.Lock()
+	w.volumes++
+	f := w.volume
+	w.mu.Unlock()
+	if f != nil {
+		return f()
+	}
+	return nil
 }
 
 func (w *world) record(s string) {
@@ -304,6 +317,7 @@ func newRig(t *testing.T, edit func(*engine.Deps)) *rig {
 		},
 		Clock:   clk,
 		Checker: w.check,
+		Volume:  w.volumeProbe,
 		Ready:   func(gen.Input) xrayrun.ReadyCheck { return func(context.Context) error { return nil } },
 	}
 	if edit != nil {
@@ -1009,8 +1023,20 @@ func TestTunnelCheckAgreement(t *testing.T) {
 	}
 }
 
+// TestEnginesCheckUsesProbe: TunnelCheck answers come from the probe package:
+// family 4 decides, an IPv6 answer is ignored, and the default checker
+// reports family 6 apart in IPv6Status.
+func TestEnginesCheckUsesProbe(t *testing.T) {
+	a := ipServer(t, "203.0.113.9", 200)
+	v6 := ipServer(t, "2001:db8::5", 200)
+	got := engine.TunnelCheck(context.Background(), directDial, []string{a, v6, a})
+	if got.Status != engine.OK || got.IPv4 != "203.0.113.9" || got.IPv6Status != "" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 func TestDefaultCheckServices(t *testing.T) {
-	want := []string{"https://api.ipify.org", "https://ifconfig.co/ip", "https://icanhazip.com"}
+	want := []string{"https://api.ipify.org", "https://ipv4.icanhazip.com", "https://v4.ident.me"}
 	if strings.Join(engine.DefaultCheckServices, ",") != strings.Join(want, ",") {
 		t.Fatalf("DefaultCheckServices = %v", engine.DefaultCheckServices)
 	}

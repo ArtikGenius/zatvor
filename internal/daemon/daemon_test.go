@@ -186,6 +186,7 @@ func newRig(t *testing.T) *rig {
 				d.Checker = func(context.Context, subfetch.Dialer) engine.CheckResult {
 					return engine.CheckResult{Status: engine.OK, IPv4: "203.0.113.9"}
 				}
+				d.Volume = func(context.Context, subfetch.Dialer) error { return nil }
 			},
 			started: func(addr string) { r.addr <- addr },
 			onShow:  func() { r.shows <- struct{}{} },
@@ -617,7 +618,7 @@ func TestPutSettingsValidates(t *testing.T) {
 	base := cur()
 	for name, edit := range map[string]func(*settings.Settings){
 		"version 0":       func(s *settings.Settings) { s.Version = 0 },
-		"version 3":       func(s *settings.Settings) { s.Version = 3 },
+		"version 4":       func(s *settings.Settings) { s.Version = 4 },
 		"bad theme":       func(s *settings.Settings) { s.UI.Theme = "neon" },
 		"bad lang":        func(s *settings.Settings) { s.UI.Lang = "de" },
 		"duplicate ports": func(s *settings.Settings) { s.Ports.Probe = s.Ports.Mixed },
@@ -653,7 +654,7 @@ func TestPutSettingsValidates(t *testing.T) {
 	if st, body := run.call("PUT", "/v1/settings", s); st != 200 {
 		t.Fatalf("PUT: %d %s", st, body)
 	}
-	if got := cur(); got.Version != 2 || got.StartAtLogin || got.UI.Theme != "dark" {
+	if got := cur(); got.Version != 3 || got.StartAtLogin || got.UI.Theme != "dark" {
 		t.Fatalf("reloaded %+v", got)
 	}
 	s.Version = 1
@@ -1110,6 +1111,54 @@ func TestRevertSetCleanupEmptiesStateFile(t *testing.T) {
 	}
 }
 
+// In safe mode the supervisor's give-up settles frozen apps through the
+// safe-mode Recorder and the safe freeze journal, never the live ones; the
+// "keep frozen" setting is read from the settings file at give-up time.
+func TestRevertSetFreezesSafeMode(t *testing.T) {
+	r := newRig(t)
+	rv, err := Reverters(r.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rv.Procs.(*sysapi.Recorder); !ok {
+		t.Fatalf("safe-mode process control = %T, want *sysapi.Recorder", rv.Procs)
+	}
+	if want := filepath.Join(r.dirs.Data, "safe-freezes.json"); rv.FreezeJournal != want {
+		t.Fatalf("freeze journal = %s, want %s", rv.FreezeJournal, want)
+	}
+	if live := FreezeJournal(r.dirs, safemode.Live); live != filepath.Join(r.dirs.Data, "freezes.json") {
+		t.Fatalf("live freeze journal = %s", live)
+	}
+	if live := GiveUpMarker(r.dirs, safemode.Live); live != filepath.Join(r.dirs.Data, "giveup.json") {
+		t.Fatalf("live give-up marker = %s", live)
+	}
+	if want := filepath.Join(r.dirs.Data, "safe-giveup.json"); rv.GiveUpMarker != want {
+		t.Fatalf("give-up marker = %s, want %s", rv.GiveUpMarker, want)
+	}
+	settingsPath := filepath.Join(r.dirs.Data, SettingsFile)
+	st := settings.Defaults()
+	st.Protection.KeepFrozen = true
+	if err := settings.Save(settingsPath, st); err != nil {
+		t.Fatal(err)
+	}
+	if !rv.KeepFrozen() {
+		t.Fatal("KeepFrozen() = false with keepFrozen set")
+	}
+	st.Protection.KeepFrozen = false
+	if err := settings.Save(settingsPath, st); err != nil {
+		t.Fatal(err)
+	}
+	if rv.KeepFrozen() {
+		t.Fatal("KeepFrozen() = true with keepFrozen unset")
+	}
+	if err := os.WriteFile(settingsPath, []byte(`{"version":99}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !rv.KeepFrozen() {
+		t.Fatal("KeepFrozen() = false for settings it cannot read; want keep (destroys nothing)")
+	}
+}
+
 // blockingRunner holds Start until release is closed.
 type blockingRunner struct {
 	*fakeRunner
@@ -1324,7 +1373,8 @@ func TestShowEvent(t *testing.T) {
 	sc := bufio.NewScanner(resp.Body)
 	next := func() string {
 		for sc.Scan() {
-			if l := sc.Text(); strings.HasPrefix(l, "event: ") {
+			// Protection views come whenever the manager's view changes.
+			if l := sc.Text(); strings.HasPrefix(l, "event: ") && l != "event: protection" {
 				return strings.TrimPrefix(l, "event: ")
 			}
 		}

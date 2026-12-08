@@ -18,11 +18,13 @@ mod tray;
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 
 use api::{error, BAD_REQUEST, FILE_TOO_LARGE, FILE_UNREADABLE, INTERNAL};
 use daemon::{Daemon, Sink};
@@ -87,7 +89,7 @@ async fn api_send(
         return Err(error(BAD_REQUEST, "bad method"));
     }
     let d = core.inner().clone();
-    let sink = AppSink(app);
+    let sink = AppSink::new(app);
     blocking(move || {
         let res = d.call(&method, &path, body.as_ref());
         announce_settings(&sink, &method, &path, &res, || d.call("GET", "settings", None));
@@ -101,8 +103,9 @@ async fn api_send(
 const SETTINGS_EVENT: &str = "ui:settings";
 
 /// After a call that changed the settings succeeded (PUT settings, or
-/// POST devtools, which changes devTools), sends the new settings to every
-/// window. A failed call, or any other call, announces nothing.
+/// POST devtools, which changes devTools, or a protection change that writes
+/// the protection configuration), sends the new settings to every window. A
+/// failed call, or any other call, announces nothing.
 fn announce_settings(
     sink: &dyn Sink,
     method: &str,
@@ -112,7 +115,7 @@ fn announce_settings(
 ) {
     let new = match (method, path, res) {
         ("PUT", "settings", Ok(saved)) => saved.clone(),
-        ("POST", "devtools", Ok(_)) => match reread() {
+        ("POST", "devtools" | "protection/undo", Ok(_)) | ("PUT", "protection", Ok(_)) => match reread() {
             Ok(s) => s,
             Err(_) => return,
         },
@@ -209,6 +212,17 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Value> {
             return Ok(None);
         };
         read_text(&path).map(Some)
+    })
+    .await
+}
+
+/// The path of a program the user picks for a protection rule; null when the
+/// user cancelled. Only the path leaves the dialog: the file is not read.
+#[tauri::command]
+async fn pick_path(app: AppHandle) -> Result<Option<String>, Value> {
+    blocking(move || {
+        let picked = app.dialog().file().add_filter("exe", &["exe"]).blocking_pick_file();
+        Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.display().to_string()))
     })
     .await
 }
@@ -324,29 +338,95 @@ pub fn show_panel(app: &AppHandle) {
     let _ = b.build();
 }
 
+/// Whether any group of a protection view is frozen (state "suspect").
+fn any_frozen(view: &Value) -> bool {
+    view["groups"].as_array().is_some_and(|gs| gs.iter().any(|g| g["state"] == "suspect"))
+}
+
+/// What the core does with a notice from the daemon.
+#[derive(Debug, PartialEq, Eq)]
+enum NoticePlan {
+    /// The live build: an OS notification, silent when the notice is quiet.
+    Native { silent: bool },
+    /// The portable (safe-only) build has no notification identity: the page
+    /// shows the text as its toast, and a loud notice opens the popup so it is seen.
+    Popup,
+    /// Portable and quiet: the toast waits in the page for whenever the popup is opened.
+    Toast,
+}
+
+fn notice_plan(live: bool, quiet: bool) -> NoticePlan {
+    match (live, quiet) {
+        (true, silent) => NoticePlan::Native { silent },
+        (false, false) => NoticePlan::Popup,
+        (false, true) => NoticePlan::Toast,
+    }
+}
+
+/// The notice text in the tray's language; the other language, then nothing.
+fn notice_text(data: &Value, lang: &str) -> String {
+    let other = if lang == "ru" { "en" } else { "ru" };
+    [lang, other].iter().find_map(|l| data["text"][*l].as_str().filter(|s| !s.is_empty())).unwrap_or("").to_string()
+}
+
 /// Forwards the daemon's events to the page and the tray.
-struct AppSink(AppHandle);
+struct AppSink {
+    app: AppHandle,
+    /// The daemon is a live (not safe-only) build: OS notifications have an identity. False until the first state says so.
+    live: AtomicBool,
+}
+
+impl AppSink {
+    fn new(app: AppHandle) -> AppSink {
+        AppSink { app, live: AtomicBool::new(false) }
+    }
+
+    fn notify(&self, data: &Value) {
+        let quiet = data["quiet"].as_bool().unwrap_or(false);
+        match notice_plan(self.live.load(Ordering::SeqCst), quiet) {
+            NoticePlan::Native { silent } => {
+                let text = notice_text(data, tray::current_lang(&self.app));
+                if text.is_empty() {
+                    return;
+                }
+                let b = self.app.notification().builder().title("Zatvor").body(text);
+                // Windows toasts are silent unless a sound is named.
+                let _ = if silent { b } else { b.sound("Default") }.show();
+            }
+            NoticePlan::Popup => tray::show_popup(&self.app),
+            NoticePlan::Toast => {}
+        }
+    }
+}
 
 impl Sink for AppSink {
     fn emit(&self, event: &str, data: Value) {
+        let app = &self.app;
         match event {
-            "daemon:state" => {
-                let phase = icon::Phase::from_api(data["phase"].as_str().unwrap_or(""));
-                tray::show_state(&self.0, Some((phase, data["country"].as_str().unwrap_or(""))));
+            "daemon:protection" => {
+                if tray::set_frozen(app, any_frozen(&data)) {
+                    tray::show_popup(app);
+                }
             }
-            "daemon:down" => tray::show_state(&self.0, None),
-            SETTINGS_EVENT => tray::set_lang(&self.0, data["ui"]["lang"].as_str().unwrap_or("")),
+            "daemon:notify" => self.notify(&data),
+            "daemon:state" => {
+                self.live.store(data["safe"] == false, Ordering::SeqCst);
+                let phase = icon::Phase::from_api(data["phase"].as_str().unwrap_or(""));
+                tray::show_state(app, Some((phase, data["country"].as_str().unwrap_or(""))));
+            }
+            "daemon:down" => tray::show_state(app, None),
+            SETTINGS_EVENT => tray::set_lang(app, data["ui"]["lang"].as_str().unwrap_or("")),
             _ => {}
         }
-        let _ = self.0.emit(event, data);
+        let _ = app.emit(event, data);
     }
 
     fn show(&self) {
-        show_panel(&self.0);
+        show_panel(&self.app);
     }
 
     fn exit(&self) {
-        self.0.exit(0);
+        self.app.exit(0);
     }
 }
 
@@ -368,7 +448,7 @@ fn run_core(app: AppHandle, d: Core, args: Args) {
         show_panel(&app);
     }
     let napper = d.clone();
-    d.watch(&AppSink(app), &move |t| napper.nap(t));
+    d.watch(&AppSink::new(app), &move |t| napper.nap(t));
 }
 
 fn main() {
@@ -383,6 +463,7 @@ fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_panel(app)))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(core.clone())
         .manage(tray::Tray::default());
     #[cfg(not(feature = "selftest"))]
@@ -395,6 +476,7 @@ fn main() {
         hide_popup,
         save_diag,
         pick_file,
+        pick_path,
         open_url,
         quit
     ]);
@@ -408,6 +490,7 @@ fn main() {
         hide_popup,
         save_diag,
         pick_file,
+        pick_path,
         open_url,
         quit,
         selftest::selftest_page_report
@@ -484,6 +567,51 @@ mod tests {
         announce_settings(&rec, "PATCH", "subscriptions/s1", &Ok(settings("dark")), || panic!("not a settings call"));
         announce_settings(&rec, "POST", "devtools", &Ok(serde_json::json!({})), || Err(error(BAD_REQUEST, "gone")));
         assert!(rec.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_protection_change_announces_the_settings_it_wrote() {
+        let rec = Rec::default();
+        let reread = settings("dark");
+        for (method, path) in [("PUT", "protection"), ("POST", "protection/undo")] {
+            let r = reread.clone();
+            announce_settings(&rec, method, path, &Ok(serde_json::json!({})), move || Ok(r));
+        }
+        // Pause, resume, close and keep change nothing that is saved.
+        for path in ["protection/pause", "protection/resume", "protection/close", "protection/keep"] {
+            announce_settings(&rec, "POST", path, &Ok(serde_json::json!({})), || panic!("not saved: {path}"));
+        }
+        assert_eq!(rec.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn any_frozen_group() {
+        let v = |states: &[&str]| serde_json::json!({"groups": states.iter().map(|s| serde_json::json!({"state": s})).collect::<Vec<_>>()});
+        assert!(any_frozen(&v(&["ok", "suspect"])));
+        assert!(!any_frozen(&v(&["ok", "paused", "closed", "checking"])));
+        assert!(!any_frozen(&v(&[])));
+        assert!(!any_frozen(&serde_json::json!({})));
+        assert!(!any_frozen(&Value::Null));
+    }
+
+    #[test]
+    fn notices_by_build() {
+        // Live: an OS notification, silent when quiet.
+        assert_eq!(notice_plan(true, false), NoticePlan::Native { silent: false });
+        assert_eq!(notice_plan(true, true), NoticePlan::Native { silent: true });
+        // Portable: the page's toast; only a loud notice opens the popup.
+        assert_eq!(notice_plan(false, false), NoticePlan::Popup);
+        assert_eq!(notice_plan(false, true), NoticePlan::Toast);
+    }
+
+    #[test]
+    fn notice_text_in_the_tray_language() {
+        let n = serde_json::json!({"text": {"ru": "Привет", "en": "Hello"}});
+        assert_eq!(notice_text(&n, "ru"), "Привет");
+        assert_eq!(notice_text(&n, "en"), "Hello");
+        let only_en = serde_json::json!({"text": {"ru": "", "en": "Hello"}});
+        assert_eq!(notice_text(&only_en, "ru"), "Hello");
+        assert_eq!(notice_text(&serde_json::json!({}), "ru"), "");
     }
 
     fn args(s: &[&str]) -> Args {

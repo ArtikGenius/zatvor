@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import en from "./i18n/en.json";
+import ru from "./i18n/ru.json";
 import { errorText, pickLang, setLang, t } from "./i18n";
 
 describe("pickLang", () => {
@@ -44,6 +46,22 @@ describe("errorText", () => {
       expect(e.text).toBe("Zatvor hit an internal error");
       expect(e.text).not.toContain("totally_new");
       expect(e.hint.length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("catalogs", () => {
+  it("ru and en have the same keys, none empty", () => {
+    expect(Object.keys(ru).sort()).toEqual(Object.keys(en).sort());
+    for (const cat of [ru, en]) for (const [k, v] of Object.entries(cat)) expect(v.trim(), k).not.toBe("");
+  });
+  it("a text uses the same {placeholders} in both languages", () => {
+    const names = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+    const r = ru as Record<string, string>;
+    const e = en as Record<string, string>;
+    for (const k of Object.keys(ru)) {
+      // The three Russian plural forms and their English twins differ only in the word.
+      expect(names(r[k]), k).toEqual(names(e[k]));
     }
   });
 });

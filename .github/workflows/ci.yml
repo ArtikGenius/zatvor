@@ -66,7 +66,7 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            pkgs: ./internal/systest/... ./internal/proc/freeze/... ./internal/sysproxy/... ./internal/store/... ./internal/daemon/...
+            pkgs: ./internal/systest/... ./internal/proc/freeze/... ./internal/protect ./internal/protect/freezer/... ./internal/sysproxy/... ./internal/store/... ./internal/daemon/...
           - os: ubuntu-latest
             pkgs: ./internal/systest/...
     runs-on: ${{ matrix.os }}
@@ -171,7 +171,11 @@ jobs:
     # feature `selftest` (this job only; releases never carry it) is installed
     # on the runner and scripts/ci/ui-selftest.ps1 drives the real UI: working
     # set while hidden, popup open time measured from outside (pixelwatch),
-    # page styles and network, a connect to the local test server, quit.
+    # page styles and network, a connect to the local test server, K1 (a rule
+    # Exe "msedgewebview2.exe" freezes a copy of the testguard helper child,
+    # never our own WebView2; the popup still opens in budget), quit, then
+    # zatvord's idle budgets (10 minutes, protection on, all ok, no UI) in the
+    # job summary.
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -214,22 +218,26 @@ jobs:
       - name: build the selftest MSI (cargo feature selftest)
         shell: pwsh
         run: installer\build.ps1 -Version $env:ZATVOR_VERSION -SelfTest
-      - name: test server and pixelwatch (CI-only tools)
+      - name: test server, pixelwatch and the testguard helper child (CI-only tools)
         shell: pwsh
         run: |
           go build -tags systemtest -o testserver.exe ./tools/testserver
+          # A GUI-subsystem build: no console, so no conhost.exe child of its
+          # own that a protection rule's process tree would take in.
+          go build "-ldflags=-H=windowsgui" -o guard-child.exe ./internal/proc/testguard/child
           Push-Location proto/ui
           go build -o ..\..\pixelwatch.exe ./pixelwatch
           Pop-Location
       - name: live UI self-test
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: >-
           scripts\ci\ui-selftest.ps1
           -Msi "dist\zatvor-$env:ZATVOR_VERSION.msi"
           -Testserver .\testserver.exe
           -Xray third_party\xray\bin\windows-amd64\xray.exe
           -Pixelwatch .\pixelwatch.exe
+          -GuardChild .\guard-child.exe
           -Version $env:ZATVOR_VERSION
       - uses: actions/upload-artifact@v4
         if: always()

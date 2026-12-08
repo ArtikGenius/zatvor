@@ -39,9 +39,24 @@ func TestUnsupportedOffWindows(t *testing.T) {
 		t.Skip("implemented on windows; covered by the systemtest")
 	}
 	id := sysapi.ProcID{PID: os.Getpid() + 1, Created: time.Now()}
-	for name, f := range map[string]func(sysapi.ProcID) error{"Suspend": Suspend, "Resume": Resume} {
+	for name, f := range map[string]func(sysapi.ProcID) error{"Suspend": Suspend, "Resume": Resume, "Terminate": Terminate} {
 		if err := f(id); !errors.Is(err, ErrUnsupported) {
 			t.Errorf("%s = %v, want ErrUnsupported", name, err)
+		}
+	}
+}
+
+// Control is the live sysapi.ProcessControl: each method is the package
+// function of the same name, so it refuses what they refuse.
+func TestControlRefusesLikeFunctions(t *testing.T) {
+	var pc sysapi.ProcessControl = Control{}
+	for name, f := range map[string]func(sysapi.ProcID) error{"Suspend": pc.Suspend, "Resume": pc.Resume, "Terminate": pc.Terminate} {
+		err := f(sysapi.ProcID{PID: os.Getpid(), Created: time.Now()})
+		if err == nil || !strings.Contains(err.Error(), "this process") {
+			t.Errorf("Control.%s(self) = %v, want refusal", name, err)
+		}
+		if err := f(sysapi.ProcID{}); err == nil {
+			t.Errorf("Control.%s(zero) = nil, want refusal", name)
 		}
 	}
 }

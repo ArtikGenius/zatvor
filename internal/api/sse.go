@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
@@ -22,6 +24,12 @@ const (
 	// EventShow: someone asked the UI to show its window. It has no data
 	// of its own; the stream carries {}, as an SSE event needs a data line.
 	EventShow EventKind = "show"
+	// EventNotify carries a history.Notice: a quiet or loud notification
+	// the UI shows.
+	EventNotify EventKind = "notify"
+	// EventProtection carries a protect.View. A stream sends at most four a
+	// second: a newer one replaces one not yet sent.
+	EventProtection EventKind = "protection"
 )
 
 // Event is one entry of GET /v1/events. Only the field of its Kind is used.
@@ -31,7 +39,12 @@ type Event struct {
 	Subscription subsvc.Event
 	Warning      engine.Error
 	Traffic      Traffic
+	Notice       history.Notice
+	Protection   protect.View
 }
+
+// ProtectionEvent reports the protection state.
+func ProtectionEvent(v protect.View) Event { return Event{Kind: EventProtection, Protection: v} }
 
 // Traffic is one sample of the tunnel's traffic: the speed in bytes per
 // second over the last interval and the totals since Xray started.
@@ -39,6 +52,9 @@ type Traffic struct {
 	Up, Down           int64 // B/s
 	UpTotal, DownTotal int64 // bytes
 }
+
+// NotifyEvent reports a notification decided by the history's Notifier.
+func NotifyEvent(n history.Notice) Event { return Event{Kind: EventNotify, Notice: n} }
 
 // ShowEvent asks the subscribers (the UI) to show their window.
 func ShowEvent() Event { return Event{Kind: EventShow} }
@@ -86,6 +102,10 @@ func (e Event) data() any {
 	case EventTraffic:
 		t := e.Traffic
 		return trafficJSON{t.Up, t.Down, t.UpTotal, t.DownTotal}
+	case EventNotify:
+		return e.Notice
+	case EventProtection:
+		return e.Protection
 	case EventShow:
 		return struct{}{}
 	case EventWarning:
@@ -108,8 +128,14 @@ func writeEvent(w io.Writer, e Event) error {
 // open through clients with read timeouts.
 var keepAlive = 25 * time.Second
 
-// events streams Server-Sent Events: the current state first, then every
-// event of the backend until the client leaves or the server stops.
+// protectionEvery is the shortest gap between two protection events of one
+// stream (at most 4 a second); a newer view waiting for its turn replaces
+// the one before it.
+var protectionEvery = 250 * time.Millisecond
+
+// events streams Server-Sent Events: the current state and protection view
+// first, then every event of the backend until the client leaves or the
+// server stops. Protection events are coalesced (protectionEvery).
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	ch := s.b.Subscribe(ctx)
@@ -124,9 +150,12 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	deadline := func() { _ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) }
 	deadline()
 	w.WriteHeader(http.StatusOK)
-	if writeEvent(w, StateEvent(s.b.Status())) != nil || rc.Flush() != nil {
+	if writeEvent(w, StateEvent(s.b.Status())) != nil || writeEvent(w, ProtectionEvent(s.b.Protection())) != nil || rc.Flush() != nil {
 		return
 	}
+	lastProt := time.Now()
+	var pending *Event
+	var flush <-chan time.Time
 	tick := time.NewTicker(keepAlive)
 	defer tick.Stop()
 	for {
@@ -138,8 +167,26 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if ev.Kind == EventProtection {
+				if wait := protectionEvery - time.Since(lastProt); wait > 0 {
+					pending = &ev
+					if flush == nil {
+						flush = time.After(wait)
+					}
+					continue
+				}
+				lastProt, pending = time.Now(), nil
+			}
 			deadline()
 			err = writeEvent(w, ev)
+		case <-flush:
+			flush = nil
+			if pending == nil {
+				continue
+			}
+			deadline()
+			err = writeEvent(w, *pending)
+			lastProt, pending = time.Now(), nil
 		case <-tick.C:
 			deadline()
 			_, err = io.WriteString(w, ": keep-alive\n\n")

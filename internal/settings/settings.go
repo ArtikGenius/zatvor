@@ -12,12 +12,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/gen"
 )
 
 // CurrentVersion is the file format version this build reads and writes.
-const CurrentVersion = 2
+const CurrentVersion = 3
 
 // Settings are the persisted daemon settings.
 type Settings struct {
@@ -36,6 +38,92 @@ type Settings struct {
 	StartAtLogin bool `json:"startAtLogin"`
 	// UI holds the UI's preferences (v2).
 	UI UIPrefs `json:"ui"`
+	// Protection is the app protection configuration (v3).
+	Protection Protection `json:"protection"`
+}
+
+// Protection modes.
+const (
+	ModeTunnel         = "tunnel"
+	ModeProtectionOnly = "protection-only"
+)
+
+// Values of Protection.OnQuit.
+const (
+	// OnQuitClose treats the quit like a give-up: the frozen apps are
+	// terminated unless KeepFrozen is on, in which case they stay frozen.
+	OnQuitClose = "close"
+	// OnQuitKeep leaves them frozen and journaled for the next start.
+	OnQuitKeep = "keep"
+	// OnQuitResume resumes each of them once; they then reach the network
+	// without the address check.
+	OnQuitResume = "resume"
+)
+
+// NormalizeOnQuit returns v when it is a known value and OnQuitClose for an
+// empty one (a file or request written before the field existed).
+func NormalizeOnQuit(v string) string {
+	if v == "" {
+		return OnQuitClose
+	}
+	return v
+}
+
+// DefaultCloseAfterSec is how long apps stay frozen before they are closed.
+const DefaultCloseAfterSec = 60
+
+// Protection is the app protection configuration.
+type Protection struct {
+	Enabled bool `json:"enabled"`
+	// Mode is "tunnel" or "protection-only".
+	Mode       string `json:"mode"`
+	KeepFrozen bool   `json:"keepFrozen"`
+	// OnQuit says what a user-requested quit does with apps that are frozen
+	// at that moment: OnQuitClose (default; a missing or empty value reads as
+	// it), OnQuitKeep or OnQuitResume. It never applies to a crash, a
+	// supervisor give-up or an uninstall.
+	OnQuit        string       `json:"onQuit"`
+	CloseAfterSec int          `json:"closeAfterSec"`
+	Groups        []Group      `json:"groups"`
+	Trusted       []TrustedNet `json:"trusted"`
+	Failover      Failover     `json:"failover"`
+}
+
+// Group is a set of apps that share one allow rule.
+type Group struct {
+	ID   string   `json:"id"`
+	Name string   `json:"name"`
+	Apps []AppRef `json:"apps"`
+	Rule Rule     `json:"rule"`
+}
+
+// AppRef names one app; exactly one of Catalog, Path, Exe, Args is set
+// (protect.Validate).
+type AppRef struct {
+	Catalog string `json:"catalog,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Exe     string `json:"exe,omitempty"`
+	Args    string `json:"args,omitempty"`
+}
+
+// Rule says where an app's outside traffic may exit. A rule with nothing set
+// allows nothing.
+type Rule struct {
+	TunnelOnly bool     `json:"tunnelOnly"`
+	Countries  []string `json:"countries"`
+	CIDRs      []string `json:"cidrs"`
+}
+
+// TrustedNet is a network (by gateway MAC) where protection stands down.
+type TrustedNet struct {
+	MAC  string `json:"mac"`
+	Name string `json:"name"`
+}
+
+// Failover lists the profiles to try when the active one fails.
+type Failover struct {
+	Enabled  bool     `json:"enabled"`
+	Profiles []string `json:"profiles"`
 }
 
 // UIPrefs are the UI's own preferences.
@@ -44,6 +132,8 @@ type UIPrefs struct {
 	Lang string `json:"lang"`
 	// Theme is "system", "light" or "dark".
 	Theme string `json:"theme"`
+	// HideIP hides the IP address in the UI (screen-share mode, v3).
+	HideIP bool `json:"hideIP"`
 }
 
 // Errors for errors.Is. Messages never hold file contents.
@@ -59,7 +149,11 @@ var (
 
 // Defaults are the settings used when no file exists.
 func Defaults() Settings {
-	return Settings{Version: CurrentVersion, LogLevel: "warning", StartAtLogin: true, UI: UIPrefs{Theme: "system"}}
+	return Settings{Version: CurrentVersion, LogLevel: "warning", StartAtLogin: true, UI: UIPrefs{Theme: "system"}, Protection: defaultProtection()}
+}
+
+func defaultProtection() Protection {
+	return Protection{Mode: ModeTunnel, CloseAfterSec: DefaultCloseAfterSec, OnQuit: OnQuitClose}
 }
 
 // afterTemp is a test hook run after the temp file is written, before the
@@ -90,12 +184,19 @@ func parse(data []byte) (Settings, error) {
 	case s.Version < 1:
 		return Settings{}, fmt.Errorf("%w: missing version", ErrCorrupt)
 	}
-	if s.Version < CurrentVersion {
+	if s.Version < 2 {
 		// v1 -> v2: the fields v2 added get their defaults.
-		s.Version = CurrentVersion
 		s.StartAtLogin = true
 		s.UI.Theme = "system"
 	}
+	if s.Version < 3 {
+		// v2 -> v3: protection off, no groups; hideIP stays false.
+		s.Protection = defaultProtection()
+	}
+	// A v3 file written before onQuit existed: the field joined v3 while it
+	// was in development, so no version bump; a missing value reads "close".
+	s.Protection.OnQuit = NormalizeOnQuit(s.Protection.OnQuit)
+	s.Version = CurrentVersion
 	return s, nil
 }
 
@@ -110,7 +211,7 @@ func Save(path string, s Settings) error {
 	old, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		if s == (Settings{}) && len(bytes.TrimSpace(old)) > 0 {
+		if reflect.DeepEqual(s, Settings{}) && len(bytes.TrimSpace(old)) > 0 {
 			return ErrRefuseEmpty
 		}
 		// A downgrade must not destroy a newer file.
@@ -123,6 +224,13 @@ func Save(path string, s Settings) error {
 	// Always write the current format, so that a value a caller kept from an
 	// older version is not reloaded as a migrated v1 file.
 	s.Version = CurrentVersion
+	s.Protection.OnQuit = NormalizeOnQuit(s.Protection.OnQuit)
+	if s.Protection.Mode == "" { // a value that never had protection set
+		s.Protection.Mode = ModeTunnel
+		if s.Protection.CloseAfterSec == 0 {
+			s.Protection.CloseAfterSec = DefaultCloseAfterSec
+		}
+	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("settings: encode: %w", err)
@@ -153,34 +261,9 @@ func Save(path string, s Settings) error {
 // writeAtomic writes data to a temp file in dir, fsyncs it and renames it over
 // dest. The hook fires only for the main file's write.
 func writeAtomic(dir, dest string, data []byte) error {
-	tmp, err := os.CreateTemp(dir, "settings.json.tmp-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	fail := func(err error) error { tmp.Close(); os.Remove(name); return err }
-	if err := tmp.Chmod(0o600); err != nil && !errors.Is(err, errors.ErrUnsupported) {
-		return fail(err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return err
-	}
+	o := atomicfile.Options{Perm: 0o600, Pattern: "settings.json.tmp-*"}
 	if afterTemp != nil && filepath.Ext(dest) != ".bak" {
-		if err := afterTemp(); err != nil {
-			os.Remove(name)
-			return err
-		}
+		o.BeforeRename = afterTemp
 	}
-	if err := os.Rename(name, dest); err != nil {
-		os.Remove(name)
-		return err
-	}
-	return nil
+	return atomicfile.Replace(dest, data, o)
 }

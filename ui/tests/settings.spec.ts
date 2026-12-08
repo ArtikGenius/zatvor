@@ -42,6 +42,7 @@ const BASE_SETTINGS = {
   localApiPort: 0,
   startAtLogin: false,
   ui: { lang: "", theme: "system" },
+  protection: { enabled: false, mode: "tunnel", keepFrozen: false, closeAfterSec: 60, groups: [], trusted: [], failover: { enabled: false, profiles: [] } },
 };
 
 test("settings-persist: each switch is one PUT with the full settings from GET", async ({ page }) => {

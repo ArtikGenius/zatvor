@@ -26,9 +26,12 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/appdir"
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
@@ -106,6 +109,41 @@ type Backend interface {
 	Check(ctx context.Context) (engine.CheckResult, error)
 	// Diag writes the diagnostics zip (diag.Bundle) to w.
 	Diag(ctx context.Context, w io.Writer) error
+	// History is the local event history from since on (the zero time:
+	// all of it), oldest first.
+	History(since time.Time) []history.Event
+	// Stats is the VPN health of the last week.
+	Stats() history.Stats
+
+	// Protection is the app protection state.
+	Protection() protect.View
+	// PutProtection saves and applies a protection configuration the API
+	// has validated (protect.Validate) and returns the new state.
+	PutProtection(p settings.Protection) (protect.View, error)
+	// PauseProtection pauses protection for d (15 or 60 minutes, D2).
+	PauseProtection(d time.Duration) error
+	// ResumeProtection ends a pause early.
+	ResumeProtection() error
+	// UndoProtection restores the configuration before the last change
+	// (protect.ErrNothingToUndo when there is none).
+	UndoProtection() error
+	// CloseProtection closes a frozen group at once ("" every frozen
+	// group); KeepProtection keeps a group frozen for this episode. An
+	// unknown group is protect.ErrNoGroup.
+	CloseProtection(group string) error
+	KeepProtection(group string) error
+	// Apps is the app catalog with installed and running.
+	Apps() []protect.AppInfo
+	// Networks is the gateway MAC and whether it is trusted.
+	Networks() protect.Networks
+
+	// RunCheck says whether a command may run protected now ("zatvor
+	// run"); StartRun registers the command the CLI started as an ad-hoc
+	// protection group (protect.CodeRunNotAllowed, protect.CodeBadRun);
+	// RunStatus is the outcome of a run (protect.ErrNoGroup if unknown).
+	RunCheck(group string) protect.RunDecision
+	StartRun(spec protect.RunSpec) (protect.RunHandle, error)
+	RunStatus(id string) (protect.RunStatus, error)
 }
 
 // Discovery is the content of DiscoveryFile.
@@ -329,35 +367,17 @@ func listen(ctx context.Context, port int) (net.Listener, error) {
 
 // writeUserOnly writes path atomically (temp file in the same directory,
 // fsync, rename) and restricts it to the current user before the rename.
-func writeUserOnly(path string, data []byte) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = appdir.RestrictToUser(tmp); err != nil {
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		// RestrictToUser sets 0700 (made for directories); a file needs no x bit.
-		if err = os.Chmod(tmp, 0o600); err != nil {
-			return err
-		}
-	}
-	return os.Rename(tmp, path)
+func writeUserOnly(path string, data []byte) error {
+	return atomicfile.Replace(path, data, atomicfile.Options{
+		Perm: 0o600, // RestrictToUser sets 0700 (made for directories); a file needs no x bit
+		Prepare: func(tmp string) error {
+			if err := appdir.RestrictToUser(tmp); err != nil {
+				return err
+			}
+			if runtime.GOOS != "windows" {
+				return os.Chmod(tmp, 0o600)
+			}
+			return nil
+		},
+	})
 }

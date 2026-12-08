@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/geo"
 	"github.com/ArtikGenius/zatvor/internal/geo/merge"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
@@ -292,7 +293,7 @@ func (a *Assets) Prepare(cfg []byte, profileGeo *ProfileGeo) (assetDir string, m
 	if err := os.Rename(tmp, dir); err != nil {
 		return "", nil, fmt.Errorf("geo assets: %w", err)
 	}
-	syncDir(a.merged)
+	atomicfile.SyncDir(a.merged)
 	a.prune(key)
 	return dir, missing, nil
 }
@@ -355,14 +356,6 @@ func (a *Assets) marker() []byte {
 	}
 	b, _ := json.Marshal(markerData{Seq: seq})
 	return b
-}
-
-// syncDir flushes directory entries where the platform allows it.
-func syncDir(dir string) {
-	if f, err := os.Open(dir); err == nil {
-		_ = f.Sync()
-		f.Close()
-	}
 }
 
 // prune removes incomplete sets, orphaned temp dirs older than tmpMaxAge and
@@ -692,25 +685,5 @@ func stripURL(err error) error {
 }
 
 func writeAtomic(path string, b []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(name, path)
-	}
-	if err != nil {
-		os.Remove(name)
-		return err
-	}
-	syncDir(filepath.Dir(path))
-	return nil
+	return atomicfile.Replace(path, b, atomicfile.Options{Pattern: ".tmp-*"})
 }

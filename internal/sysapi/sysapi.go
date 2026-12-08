@@ -42,9 +42,20 @@ type ProcID struct {
 	Created time.Time `json:"created"`
 }
 
-// ProcessControl freezes, unfreezes and closes processes.
+// ProcessControl freezes, unfreezes and closes processes. An implementation
+// acts only on the process the ProcID names: it re-checks the creation time
+// on the handle it acts through. Its errors wrap ErrAccessDenied or ErrGone
+// where those apply.
 type ProcessControl interface {
 	Suspend(ProcID) error
 	Resume(ProcID) error
 	Terminate(ProcID) error
 }
+
+// ErrAccessDenied: the process exists but we may not act on it (an elevated
+// or protected process seen from a non-elevated daemon).
+var ErrAccessDenied = errors.New("sysapi: access denied")
+
+// ErrGone: the process the ProcID named no longer runs, or its PID now
+// names another process (the creation time differs).
+var ErrGone = errors.New("sysapi: process gone or pid reused")

@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/ArtikGenius/zatvor/internal/gen"
+	"github.com/ArtikGenius/zatvor/internal/happ"
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/profile"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
@@ -270,7 +271,7 @@ func (s *Service) update(ctx context.Context, id string, trig Trigger) (profile.
 		found = true
 		// Only the fetched fields: a SetUA made during the fetch survives.
 		cur := &subs[i]
-		cur.Profiles = next.Profiles
+		cur.Profiles = withCurrentRouting(next.Profiles, *cur, next.ProviderRouting)
 		cur.Info = next.Info
 		cur.Title = next.Title
 		cur.ProviderRouting = next.ProviderRouting
@@ -286,6 +287,36 @@ func (s *Service) update(ctx context.Context, id string, trig Trigger) (profile.
 	delete(s.sched, id)
 	s.events.publish(Event{Kind: Updated, ID: id, Diff: diff})
 	return diff, nil
+}
+
+// withCurrentRouting returns fetched with the routing choice of cur, the
+// subscription as stored now: the fetch worked from a snapshot taken before
+// it started, so an Edit made meanwhile would otherwise be written back as it
+// was. A profile that is already stored keeps its stored source; a new one
+// gets the subscription's choice, if it has one. Provider-sourced profiles
+// follow the fetched provider routing.
+func withCurrentRouting(fetched []profile.Profile, cur profile.Subscription, provider *happ.Profile) []profile.Profile {
+	stored := make(map[string]profile.Source, len(cur.Profiles))
+	for _, p := range cur.Profiles {
+		stored[p.ID] = p.RoutingSource
+	}
+	out := make([]profile.Profile, len(fetched))
+	copy(out, fetched)
+	for i := range out {
+		if src, ok := stored[out[i].ID]; ok {
+			out[i].RoutingSource = src
+		} else if cur.Routing != nil {
+			src := *cur.Routing
+			if src.Kind == profile.SourceHapp {
+				src.Happ = cur.HappRouting
+			}
+			out[i].RoutingSource = src
+		}
+		if out[i].RoutingSource.Kind == profile.SourceProvider {
+			out[i].RoutingSource.Happ = provider
+		}
+	}
+	return out
 }
 
 // startBackoff puts id at the first backoff step from now.

@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 	"github.com/ArtikGenius/zatvor/internal/validate"
 )
 
@@ -121,6 +123,9 @@ type Runner struct {
 	stopping bool
 	gen      uint64 // bumped by each Start; Stop clears only its own
 	cur      *os.Process
+	// curCreated is cur's creation time, read right after the start while
+	// cur's handle is open (so its PID cannot have been reused).
+	curCreated time.Time
 	// output collects every child's output since the last Start; outCfg
 	// is that Start's config, to scrub it with.
 	output *ringBuf
@@ -188,6 +193,17 @@ func (r *Runner) Pid() int {
 		return 0
 	}
 	return r.cur.Pid
+}
+
+// Proc is the running child's PID with its creation time, or the zero
+// ProcID. The creation time is zero where it cannot be read.
+func (r *Runner) Proc() sysapi.ProcID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cur == nil {
+		return sysapi.ProcID{}
+	}
+	return sysapi.ProcID{PID: r.cur.Pid, Created: r.curCreated}
 }
 
 // Start launches Xray with cfg on stdin (never on disk). cfg is kept in
@@ -271,6 +287,7 @@ func (r *Runner) spawn(cfg []byte) (*waiter, error) {
 		return nil, fmt.Errorf("%w: %s", ErrSpawn, validate.Scrub(err.Error(), cfg))
 	}
 	r.cur = cmd.Process
+	r.curCreated, _ = ptable.Created(cmd.Process.Pid) // the handle is open: the PID is this child's
 	// Before Wait starts: see assignJob.
 	jobErr := assignJob(cmd.Process)
 	w := &waiter{cmd: cmd, out: out, end: make(chan error, 1)}

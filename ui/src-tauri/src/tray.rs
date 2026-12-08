@@ -2,6 +2,7 @@
 //! pre-created hidden 360×560 window next to the icon that hides when it
 //! loses focus.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,8 @@ pub struct Tray {
     lang: Mutex<&'static str>,
     /// The last state shown: None while the daemon is down.
     shown: Mutex<Option<(Phase, String)>>,
+    /// Some group of apps is frozen now (the daemon's protection view).
+    frozen: AtomicBool,
     last_blur_hide: Mutex<Option<Instant>>,
     menu: Mutex<Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>>,
 }
@@ -40,6 +43,11 @@ pub fn lang(pref: &str) -> &'static str {
     }
 }
 
+/// The tray's current language ("ru" or "en"), for the texts the core shows itself.
+pub fn current_lang(app: &AppHandle) -> &'static str {
+    *app.state::<Tray>().lang.lock().unwrap()
+}
+
 fn text(lang: &str, key: &str) -> &'static str {
     let ru = lang == "ru";
     match key {
@@ -49,6 +57,8 @@ fn text(lang: &str, key: &str) -> &'static str {
         "quit" => "Quit",
         "down" if ru => "не запущен",
         "down" => "not running",
+        "frozen" if ru => "Программы на паузе",
+        "frozen" => "Apps paused",
         _ => "",
     }
 }
@@ -68,9 +78,24 @@ fn phase_text(lang: &str, p: Phase) -> &'static str {
     }
 }
 
-/// "Zatvor: <state>, <country>"; without a country, "Zatvor: <state>".
-pub fn tooltip(lang: &str, state: Option<Phase>, country: &str) -> String {
-    let s = state.map_or(text(lang, "down"), |p| phase_text(lang, p));
+/// The phase the ring shows: while any group of apps is frozen it is bad,
+/// whatever the tunnel says (the country letters stay).
+pub fn ring_phase(phase: Phase, frozen: bool) -> Phase {
+    if frozen {
+        Phase::Error
+    } else {
+        phase
+    }
+}
+
+/// "Zatvor: <state>, <country>"; without a country, "Zatvor: <state>". While
+/// apps are frozen the state is "Программы на паузе" ("Apps paused").
+pub fn tooltip(lang: &str, state: Option<Phase>, country: &str, frozen: bool) -> String {
+    let s = if frozen && state.is_some() {
+        text(lang, "frozen")
+    } else {
+        state.map_or(text(lang, "down"), |p| phase_text(lang, p))
+    };
     if country.is_empty() {
         format!("Zatvor: {s}")
     } else {
@@ -90,7 +115,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     *t.menu.lock().unwrap() = Some((panel, quit));
     TrayIconBuilder::with_id(ID)
         .icon(image(app, Phase::Disconnected, ""))
-        .tooltip(tooltip(l, None, ""))
+        .tooltip(tooltip(l, None, "", false))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| match ev.id.as_ref() {
@@ -114,17 +139,34 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 pub fn show_state(app: &AppHandle, state: Option<(Phase, &str)>) {
     let t = app.state::<Tray>();
     *t.shown.lock().unwrap() = state.map(|(p, c)| (p, c.to_string()));
+    if state.is_none() {
+        // No daemon, no freezer: nothing is known to be frozen.
+        t.frozen.store(false, Ordering::SeqCst);
+    }
     refresh(app);
+}
+
+/// Records whether any group is frozen and redraws the tray; true when this
+/// call turned it from not frozen to frozen (the popup then opens by itself).
+pub fn set_frozen(app: &AppHandle, frozen: bool) -> bool {
+    let t = app.state::<Tray>();
+    let was = t.frozen.swap(frozen, Ordering::SeqCst);
+    if was != frozen {
+        refresh(app);
+    }
+    frozen && !was
 }
 
 /// The state last pushed to the tray, as its English text, and the tooltip
 /// shown with it (the self-test reads what the tray was told).
 #[cfg(feature = "selftest")]
 pub fn shown_text(app: &AppHandle) -> (String, String) {
-    let shown = app.state::<Tray>().shown.lock().unwrap().clone();
+    let t = app.state::<Tray>();
+    let shown = t.shown.lock().unwrap().clone();
+    let frozen = t.frozen.load(Ordering::SeqCst);
     let phase = shown.as_ref().map_or("down", |(p, _)| phase_text("en", *p));
     let country = shown.as_ref().map_or("", |s| s.1.as_str());
-    (phase.to_string(), tooltip("en", shown.as_ref().map(|s| s.0), country))
+    (phase.to_string(), tooltip("en", shown.as_ref().map(|s| s.0), country, frozen))
 }
 
 /// Switches the menu and tooltip to the user's language ("" = system).
@@ -144,9 +186,10 @@ fn refresh(app: &AppHandle) {
     let l = *t.lang.lock().unwrap();
     let shown = t.shown.lock().unwrap().clone();
     let Some(tray) = app.tray_by_id(ID) else { return };
+    let frozen = t.frozen.load(Ordering::SeqCst);
     let (phase, country) = shown.as_ref().map_or((Phase::Disconnected, ""), |(p, c)| (*p, c.as_str()));
-    let _ = tray.set_icon(Some(image(app, phase, country)));
-    let _ = tray.set_tooltip(Some(tooltip(l, shown.as_ref().map(|s| s.0), country)));
+    let _ = tray.set_icon(Some(image(app, ring_phase(phase, frozen), country)));
+    let _ = tray.set_tooltip(Some(tooltip(l, shown.as_ref().map(|s| s.0), country, frozen)));
 }
 
 /// The icon at the primary monitor's scale (rounded up).
@@ -209,6 +252,19 @@ pub fn toggle(app: &AppHandle, rect: Option<Rect>) {
     let _ = w.set_focus();
 }
 
+/// Opens the popup next to the tray icon without toggling it away: a group
+/// froze, or a loud notice has no other place to be seen (the portable build).
+pub fn show_popup(app: &AppHandle) {
+    let Some(w) = app.get_webview_window(POPUP) else { return };
+    if w.is_visible().unwrap_or(false) {
+        return;
+    }
+    memory_low(&w, false);
+    place::place(&w, None);
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
 pub fn hide_popup(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(POPUP) {
         let _ = w.hide();
@@ -246,10 +302,29 @@ mod tests {
 
     #[test]
     fn tooltip_text() {
-        assert_eq!(tooltip("en", Some(Phase::Connected), "NL"), "Zatvor: Connected, NL");
-        assert_eq!(tooltip("ru", Some(Phase::Error), "RU"), "Zatvor: Ошибка, RU");
-        assert_eq!(tooltip("en", Some(Phase::Connecting), ""), "Zatvor: Connecting…");
-        assert_eq!(tooltip("ru", None, ""), "Zatvor: не запущен");
+        assert_eq!(tooltip("en", Some(Phase::Connected), "NL", false), "Zatvor: Connected, NL");
+        assert_eq!(tooltip("ru", Some(Phase::Error), "RU", false), "Zatvor: Ошибка, RU");
+        assert_eq!(tooltip("en", Some(Phase::Connecting), "", false), "Zatvor: Connecting…");
+        assert_eq!(tooltip("ru", None, "", false), "Zatvor: не запущен");
+    }
+
+    #[test]
+    fn tray_bad_while_frozen() {
+        // The ring is bad and the tooltip names the pause while any group is frozen ...
+        for p in [Phase::Connected, Phase::Connecting, Phase::Degraded, Phase::Error, Phase::Disconnected] {
+            assert_eq!(ring_phase(p, true), Phase::Error, "{p:?}");
+            assert_eq!(ring_phase(p, false), p);
+        }
+        assert_eq!(tooltip("ru", Some(Phase::Connected), "NL", true), "Zatvor: Программы на паузе, NL");
+        assert_eq!(tooltip("en", Some(Phase::Degraded), "NL", true), "Zatvor: Apps paused, NL");
+        assert_eq!(tooltip("en", Some(Phase::Connected), "", true), "Zatvor: Apps paused");
+        // ... and the country code stays in the icon.
+        let frozen = icon::render(ring_phase(Phase::Connected, true), "NL", 2);
+        assert_eq!(frozen, icon::render(Phase::Error, "NL", 2));
+        assert_ne!(frozen, icon::render(Phase::Connected, "NL", 2));
+        assert!(frozen.data.chunks(4).any(|p| p[..3] == [0xE7, 0xEE, 0xF7]), "the letters stay");
+        // A daemon that is down is "not running", frozen or not.
+        assert_eq!(tooltip("en", None, "", true), "Zatvor: not running");
     }
 
     #[test]

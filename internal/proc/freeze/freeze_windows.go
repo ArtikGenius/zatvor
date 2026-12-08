@@ -1,6 +1,7 @@
 package freeze
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -16,36 +17,95 @@ var (
 	procNtResumeProcess  = ntdll.NewProc("NtResumeProcess")
 )
 
-func suspend(id sysapi.ProcID) error { return onVerifiedHandle(id, procNtSuspendProcess) }
-func resume(id sysapi.ProcID) error  { return onVerifiedHandle(id, procNtResumeProcess) }
+// terminateExitCode is the exit code a closed process gets: 1, a plain
+// failure, so nothing reads it as a clean exit.
+const terminateExitCode = 1
 
-// onVerifiedHandle opens the process with only suspend/resume and
-// query-limited rights, checks its creation time through that handle and
-// then calls fn (NtSuspendProcess or NtResumeProcess) on the same handle.
-func onVerifiedHandle(id sysapi.ProcID, fn *windows.LazyProc) error {
+func suspend(id sysapi.ProcID) error {
+	return onVerifiedHandle(id, windows.PROCESS_SUSPEND_RESUME, ntCall(procNtSuspendProcess))
+}
+
+func resume(id sysapi.ProcID) error {
+	return onVerifiedHandle(id, windows.PROCESS_SUSPEND_RESUME, ntCall(procNtResumeProcess))
+}
+
+func terminate(id sysapi.ProcID) error {
+	return onVerifiedHandle(id, windows.PROCESS_TERMINATE, func(h windows.Handle) error {
+		if err := windows.TerminateProcess(h, terminateExitCode); err != nil {
+			// A process that is already exiting refuses with access denied.
+			if exited(h) {
+				return fmt.Errorf("TerminateProcess: %w: %w", sysapi.ErrGone, err)
+			}
+			return fmt.Errorf("TerminateProcess: %w", classify(err))
+		}
+		return nil
+	})
+}
+
+// ntCall calls NtSuspendProcess or NtResumeProcess on the handle.
+func ntCall(fn *windows.LazyProc) func(windows.Handle) error {
+	return func(h windows.Handle) error {
+		if err := fn.Find(); err != nil {
+			return err
+		}
+		r, _, _ := fn.Call(uintptr(h))
+		switch st := windows.NTStatus(r); st {
+		case windows.STATUS_SUCCESS:
+			return nil
+		case windows.STATUS_ACCESS_DENIED:
+			return fmt.Errorf("%s: %w: %w", fn.Name, sysapi.ErrAccessDenied, st)
+		case windows.STATUS_PROCESS_IS_TERMINATING:
+			return fmt.Errorf("%s: %w: %w", fn.Name, sysapi.ErrGone, st)
+		default:
+			return fmt.Errorf("%s: %w", fn.Name, st)
+		}
+	}
+}
+
+// onVerifiedHandle opens the process with only the given right plus
+// query-limited and synchronize rights, checks through that handle that it
+// still runs and that its creation time is id.Created, then calls fn on the
+// same handle.
+func onVerifiedHandle(id sysapi.ProcID, right uint32, fn func(windows.Handle) error) error {
 	if id.PID > math.MaxUint32 {
 		return fmt.Errorf("invalid pid")
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(id.PID))
+	h, err := windows.OpenProcess(right|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, uint32(id.PID))
 	if err != nil {
-		return fmt.Errorf("OpenProcess: %w", err)
+		return fmt.Errorf("OpenProcess: %w", classify(err))
 	}
 	defer windows.CloseHandle(h)
 
-	var created, exited, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
+	var created, exitedAt, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exitedAt, &kernel, &user); err != nil {
 		return fmt.Errorf("GetProcessTimes: %w", err)
 	}
 	if got := time.Unix(0, created.Nanoseconds()); !got.Equal(id.Created) {
-		return fmt.Errorf("creation time %s differs from expected %s (pid reused?)",
-			got.Format(time.RFC3339Nano), id.Created.Format(time.RFC3339Nano))
+		return fmt.Errorf("creation time %s differs from expected %s (pid reused?): %w",
+			got.Format(time.RFC3339Nano), id.Created.Format(time.RFC3339Nano), sysapi.ErrGone)
 	}
-	if err := fn.Find(); err != nil {
-		return err
+	if exited(h) {
+		return fmt.Errorf("process has exited: %w", sysapi.ErrGone)
 	}
-	r, _, _ := fn.Call(uintptr(h))
-	if st := windows.NTStatus(r); st != windows.STATUS_SUCCESS {
-		return fmt.Errorf("%s: %w", fn.Name, st)
+	return fn(h)
+}
+
+// exited reports whether the process of h has exited (its handle is
+// signaled).
+func exited(h windows.Handle) bool {
+	ev, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && ev == windows.WAIT_OBJECT_0
+}
+
+// classify wraps the Win32 errors that mean "not ours to touch" and "no
+// such process" in the sysapi sentinels. OpenProcess on a PID no process
+// has fails with ERROR_INVALID_PARAMETER.
+func classify(err error) error {
+	switch {
+	case errors.Is(err, windows.ERROR_ACCESS_DENIED):
+		return fmt.Errorf("%w: %w", sysapi.ErrAccessDenied, err)
+	case errors.Is(err, windows.ERROR_INVALID_PARAMETER):
+		return fmt.Errorf("%w: %w", sysapi.ErrGone, err)
 	}
-	return nil
+	return err
 }

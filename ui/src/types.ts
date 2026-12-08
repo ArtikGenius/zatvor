@@ -30,6 +30,7 @@ export interface EngineState {
   error?: ApiError;
   warnings?: ApiError[];
   geoBootstrap?: boolean;
+  netGen?: number;
   safe: boolean;
 }
 
@@ -121,7 +122,77 @@ export interface Settings {
   updateOnStart: boolean;
   localApiPort: number;
   startAtLogin: boolean;
-  ui: { lang: "" | "ru" | "en"; theme: "system" | "light" | "dark" };
+  ui: { lang: "" | "ru" | "en"; theme: "system" | "light" | "dark"; hideIP?: boolean };
+  /** The protection configuration (the popup reads the groups' rules from it). */
+  protection?: ProtectionConfig;
+}
+
+/** One group's allow rule (internal/settings Rule). */
+export interface ProtectionRule {
+  tunnelOnly: boolean;
+  countries: string[];
+  cidrs: string[];
+}
+
+/** One app of a group (internal/settings AppRef): exactly one field is set. */
+export interface AppRef {
+  catalog?: string;
+  path?: string;
+  exe?: string;
+  args?: string;
+}
+
+export interface GroupConfig {
+  id: string;
+  name: string;
+  apps: AppRef[];
+  rule: ProtectionRule;
+}
+
+/** A network (by gateway MAC) where protection stands down. */
+export interface TrustedNet {
+  mac: string;
+  name: string;
+}
+
+/** The whole protection configuration (internal/settings Protection): PUT protection writes all of it. */
+export interface ProtectionConfig {
+  enabled: boolean;
+  mode: "tunnel" | "protection-only";
+  keepFrozen: boolean;
+  /** What quitting Zatvor does with apps that are paused: "close" (default), "keep" or "resume". */
+  onQuit?: OnQuit;
+  closeAfterSec: number;
+  groups: GroupConfig[];
+  trusted: TrustedNet[];
+  failover: { enabled: boolean; profiles: string[] };
+}
+
+export type OnQuit = "close" | "keep" | "resume";
+
+/** A catalog app of GET apps. */
+export interface CatalogApp {
+  id: string;
+  name: string;
+  nameEn: string;
+  category: string;
+  installed: boolean;
+  running: boolean;
+  /** A command-line tool that follows the proxy environment. */
+  terminal: boolean;
+}
+
+/** GET networks. */
+export interface NetworksInfo {
+  /** "" when unknown. */
+  gatewayMAC: string;
+  trusted: boolean;
+}
+
+/** A value the daemon offers to add to a rule (the tunnel's own exit). */
+export interface Suggestion {
+  kind: "country" | "ipv4" | "ipv6";
+  value: string;
 }
 
 export interface Traffic {
@@ -131,6 +202,14 @@ export interface Traffic {
   downTotal: number;
 }
 
+/** The daemon's "notify" event (internal/history Notice): a notification to show. */
+export interface Notice {
+  kind: "blink" | "paused" | "freeze_failed" | "closed" | "leak" | "failover";
+  /** Quiet: no sound and no focus steal. */
+  quiet: boolean;
+  text: { ru: string; en: string };
+}
+
 /** One dev-tool target as POST devtools reports it. */
 export interface DevTarget {
   name: string;
@@ -138,4 +217,94 @@ export interface DevTarget {
   state: "on" | "off" | "conflict" | "missing";
   /** English developer text; the page does not show it, only looks for respect_system_proxy. */
   note?: string;
+}
+
+/** An app's status in a group (internal/protect AppView.Status). */
+export type AppStatus = "running" | "not_running" | "frozen" | "closed" | "elevated" | "bypass" | "freeze_failed";
+
+export interface AppView {
+  id: string;
+  name: string;
+  status: AppStatus;
+  procs: number;
+  /** One of its processes has a connection around the proxy; shown with any status. */
+  bypass?: boolean;
+}
+
+/** The group automaton's state (internal/protect/fsm). */
+export type GroupState = "idle" | "checking" | "ok" | "suspect" | "paused" | "closed" | "off";
+
+export interface GroupView {
+  id: string;
+  name: string;
+  state: GroupState;
+  since: string;
+  /** The end of the close timer; absent while the group is not frozen or is kept. */
+  closeAt?: string;
+  /** A stable reason code (protect.reason.<code>). */
+  reason: string;
+  kept?: boolean;
+  apps: AppView[];
+}
+
+export interface CheckView {
+  status: "ok" | "bad" | "unknown" | "none" | "";
+  value?: string;
+  country?: string;
+  /** How many of the services that answered name `value` ("3 из 3"); absent when the check has no count. */
+  agree?: number;
+  total?: number;
+  at: string;
+  gen: number;
+}
+
+/** One route trace: the path an app's host takes. */
+export interface TraceView {
+  host: string;
+  path: string;
+  status: "ok" | "bad" | "unknown" | "none" | "";
+  ip?: string;
+  country?: string;
+  at: string;
+  gen: number;
+}
+
+/** GET /v1/protection and the "protection" event (internal/protect View). */
+export interface ProtectionView {
+  enabled: boolean;
+  mode: "tunnel" | "protection-only";
+  groups: GroupView[];
+  suggestions?: Suggestion[];
+  checks: { tunnel: CheckView; ipv6: CheckView; route: TraceView[]; dns: CheckView; dnsConfig: CheckView; timeZone: CheckView };
+  trusted: boolean;
+  /** The end of a user pause; absent when not paused. */
+  pausedUntil?: string;
+  canUndo: boolean;
+  /** Stable warning codes (protect.warning.<code>). */
+  warnings: string[];
+  giveUp?: { at: string; apps: number };
+}
+
+export type HistoryKind = "tunnel_down" | "tunnel_up" | "frozen" | "freeze_failed" | "resumed" | "closed" | "leak" | "failover" | "profile";
+
+/** One entry of GET history (internal/history Event). */
+export interface HistoryEvent {
+  at: string;
+  kind: HistoryKind;
+  group?: string;
+  apps?: string[];
+  reason?: string;
+  /** The length of the pause a tunnel_up ends, in ms. */
+  durMs?: number;
+  exit?: string;
+}
+
+/** GET stats: the VPN health of the last week (internal/history Stats). */
+export interface Stats {
+  drops: number;
+  dropsPrevWeek: number;
+  avgPauseMs: number;
+  closed: number;
+  /** Drops by local hour of the day, 24 numbers. */
+  byHour: number[];
 }

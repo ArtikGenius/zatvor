@@ -22,8 +22,10 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/happ"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/link"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subhdr"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
@@ -65,6 +67,12 @@ type fakeBackend struct {
 	checkRes   engine.CheckResult
 	checks     int
 	diagBody   []byte // what Diag writes, also before it fails with err
+	hist       []history.Event
+	prot       protect.View
+	protSet    *settings.Protection
+	paused     time.Duration
+	protCalls  []string
+	protErr    error
 }
 
 func newFake() *fakeBackend {
@@ -274,7 +282,78 @@ func (f *fakeBackend) Diag(_ context.Context, w io.Writer) error {
 	return f.err
 }
 
+func (f *fakeBackend) History(since time.Time) []history.Event {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []history.Event
+	for _, e := range f.hist {
+		if !e.At.Before(since) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (f *fakeBackend) Stats() history.Stats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return history.ComputeStats(f.hist, time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC))
+}
+
 func (f *fakeBackend) setErr(err error) { f.mu.Lock(); f.err = err; f.mu.Unlock() }
+
+func (f *fakeBackend) Protection() protect.View { f.mu.Lock(); defer f.mu.Unlock(); return f.prot }
+
+func (f *fakeBackend) PutProtection(p settings.Protection) (protect.View, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.protSet = &p
+	f.prot.Enabled, f.prot.Mode = p.Enabled, p.Mode
+	return f.prot, nil
+}
+
+func (f *fakeBackend) protOp(name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.protCalls = append(f.protCalls, name)
+	return f.protErr
+}
+
+func (f *fakeBackend) PauseProtection(d time.Duration) error {
+	f.mu.Lock()
+	f.paused = d
+	f.mu.Unlock()
+	return f.protOp("pause")
+}
+func (f *fakeBackend) ResumeProtection() error            { return f.protOp("resume") }
+func (f *fakeBackend) UndoProtection() error              { return f.protOp("undo") }
+func (f *fakeBackend) CloseProtection(group string) error { return f.protOp("close:" + group) }
+func (f *fakeBackend) KeepProtection(group string) error  { return f.protOp("keep:" + group) }
+func (f *fakeBackend) Apps() []protect.AppInfo {
+	return []protect.AppInfo{{ID: "claude", Name: "Claude", Installed: true}}
+}
+func (f *fakeBackend) RunCheck(group string) protect.RunDecision {
+	_ = f.protOp("runcheck:" + group)
+	if group == "nope" {
+		return protect.RunDecision{Reason: "no_group", Message: "no such protection group"}
+	}
+	return protect.RunDecision{Allowed: true}
+}
+func (f *fakeBackend) StartRun(spec protect.RunSpec) (protect.RunHandle, error) {
+	if err := f.protOp("run:" + spec.Group); err != nil {
+		return protect.RunHandle{}, err
+	}
+	return protect.RunHandle{ID: "abc", Group: "run:abc"}, nil
+}
+func (f *fakeBackend) RunStatus(id string) (protect.RunStatus, error) {
+	if id != "abc" {
+		return protect.RunStatus{}, protect.ErrNoGroup
+	}
+	return protect.RunStatus{ID: id, Done: true, Closed: true}, nil
+}
+func (f *fakeBackend) Networks() protect.Networks {
+	return protect.Networks{GatewayMAC: "aa:bb:cc:dd:ee:ff", Trusted: true}
+}
 
 // env is one running server.
 type env struct {
@@ -605,6 +684,9 @@ func TestSSEDeliversStateChange(t *testing.T) {
 	if name != "state" || !strings.Contains(data, `"phase":"disconnected"`) {
 		t.Errorf("first event %s %s, want the current state", name, data)
 	}
+	if name, _ = sr.next(t); name != "protection" {
+		t.Errorf("second event %s, want the current protection view", name)
+	}
 
 	f.emit(api.StateEvent(engine.State{Phase: engine.Connected, Profile: "p1"}))
 	name, data = sr.next(t)
@@ -807,10 +889,10 @@ func TestRoutesReachBackend(t *testing.T) {
 			t.Errorf("%s %s: %d %s, want %s", method, path, code, got, want)
 		}
 	}
-	check("POST", "/v1/connect", `{"profile":"p1"}`, `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
-	check("GET", "/v1/status", "", `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
-	check("POST", "/v1/disconnect", "", `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
-	check("POST", "/v1/proxy/resolve-conflict", `{"force":false}`, `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":false}`)
+	check("POST", "/v1/connect", `{"profile":"p1"}`, `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
+	check("GET", "/v1/status", "", `{"phase":"connected","profile":"p1","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
+	check("POST", "/v1/disconnect", "", `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
+	check("POST", "/v1/proxy/resolve-conflict", `{"force":false}`, `{"phase":"disconnected","ports":{"Mixed":0,"Probe":0,"DevTools":0,"API":0},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"netGen":0,"safe":false}`)
 	check("POST", "/v1/subscriptions/s7/update", "", `{"diff":{"added":[],"removed":[],"changed":["p1"],"warnings":[]}}`)
 	check("DELETE", "/v1/subscriptions/s8", "", `{"ok":true}`)
 	check("GET", "/v1/devtools", "", `{"on":false,"targets":[{"name":"claude","path":"/x/settings.json","state":"off"}]}`)
@@ -819,7 +901,7 @@ func TestRoutesReachBackend(t *testing.T) {
 	}
 	check("POST", "/v1/devtools", `{"on":true}`, `{"targets":[{"name":"claude","path":"/x/settings.json","state":"on"}]}`)
 	check("PUT", "/v1/settings", `{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"logLevel":"info"}`,
-		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":""}}`)
+		`{"version":1,"ports":{"Mixed":1,"Probe":2,"DevTools":3,"API":4},"activeProfile":"","devTools":false,"logLevel":"info","updateOnStart":false,"localApiPort":0,"startAtLogin":false,"ui":{"lang":"","theme":"","hideIP":false},"protection":{"enabled":false,"mode":"","keepFrozen":false,"onQuit":"","closeAfterSec":0,"groups":null,"trusted":null,"failover":{"enabled":false,"profiles":null}}}`)
 	check("POST", "/v1/show", "", `{"ok":true}`)
 	if f.connected != "p1" || f.updated != "s7" || f.removed != "s8" || f.devtools == nil || !*f.devtools ||
 		f.force == nil || *f.force || f.shows != 1 || f.set.LogLevel != "info" {
@@ -1221,6 +1303,7 @@ func TestShowEventWire(t *testing.T) {
 	defer resp.Body.Close()
 	sr := &sseReader{bufio.NewScanner(resp.Body)}
 	sr.next(t) // the state
+	sr.next(t) // the protection view
 	f.emit(api.ShowEvent())
 	if name, data := sr.next(t); name != "show" || data != "{}" {
 		t.Fatalf("event %q data %q, want show with {}", name, data)
@@ -1241,5 +1324,36 @@ func TestInfo(t *testing.T) {
 	}
 	if code, _ := e.req("GET", "/v1/info", "", func(r *http.Request) { r.Header.Set("Authorization", "Bearer bad") }); code == 200 {
 		t.Error("info answered without a valid token")
+	}
+}
+
+func TestHistoryAndStatsRoutes(t *testing.T) {
+	f := newFake()
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.hist = []history.Event{
+		{At: base, Kind: history.KindTunnelDown},
+		{At: base.Add(8 * time.Second), Kind: history.KindTunnelUp, Dur: 8 * time.Second},
+		{At: base.Add(time.Hour), Kind: history.KindClosed, Apps: []string{"a.exe"}},
+	}
+	e := startServer(t, f)
+	code, body := e.req("GET", "/v1/history", "", nil)
+	if code != 200 || !strings.Contains(body, `"kind":"tunnel_up"`) || !strings.Contains(body, `"durMs":8000`) || strings.Count(body, `"kind"`) != 3 {
+		t.Errorf("history: %d %s", code, body)
+	}
+	code, body = e.req("GET", "/v1/history?since="+base.Add(time.Minute).Format(time.RFC3339), "", nil)
+	if code != 200 || strings.Count(body, `"kind"`) != 1 || !strings.Contains(body, `"apps":["a.exe"]`) {
+		t.Errorf("history since: %d %s", code, body)
+	}
+	if code, body = e.req("GET", "/v1/history?since=yesterday", "", nil); code != 400 || !strings.Contains(body, `"bad_request"`) {
+		t.Errorf("bad since: %d %s", code, body)
+	}
+	code, body = e.req("GET", "/v1/stats", "", nil)
+	if code != 200 || !strings.Contains(body, `"drops":1`) || !strings.Contains(body, `"closed":1`) || !strings.Contains(body, `"avgPauseMs":8000`) {
+		t.Errorf("stats: %d %s", code, body)
+	}
+	f2 := newFake()
+	e2 := startServer(t, f2)
+	if _, body = e2.req("GET", "/v1/history", "", nil); !strings.Contains(body, `"events":[]`) {
+		t.Errorf("empty history: %s", body)
 	}
 }

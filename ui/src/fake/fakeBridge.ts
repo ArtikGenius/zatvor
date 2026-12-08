@@ -2,7 +2,29 @@
 // ?fake=<scenario>. It answers like the local API (same field names) and keeps
 // every request in window.__fakeCalls so a test can see what the page sent.
 import type { Bridge, Unlisten } from "../bridge";
-import type { ApiError, DevTarget, Diff, EngineState, ImportResult, LatencyResult, ProfileInfo, Settings, SubscriptionInfo, Traffic } from "../types";
+import type {
+  ApiError,
+  AppRef,
+  AppView,
+  CatalogApp,
+  CheckView,
+  DevTarget,
+  Diff,
+  EngineState,
+  GroupView,
+  ImportResult,
+  LatencyResult,
+  ProfileInfo,
+  ProtectionConfig,
+  ProtectionRule,
+  ProtectionView,
+  Suggestion,
+  Settings,
+  HistoryEvent,
+  Stats,
+  SubscriptionInfo,
+  Traffic,
+} from "../types";
 
 export const SCENARIOS = [
   "connected",
@@ -23,6 +45,29 @@ export const SCENARIOS = [
   "dev-tools-on",
   // The portable build: no autostart entry, so no start-at-login switch.
   "portable",
+  // App protection (stage 2).
+  "protected",
+  "pause-confirm",
+  "user-paused",
+  "paused",
+  "paused-kept",
+  // The same two in the safe (portable) build: nothing is really frozen.
+  "protected-safe",
+  "paused-safe",
+  "protection-only",
+  "elevated",
+  "bypass",
+  "giveup",
+  // The panel's protection screens: two groups, the tunnel's own exit as suggestions, a trusted network.
+  "guarded",
+  "guarded-hide",
+  "guarded-trusted",
+  // The Overview checks and weekly health, the Проверка and Статистика и история screens.
+  "health",
+  "health-hide",
+  "health-empty",
+  "checks-mixed",
+  "checks-unknown",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -37,8 +82,14 @@ declare global {
     __fakeCalls?: FakeCall[];
     /** What the fake file dialog "picks" (null cancels). */
     __fakePick?: string | null;
+    /** The path the fake program dialog "picks" (null cancels). */
+    __fakePath?: string | null;
     /** What the fake save dialog "saves" (null cancels). */
     __fakeDiag?: string | null;
+    /** A refusal the next PUT protection answers with (then cleared), for the 422 texts. */
+    __fakeReject?: ApiError;
+    /** Fires a daemon event (daemon:notify, daemon:protection, ...) at the page. */
+    __fakeEmit?: (event: string, data: unknown) => void;
   }
 }
 
@@ -61,7 +112,55 @@ function initialSettings(devTools: boolean): Settings {
     localApiPort: 0,
     startAtLogin: false,
     ui: { lang: "", theme: "system" },
+    protection: emptyProtection(),
   };
+}
+
+function emptyProtection(): ProtectionConfig {
+  return { enabled: false, mode: "tunnel", keepFrozen: false, closeAfterSec: 60, groups: [], trusted: [], failover: { enabled: false, profiles: [] } };
+}
+
+// The catalog as GET apps lists it: what is installed and running on this made-up computer.
+const FAKE_APPS: CatalogApp[] = (
+  [
+    ["claude", "ai", true, true, false],
+    ["claude-code", "ai", true, true, true],
+    ["chatgpt", "ai", false, false, false],
+    ["codex", "ai", true, false, true],
+    ["cursor", "ai", true, false, false],
+    ["gemini-cli", "ai", false, false, true],
+    ["chrome", "browsers", true, true, false],
+    ["edge", "browsers", true, false, false],
+    ["firefox", "browsers", false, false, false],
+    ["brave", "browsers", false, false, false],
+    ["opera", "browsers", false, false, false],
+    ["telegram", "messengers", true, true, false],
+    ["discord", "messengers", false, false, false],
+    ["whatsapp", "messengers", false, false, false],
+    ["slack", "work", false, false, false],
+    ["zoom", "work", true, false, false],
+    ["notion", "work", false, false, false],
+  ] as [string, string, boolean, boolean, boolean][]
+).map(([id, category, installed, running, terminal]) => {
+  const names: Record<string, string> = { claude: "Claude", "claude-code": "Claude Code", chatgpt: "ChatGPT", codex: "Codex", cursor: "Cursor", "gemini-cli": "Gemini CLI", chrome: "Google Chrome", edge: "Microsoft Edge", firefox: "Mozilla Firefox", brave: "Brave", opera: "Opera", telegram: "Telegram", discord: "Discord", whatsapp: "WhatsApp", slack: "Slack", zoom: "Zoom", notion: "Notion" };
+  return { id, name: names[id], nameEn: names[id], category, installed, running, terminal };
+});
+
+/** The daemon's checks of a PUT protection (internal/protect Validate), as far as the page's tests need. */
+function validateProtection(p: ProtectionConfig): ApiError | undefined {
+  if (p.onQuit !== undefined && !["close", "keep", "resume"].includes(p.onQuit)) return { code: "bad_request", message: "bad onQuit" };
+  const ids = new Set(FAKE_APPS.map((a) => a.id));
+  for (const g of p.groups) {
+    for (const a of g.apps) {
+      const set = [a.catalog, a.path, a.exe, a.args].filter((x) => !!x);
+      if (set.length !== 1 || (a.catalog && !ids.has(a.catalog)) || (a.exe && /[\\/]/.test(a.exe)) || (a.args && a.args.trim().length < 3)) {
+        return { code: "bad_app", message: "bad app" };
+      }
+    }
+    for (const c of g.rule.cidrs) if (!/^([0-9.]+|[0-9a-fA-F:]+)\/\d{1,3}$/.test(c.trim())) return { code: "bad_rule", message: "bad cidr" };
+    for (const c of g.rule.countries) if (!/^[A-Za-z]{2}$/.test(c)) return { code: "bad_rule", message: "bad country" };
+  }
+  return undefined;
 }
 
 const TARGETS: DevTarget[] = [
@@ -153,14 +252,125 @@ const MANUAL_PROFILE: ProfileInfo = {
 
 const TRAFFIC: Traffic = { up: 410 * 1024, down: Math.round(3.2 * 1024 * 1024), upTotal: 90_000_000, downTotal: 1_200_000_000 };
 
+const MIN_MS = MIN;
+const iso = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
+const ck = (status: CheckView["status"], extra: Partial<CheckView> = {}): CheckView => ({ status, at: iso(-30_000), gen: 1, ...extra });
+
+const app = (id: string, name: string, status: AppView["status"], procs: number, extra: Partial<AppView> = {}): AppView => ({ id, name, status, procs, ...extra });
+
+function group(id: string, name: string, apps: AppView[], extra: Partial<GroupView> = {}): GroupView {
+  return { id, name, state: "ok", since: iso(-5 * MIN), reason: "", apps, ...extra };
+}
+
+function protectionView(groups: GroupView[], extra: Partial<ProtectionView> = {}): ProtectionView {
+  return {
+    enabled: true,
+    mode: "tunnel",
+    groups,
+    checks: {
+      tunnel: ck("ok", { value: "185.12.40.17", country: "NL" }),
+      ipv6: ck("none"),
+      route: [],
+      dns: ck("ok", { country: "NL" }),
+      dnsConfig: ck("ok"),
+      timeZone: ck("ok"),
+    },
+    suggestions: [],
+    trusted: false,
+    canUndo: false,
+    warnings: [],
+    ...extra,
+  };
+}
+
+const TUNNEL_RULE: ProtectionRule = { tunnelOnly: true, countries: [], cidrs: [] };
+const CLAUDE_APPS = (extra: Partial<AppView> = {}): AppView[] => [
+  app("claude", "Claude", "running", 1, extra),
+  app("claude-code", "Claude Code", "running", 3),
+  app("codex", "Codex", "not_running", 0),
+  app("cursor", "Cursor", "not_running", 0),
+];
+
+const SUGGESTIONS: Suggestion[] = [
+  { kind: "country", value: "DE" },
+  { kind: "ipv4", value: "91.64.1.18" },
+  { kind: "ipv6", value: "2a01:4f8:c17:8::1" },
+];
+
 interface Script {
   state: EngineState;
+  hideIP?: boolean;
+  stats?: Stats;
+  history?: HistoryEvent[];
+  trusted?: { mac: string; name: string }[];
+  /** The gateway MAC GET networks answers with. */
+  gateway?: string;
+  protection?: ProtectionView;
+  rules?: ProtectionRule[];
   devTools: boolean;
   down?: boolean;
   traffic?: boolean;
   subs?: SubscriptionInfo[];
   profiles?: ProfileInfo[];
   latencyBusy?: boolean;
+}
+
+const ZERO_STATS: Stats = { drops: 0, dropsPrevWeek: 0, avgPauseMs: 0, closed: 0, byHour: Array.from({ length: 24 }, () => 0) };
+
+/** The mockup's week: four drops (nine the week before), mostly 8 to 10 in the morning. */
+const WEEK: Stats = { drops: 4, dropsPrevWeek: 9, avgPauseMs: 6000, closed: 0, byHour: ZERO_STATS.byHour.map((_, h) => ({ 8: 2, 9: 1, 18: 1 })[h] ?? 0) };
+
+const EVENTS = (): HistoryEvent[] => [
+  { at: iso(-26 * 3600_000), kind: "tunnel_down" },
+  { at: iso(-26 * 3600_000 + 1000), kind: "frozen", group: "Claude", apps: ["Claude", "Claude Code"], reason: "tunnel_down" },
+  { at: iso(-26 * 3600_000 + 6000), kind: "tunnel_up", durMs: 6000 },
+  { at: iso(-26 * 3600_000 + 7000), kind: "resumed", group: "g1" },
+  { at: iso(-5 * 3600_000), kind: "leak", group: "Claude", apps: ["Codex"], reason: "bypass" },
+  { at: iso(-3 * 3600_000), kind: "tunnel_down" },
+  { at: iso(-3 * 3600_000 + 1000), kind: "frozen", group: "Claude", apps: ["Claude"], reason: "tunnel_down" },
+  { at: iso(-3 * 3600_000 + 61_000), kind: "closed", group: "Claude", apps: ["Claude"], reason: "closed_timeout" },
+  { at: iso(-2 * 3600_000), kind: "failover", reason: "tunnel_down", exit: "NL" },
+];
+
+/** The checks as the mockup shows them: all fine but the time zone. */
+function healthChecks(): ProtectionView["checks"] {
+  const route = (host: string): ProtectionView["checks"]["route"][number] => ({ host, path: "proxy", status: "ok", ip: "185.12.40.17", country: "NL", at: iso(-40_000), gen: 1 });
+  return {
+    tunnel: ck("ok", { value: "185.12.40.17", country: "NL", agree: 3, total: 3 }),
+    ipv6: ck("none"),
+    route: [route("claude.ai"), route("chatgpt.com")],
+    dns: ck("ok", { country: "NL" }),
+    dnsConfig: ck("ok"),
+    timeZone: ck("ok", { value: "Europe/Moscow" }),
+  };
+}
+
+function healthScript(s: "health" | "health-hide" | "health-empty" | "checks-mixed" | "checks-unknown"): Script {
+  let checks = healthChecks();
+  let warnings: string[] = [];
+  const empty: CheckView = { status: "", at: "0001-01-01T00:00:00Z", gen: 0 };
+  if (s === "checks-mixed") {
+    checks = {
+      ...checks,
+      route: [{ ...checks.route[0], status: "bad", ip: "91.64.1.18", country: "DE" }, checks.route[1]],
+      ipv6: ck("unknown"),
+      dns: ck("ok", { value: "8.8.8.8", country: "US" }),
+    };
+    warnings = ["dns_resolver"];
+  }
+  if (s === "checks-unknown") checks = { tunnel: empty, ipv6: empty, route: [], dns: empty, dnsConfig: empty, timeZone: empty };
+  return {
+    state: connected(s === "checks-unknown" ? { check: { status: "unknown", at: "0001-01-01T00:00:00Z" } } : {}),
+    devTools: false,
+    traffic: true,
+    protection: protectionView([group("g1", "Claude", CLAUDE_APPS())], { checks, warnings, suggestions: SUGGESTIONS }),
+    rules: [{ tunnelOnly: true, countries: ["NL"], cidrs: ["185.12.40.17/32"] }],
+    hideIP: s === "health-hide",
+    trusted: [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }],
+    gateway: "3c:84:6a:5e:10:f2",
+    stats: s === "health-empty" ? ZERO_STATS : WEEK,
+    history: s === "health-empty" ? [] : EVENTS(),
+  };
 }
 
 function script(s: Scenario): Script {
@@ -209,6 +419,117 @@ function script(s: Scenario): Script {
       return { state: connected(), devTools: true, traffic: true, subs: [sub1({ hasHappRouting: true })] };
     case "portable":
       return { state: connected(), devTools: false, traffic: true };
+    case "protected":
+    case "protected-safe":
+    case "pause-confirm":
+      return {
+        state: connected({ safe: s === "protected-safe" }),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", CLAUDE_APPS())]),
+        rules: [TUNNEL_RULE],
+      };
+    case "user-paused":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", CLAUDE_APPS(), { state: "paused", reason: "user_pause" })], { pausedUntil: iso(15 * MIN) }),
+        rules: [TUNNEL_RULE],
+      };
+    case "paused":
+    case "paused-safe":
+    case "paused-kept": {
+      const kept = s === "paused-kept";
+      const g = group(
+        "g1",
+        "Claude",
+        [app("claude", "Claude", "frozen", 1), app("claude-code", "Claude Code", "frozen", 3), app("codex", "Codex", "not_running", 0)],
+        { state: "suspect", since: iso(-18_000), closeAt: kept ? undefined : iso(42_000), reason: "tunnel_down", kept },
+      );
+      return {
+        state: base("degraded", { profile: "p1", safe: s === "paused-safe" }),
+        devTools: false,
+        protection: protectionView([g], { checks: { ...protectionView([]).checks, tunnel: ck("bad") } }),
+        rules: [TUNNEL_RULE],
+      };
+    }
+    case "protection-only": {
+      const apps = [app("claude", "Claude", "running", 1), app("chatgpt", "ChatGPT", "running", 1), app("codex-term", "Codex в терминале", "bypass", 1)];
+      const base_ = protectionView([group("g1", "Claude и ChatGPT", apps)], { mode: "protection-only" });
+      return {
+        state: base("disconnected"),
+        devTools: false,
+        protection: {
+          ...base_,
+          checks: {
+            ...base_.checks,
+            tunnel: ck("ok", { value: "91.64.1.18", country: "DE" }),
+            route: [{ host: "claude.ai", path: "proxy", status: "ok", ip: "91.64.1.18", country: "DE", at: iso(-40_000), gen: 1 }],
+          },
+        },
+        rules: [{ tunnelOnly: false, countries: ["DE", "NL"], cidrs: [] }],
+      };
+    }
+    case "elevated":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", [app("claude", "Claude", "elevated", 1), ...CLAUDE_APPS().slice(1)])]),
+        rules: [TUNNEL_RULE],
+      };
+    case "bypass":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", [app("claude", "Claude", "running", 1), app("codex", "Codex", "bypass", 1, { bypass: true })])]),
+        rules: [TUNNEL_RULE],
+      };
+    case "giveup":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([group("g1", "Claude", CLAUDE_APPS())], {
+          warnings: ["giveup", "adopt_pending", "dns_resolver"],
+          giveUp: { at: iso(-10 * MIN), apps: 4 },
+        }),
+        rules: [TUNNEL_RULE],
+      };
+    case "guarded":
+    case "guarded-hide":
+    case "guarded-trusted":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView(
+          [
+            group("g1", "Claude", [app("claude", "Claude", "running", 1), app("claude-code", "Claude Code", "running", 3), app("codex", "Codex", "not_running", 0)]),
+            group("g2", "Браузер для работы", [app("chrome", "Google Chrome", "running", 6)]),
+          ],
+          {
+            suggestions: SUGGESTIONS,
+            warnings: s === "guarded-trusted" ? ["trusted_proxy_mode"] : [],
+            trusted: s === "guarded-trusted",
+          },
+        ),
+        rules: [
+          { tunnelOnly: true, countries: ["NL"], cidrs: ["185.12.40.17/32"] },
+          { tunnelOnly: true, countries: [], cidrs: [] },
+        ],
+        hideIP: s === "guarded-hide",
+        trusted: s === "guarded-trusted" ? [{ mac: "3c:84:6a:5e:10:f2", name: "Домашняя сеть" }] : [{ mac: "a4:2b:b0:11:22:33", name: "Работа" }],
+        gateway: "3c:84:6a:5e:10:f2",
+      };
+    case "health":
+    case "health-hide":
+    case "health-empty":
+    case "checks-mixed":
+    case "checks-unknown":
+      return healthScript(s);
     case "dev-tools-down":
       return { state: base("disconnected"), devTools: true };
     case "daemon-down":
@@ -220,9 +541,25 @@ export function fakeBridge(name: string): Bridge {
   const sc = (SCENARIOS as readonly string[]).includes(name) ? (name as Scenario) : "connected";
   const sp = script(sc);
   let state = sp.state;
+  let prot = sp.protection;
   // Settings survive a reload of the fake page (a test of "survives restart"), per browser context.
   const KEY = "zatvor.fake.settings";
   let cfg = initialSettings(sp.devTools);
+  if (prot && sp.rules) {
+    cfg = {
+      ...cfg,
+      protection: {
+        enabled: true,
+        mode: prot.mode,
+        keepFrozen: false,
+        closeAfterSec: 60,
+        groups: prot.groups.map((g, i) => ({ id: g.id, name: g.name, apps: g.apps.map((a): AppRef => ({ catalog: a.id })), rule: sp.rules![Math.min(i, sp.rules!.length - 1)] })),
+        trusted: sp.trusted ?? [],
+        failover: { enabled: false, profiles: [] },
+      },
+    };
+  }
+  if (sp.hideIP) cfg = { ...cfg, ui: { ...cfg.ui, hideIP: true } };
   try {
     const saved = sessionStorage.getItem(KEY);
     if (saved) cfg = { ...cfg, ...(JSON.parse(saved) as Partial<Settings>), devTools: sp.devTools };
@@ -238,6 +575,7 @@ export function fakeBridge(name: string): Bridge {
   const calls: FakeCall[] = (window.__fakeCalls = []);
 
   const emit = (event: string, data: unknown) => listeners.get(event)?.forEach((cb) => cb(data));
+  window.__fakeEmit = emit;
   // The settings live in the (fake) daemon, so pages of one browser context
   // share them; like the real core, a saved change is announced to every
   // window, the one that made it included.
@@ -260,12 +598,40 @@ export function fakeBridge(name: string): Bridge {
     emit("daemon:state", s);
     return s;
   };
+  const setProt = (v: ProtectionView) => {
+    prot = v;
+    emit("daemon:protection", v);
+    return v;
+  };
+  let previous: ProtectionConfig | undefined;
+  const saveCfg = () => {
+    try {
+      sessionStorage.setItem(KEY, JSON.stringify(cfg));
+    } catch {
+      // see above
+    }
+  };
+  // The daemon's view of a configuration: its groups with their apps, the rest as it was.
+  const viewOf = (p: ProtectionConfig): ProtectionView => {
+    const cur = prot ?? protectionView([]);
+    const groups = p.groups.map((g): GroupView => {
+      const old = cur.groups.find((x) => x.id === g.id);
+      const apps = g.apps.map((a): AppView => {
+        const c = a.catalog ? FAKE_APPS.find((x) => x.id === a.catalog) : undefined;
+        const running = !!c?.running;
+        return { id: a.catalog ?? a.path ?? a.exe ?? a.args ?? "", name: c?.name ?? a.path ?? a.exe ?? a.args ?? "", status: running ? "running" : "not_running", procs: running ? 1 : 0 };
+      });
+      return { ...(old ?? group(g.id, g.name, [])), name: g.name, apps, state: p.enabled ? (old?.state ?? "checking") : "off" };
+    });
+    return { ...cur, enabled: p.enabled, mode: p.mode, groups, trusted: p.trusted.some((t) => t.mac === (sp.gateway ?? "")) };
+  };
   const unreachable = (): ApiError => ({ code: "daemon_unreachable", message: "no daemon" });
 
   const bridge: Bridge = {
     async get<T>(path: string) {
       calls.push({ method: "GET", path });
       if (down) throw unreachable();
+      if (path === "history" || path.startsWith("history?since=")) return { events: sp.history ?? [] } as T;
       switch (path) {
         case "status":
           return state as T;
@@ -277,6 +643,15 @@ export function fakeBridge(name: string): Bridge {
           return { ...cfg } as T;
         case "devtools":
           return { on: cfg.devTools, targets: cfg.devTools ? TARGETS : [] } as T;
+        case "protection":
+          if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
+          return prot as T;
+        case "apps":
+          return { apps: FAKE_APPS } as T;
+        case "stats":
+          return (sp.stats ?? ZERO_STATS) as T;
+        case "networks":
+          return { gatewayMAC: sp.gateway ?? "", trusted: !!prot?.trusted } as T;
         case "info":
           return { version: "0.1.0", os: "windows", xrayVersion: "26.11.9", uaPresets: PRESETS } as T;
       }
@@ -351,6 +726,50 @@ export function fakeBridge(name: string): Bridge {
           );
           return { results } as T;
         }
+        case "protection/pause": {
+          const minutes = (body as { minutes: number }).minutes;
+          if (!prot || (minutes !== 15 && minutes !== 60)) throw { code: "bad_request", message: "minutes must be 15 or 60" } satisfies ApiError;
+          return setProt({ ...prot, pausedUntil: iso(minutes * MIN_MS), groups: prot.groups.map((g) => ({ ...g, state: "paused" as const, reason: "user_pause" })) }) as T;
+        }
+        case "protection/resume": {
+          if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
+          const { pausedUntil: _gone, ...rest } = prot;
+          return setProt({ ...rest, groups: rest.groups.map((g) => ({ ...g, state: "checking" as const, reason: "" })) }) as T;
+        }
+        case "protection/close": {
+          if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
+          return setProt({
+            ...prot,
+            groups: prot.groups.map((g) =>
+              g.state === "suspect"
+                ? { ...g, state: "closed" as const, closeAt: undefined, reason: "closed_by_user", apps: g.apps.map((a) => (a.status === "frozen" ? { ...a, status: "closed" as const, procs: 0 } : a)) }
+                : g,
+            ),
+          }) as T;
+        }
+        case "protection/keep": {
+          const id = (body as { group: string }).group;
+          if (!prot || !prot.groups.some((g) => g.id === id)) throw { code: "not_found", message: "no such protection group" } satisfies ApiError;
+          return setProt({ ...prot, groups: prot.groups.map((g) => (g.id === id ? { ...g, kept: true, closeAt: undefined } : g)) }) as T;
+        }
+        case "protection/undo": {
+          if (!previous) throw { code: "nothing_to_undo", message: "nothing to undo" } satisfies ApiError;
+          cfg = { ...cfg, protection: previous };
+          previous = undefined;
+          return setProt({ ...viewOf(cfg.protection!), canUndo: false }) as T;
+        }
+        case "protection": {
+          if (method !== "PUT") break;
+          const next = body as ProtectionConfig;
+          const bad = window.__fakeReject ?? validateProtection(next);
+          window.__fakeReject = undefined;
+          if (bad) throw bad;
+          previous = cfg.protection;
+          cfg = { ...cfg, protection: next };
+          saveCfg();
+          announceSettings();
+          return setProt({ ...viewOf(next), canUndo: true }) as T;
+        }
         case "settings":
           cfg = { ...(body as Settings) };
           try {
@@ -424,6 +843,10 @@ export function fakeBridge(name: string): Bridge {
     },
     async quit() {
       calls.push({ method: "CMD", path: "quit" });
+    },
+    async pickPath() {
+      calls.push({ method: "CMD", path: "pick_path" });
+      return window.__fakePath ?? null;
     },
     async pickFile() {
       calls.push({ method: "CMD", path: "pick_file" });

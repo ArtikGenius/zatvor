@@ -5,6 +5,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
 )
 
@@ -34,7 +35,7 @@ const (
 // Codes is every code a client can meet: the API's own, the engine's (as
 // errors and warnings, also in State.Err and State.Warnings), subsvc's (also
 // in the "subscription" events), the developer-tool codes, the latency codes
-// and the UI-only ones. The UI keeps a text and a hint for each in both
+// the protection codes and the UI-only ones. The UI keeps a text and a hint for each in both
 // languages (TestUICatalogHasEveryCode); TestCodesComplete keeps this list
 // whole. Sorted, without duplicates.
 func Codes() []string {
@@ -46,7 +47,7 @@ func Codes() []string {
 
 		engine.CodeCanceled, engine.CodeSuperseded, engine.CodePortsUnavailable, engine.CodeBuildFailed,
 		engine.CodeGeoPrepareFailed, engine.CodeGeoMissingTag, engine.CodeConfigInvalid,
-		engine.CodeXrayTestFailed, engine.CodeXrayStartFailed, engine.CodeCheckUnknown, engine.CodeCheckBad,
+		engine.CodeXrayTestFailed, engine.CodeXrayStartFailed, engine.CodeCheckUnknown, engine.CodeCheckBad, engine.CodeCheckVolume,
 		engine.CodeProxyConflict, engine.CodeProxyApplyFailed, engine.CodeProxyRevertFailed,
 		engine.CodeXrayExited, engine.CodeXrayGaveUp, engine.CodeNoConflict, engine.CodeNotConnected,
 		engine.WarnProxyDrift, engine.WarnProxyKeptForeign, engine.WarnPortsNotSaved,
@@ -61,6 +62,9 @@ func Codes() []string {
 		subsvc.CodeRoutingNeedsSubscription, subsvc.CodeManualSubscription,
 
 		devtools.CodeConflict, devtools.CodeUnsupported, devtools.CodeIO, devtools.CodeChangedByOther,
+
+		protect.CodeBadApp, protect.CodeBadRule, protect.CodeNothingToUndo,
+		protect.CodeRunNotAllowed, protect.CodeBadRun,
 	}
 	slices.Sort(cs)
 	return slices.Compact(cs)

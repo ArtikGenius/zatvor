@@ -30,9 +30,11 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/daemon"
 	"github.com/ArtikGenius/zatvor/internal/instance"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
 	"github.com/ArtikGenius/zatvor/internal/rotlog"
 	"github.com/ArtikGenius/zatvor/internal/safemode"
 	"github.com/ArtikGenius/zatvor/internal/supervisor"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 // version is set at link time for releases:
@@ -201,6 +203,12 @@ func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
 		return exitDaemonRunning
 	}
 	defer release()
+	// Zatvor is being removed: no later start will adopt frozen apps, so
+	// they are closed now, before the change journal is reverted.
+	closed, ferr := settleFreezesForRemoval(opts.Dirs, opts.Mode, rv.Procs)
+	if ferr != nil {
+		fmt.Fprintf(stderr, "zatvord: frozen apps: %v\n", ferr)
+	}
 	var restored, skipped, failed int
 	for _, r := range rv.Journal.RevertAll(rv.Reverters) {
 		switch r.Outcome {
@@ -216,11 +224,40 @@ func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "zatvord: the dev-tool cleanup after the revert failed")
 		failed++
 	}
-	fmt.Fprintf(stdout, "reverted: %d restored, %d left (changed by other), %d failed\n", restored, skipped, failed)
+	fmt.Fprintf(stdout, "reverted: %d restored, %d left (changed by other), %d failed; frozen apps closed: %d\n", restored, skipped, failed, closed)
 	if failed > 0 {
 		return 1
 	}
 	return 0
+}
+
+// settleFreezesForRemoval settles the freeze journals for the uninstaller,
+// under the instance lock the caller holds. Live: every verified entry of
+// the live journal is terminated while frozen (never resumed), whatever
+// KeepFrozen says; gone or reused entries are dropped; the journal and the
+// live give-up marker are removed. In either mode the safe journal and
+// marker, records only, are just removed. In safe mode the live files are
+// left alone: a live install may still own them. A close that fails is
+// reported but does not fail the revert: the journal is cleared anyway,
+// since nothing would ever adopt it. A live journal that cannot be read is
+// reported and left in place: there is nothing verified to act on.
+func settleFreezesForRemoval(dirs appdir.Dirs, mode safemode.Mode, pc sysapi.ProcessControl) (closed int, err error) {
+	var errs []error
+	remove := []string{daemon.FreezeJournal(dirs, safemode.Safe), daemon.GiveUpMarker(dirs, safemode.Safe)}
+	if mode == safemode.Live {
+		n, err := freezer.CloseAll(pc, daemon.FreezeJournal(dirs, safemode.Live))
+		closed = n
+		if err != nil {
+			errs = append(errs, err)
+		}
+		remove = append(remove, daemon.GiveUpMarker(dirs, safemode.Live))
+	}
+	for _, p := range remove {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return closed, errors.Join(errs...)
 }
 
 // runChild runs the daemon until a signal or until stdin closes.
@@ -233,6 +270,8 @@ func runChild(ctx context.Context, opts daemon.Options, stdin io.Reader, stderr 
 			cancel()
 		}()
 	}
+	// The supervisor is one of our own processes (K1).
+	opts.SupervisorPID = os.Getppid()
 	if err := daemon.Run(ctx, opts); err != nil {
 		fmt.Fprintf(stderr, "zatvord: %v\n", err)
 		return 1
@@ -270,10 +309,13 @@ func runSupervisor(ctx context.Context, opts daemon.Options, exe string, stdout,
 		}
 		return rel, true
 	}
-	// A give-up (*supervisor.GaveUpError) has already reverted the journal
+	// A give-up (*supervisor.GaveUpError) has already settled the frozen
+	// apps (closed, or kept frozen with the marker), reverted the journal
 	// and emptied the dev-tool state file.
+	freezes := supervisor.Freezes{Journal: rv.FreezeJournal, Marker: rv.GiveUpMarker,
+		Control: rv.Procs, KeepFrozen: rv.KeepFrozen}
 	if err := supervisor.Run(ctx, child, rv.Journal, rv.Reverters, nil, supervisor.WithRevertLock(lock),
-		supervisor.WithLogf(logf), supervisor.WithAfterRevert(rv.Cleanup)); err != nil {
+		supervisor.WithLogf(logf), supervisor.WithAfterRevert(rv.Cleanup), supervisor.WithFreezes(freezes)); err != nil {
 		fmt.Fprintf(stderr, "zatvord: %v\n", err)
 		return 1
 	}

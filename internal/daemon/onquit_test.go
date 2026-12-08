@@ -1,0 +1,177 @@
+package daemon
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/netwatch"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
+	"github.com/ArtikGenius/zatvor/internal/protect"
+	"github.com/ArtikGenius/zatvor/internal/protect/freezer"
+	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+// recControl is a ProcessControl that only records its calls; it touches
+// nothing, so no real process is ever acted on.
+type recControl struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (c *recControl) rec(op string, id sysapi.ProcID) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, fmt.Sprintf("%s %d", op, id.PID))
+	return nil
+}
+func (c *recControl) Suspend(id sysapi.ProcID) error   { return c.rec("suspend", id) }
+func (c *recControl) Resume(id sysapi.ProcID) error    { return c.rec("resume", id) }
+func (c *recControl) Terminate(id sysapi.ProcID) error { return c.rec("terminate", id) }
+func (c *recControl) got() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.calls)
+}
+
+// frozenJournal freezes two apps of group a and one of b through the fake
+// control and returns the journal path; the control's record is then reset.
+func frozenJournal(t *testing.T, c *recControl) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "freezes.json")
+	fz, err := freezer.New(c, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1_700_000_000, 0)
+	mk := func(pid int) ptable.Proc {
+		return ptable.Proc{ID: sysapi.ProcID{PID: pid, Created: at}, PPID: 1, Image: `C:\Apps\x.exe`}
+	}
+	fz.Freeze("a", []ptable.Proc{mk(101), mk(102)})
+	fz.Freeze("b", []ptable.Proc{mk(201)})
+	c.mu.Lock()
+	c.calls = nil
+	c.mu.Unlock()
+	if len(fz.Frozen()) != 2 {
+		t.Fatalf("setup: frozen %v", fz.Frozen())
+	}
+	return path
+}
+
+func journalLeft(t *testing.T, path string) int {
+	t.Helper()
+	es, err := freezer.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(es)
+}
+
+func TestSettleOnQuit(t *testing.T) {
+	logf := func(string, ...any) {}
+	for _, tc := range []struct {
+		name  string
+		p     settings.Protection
+		calls []string
+		left  int
+	}{
+		{"close terminates while frozen", settings.Protection{OnQuit: "close"},
+			[]string{"terminate 101", "terminate 102", "terminate 201"}, 0},
+		{"missing value reads close", settings.Protection{},
+			[]string{"terminate 101", "terminate 102", "terminate 201"}, 0},
+		{"close with KeepFrozen leaves them frozen", settings.Protection{OnQuit: "close", KeepFrozen: true}, nil, 3},
+		{"keep leaves them frozen and journaled", settings.Protection{OnQuit: "keep"}, nil, 3},
+		{"keep ignores KeepFrozen off too", settings.Protection{OnQuit: "keep", KeepFrozen: false}, nil, 3},
+		{"resume resumes each once and clears the journal", settings.Protection{OnQuit: "resume"},
+			[]string{"resume 101", "resume 102", "resume 201"}, 0},
+		{"resume wins over KeepFrozen", settings.Protection{OnQuit: "resume", KeepFrozen: true},
+			[]string{"resume 101", "resume 102", "resume 201"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &recControl{}
+			path := frozenJournal(t, c)
+			settleFrozenOnQuit(c, path, tc.p, logf)
+			if got := c.got(); !slices.Equal(got, tc.calls) {
+				t.Fatalf("calls %v, want %v", got, tc.calls)
+			}
+			if n := journalLeft(t, path); n != tc.left {
+				t.Fatalf("journal has %d entries, want %d", n, tc.left)
+			}
+		})
+	}
+}
+
+// TestSettleOnQuitEmptyJournal: nothing journaled, nothing done.
+func TestSettleOnQuitEmptyJournal(t *testing.T) {
+	c := &recControl{}
+	for _, v := range []string{"close", "keep", "resume"} {
+		settleFrozenOnQuit(c, filepath.Join(t.TempDir(), "none.json"), settings.Protection{OnQuit: v}, func(string, ...any) {})
+	}
+	if got := c.got(); len(got) != 0 {
+		t.Fatalf("calls %v", got)
+	}
+}
+
+// TestQuitAppliesOnQuitOnlyOnUserQuit: through the daemon, POST /v1/quit
+// resumes the frozen app once with onQuit "resume", while ending the
+// daemon's context (a service stop or a signal) leaves it frozen.
+func TestQuitAppliesOnQuitOnlyOnUserQuit(t *testing.T) {
+	for _, viaQuit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("userQuit=%v", viaQuit), func(t *testing.T) {
+			r := newRig(t)
+			c := &recControl{}
+			r.opts.hooks.procs = c
+			tbl := &stubTable{procs: []ptable.Proc{{ID: sysapi.ProcID{PID: 999999, Created: time.Unix(1_700_000_000, 0)}, PPID: 1,
+				Image: `C:\Apps\Fake\fake.exe`}}}
+			r.opts.hooks.protect = func(d *protect.Deps) {
+				d.Table = tbl
+				d.Probe = stubProbes{}
+				d.Gateway = func() (string, error) { return "", netwatch.ErrNoGateway }
+				d.Bypass = func([]int) map[int]bool { return nil }
+			}
+			run := r.start()
+			p := settings.Protection{Enabled: true, Mode: settings.ModeTunnel, CloseAfterSec: 3600, OnQuit: settings.OnQuitResume,
+				Groups: []settings.Group{{ID: "fake", Name: "Fake", Apps: []settings.AppRef{{Path: `C:\Apps\Fake\fake.exe`}},
+					Rule: settings.Rule{Countries: []string{"NL"}}}}}
+			if st, body := run.call("PUT", "/v1/protection", p); st != 200 {
+				t.Fatalf("put = %d %s", st, body)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for !slices.Contains(c.got(), "suspend 999999") {
+				if time.Now().After(deadline) {
+					t.Fatalf("not frozen: %v", c.got())
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if viaQuit {
+				if st, body := run.call("POST", "/v1/quit", nil); st != 202 {
+					t.Fatalf("quit = %d %s", st, body)
+				}
+				select {
+				case err := <-run.done:
+					run.done <- err
+				case <-time.After(30 * time.Second):
+					t.Fatal("no exit after quit")
+				}
+			} else if err := run.stop(); err != nil {
+				t.Fatal(err)
+			}
+			resumes := strings.Count(strings.Join(c.got(), ","), "resume 999999")
+			want := 0
+			if viaQuit {
+				want = 1
+			}
+			if resumes != want {
+				t.Fatalf("resumes = %d, want %d (calls %v)", resumes, want, c.got())
+			}
+			if n := journalLeft(t, FreezeJournal(r.dirs, r.opts.Mode)); (n == 0) != viaQuit {
+				t.Fatalf("journal entries after exit = %d (userQuit %v)", n, viaQuit)
+			}
+		})
+	}
+}

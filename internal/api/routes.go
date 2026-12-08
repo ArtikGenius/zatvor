@@ -15,9 +15,12 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/devtools"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/profile"
+	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 // API error codes of the API itself; domain errors keep their own codes.
@@ -69,6 +72,7 @@ var codeStatus = map[string]int{
 	engine.CodeSuperseded:       http.StatusConflict,
 	devtools.CodeConflict:       http.StatusConflict,
 	devtools.CodeChangedByOther: http.StatusConflict,
+	protect.CodeNothingToUndo:   http.StatusConflict,
 }
 
 // errorOf maps err to its response. Only the code and message of a typed
@@ -81,6 +85,7 @@ func errorOf(err error) (int, errorJSON) {
 		ee *engine.Error
 		se *subsvc.Error
 		de *devtools.Error
+		pe *protect.Error
 		mb *http.MaxBytesError
 	)
 	switch {
@@ -92,6 +97,12 @@ func errorOf(err error) (int, errorJSON) {
 		body = errorJSON{se.Code, se.Message}
 	case errors.As(err, &de):
 		body = errorJSON{de.Code, "devtools: " + de.Target + ": " + de.Code}
+	case errors.As(err, &pe):
+		body = errorJSON{pe.Code, pe.Message}
+	case errors.Is(err, protect.ErrNoGroup):
+		body = errorJSON{CodeNotFound, "no such protection group"}
+	case errors.Is(err, protect.ErrBadPause):
+		body = errorJSON{CodeBadRequest, "a pause is 15 or 60 minutes"}
 	case errors.As(err, &mb):
 		body = errorJSON{CodeBodyTooLarge, fmt.Sprintf("request body over %d bytes", MaxBody)}
 	case errors.Is(err, settings.ErrRefuseEmpty):
@@ -217,6 +228,20 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/quit", s.quit)
 	mux.HandleFunc("POST /v1/check", s.check)
 	mux.HandleFunc("GET /v1/diag", s.diag)
+	mux.HandleFunc("GET /v1/history", s.history)
+	mux.HandleFunc("GET /v1/stats", s.stats)
+	mux.HandleFunc("GET /v1/protection", s.getProtection)
+	mux.HandleFunc("PUT /v1/protection", s.putProtection)
+	mux.HandleFunc("POST /v1/protection/pause", s.pauseProtection)
+	mux.HandleFunc("POST /v1/protection/resume", s.resumeProtection)
+	mux.HandleFunc("POST /v1/protection/undo", s.undoProtection)
+	mux.HandleFunc("POST /v1/protection/close", s.closeProtection)
+	mux.HandleFunc("POST /v1/protection/keep", s.keepProtection)
+	mux.HandleFunc("POST /v1/run/check", s.runCheck)
+	mux.HandleFunc("POST /v1/run", s.startRun)
+	mux.HandleFunc("GET /v1/run/{id}", s.runStatus)
+	mux.HandleFunc("GET /v1/apps", s.apps)
+	mux.HandleFunc("GET /v1/networks", s.networks)
 }
 
 var okJSON = struct {
@@ -572,6 +597,210 @@ func (s *Server) diag(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	w.Write(buf.Bytes())
+}
+
+// history answers with the events since the RFC 3339 time in ?since= (all
+// of them without it).
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	var since time.Time
+	if v := r.URL.Query().Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeError(w, badRequest("since is not an RFC 3339 time"))
+			return
+		}
+		since = t
+	}
+	ev := s.b.History(since)
+	if ev == nil {
+		ev = []history.Event{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Events []history.Event `json:"events"`
+	}{ev})
+}
+
+func (s *Server) stats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Stats())
+}
+
+func (s *Server) getProtection(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Protection())
+}
+
+// putProtection: PUT /v1/protection with a settings.Protection. Unknown
+// fields are refused; an invalid configuration is 422 bad_app or bad_rule
+// (400 for malformed mode, ids, timer or MACs) and nothing is saved.
+func (s *Server) putProtection(w http.ResponseWriter, r *http.Request) {
+	var p settings.Protection
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		var mb *http.MaxBytesError
+		if errors.As(err, &mb) {
+			writeError(w, err)
+		} else {
+			writeError(w, badRequest("body is not a protection configuration"))
+		}
+		return
+	}
+	if dec.More() {
+		writeError(w, badRequest("more than one JSON value in the body"))
+		return
+	}
+	if err := protect.Validate(p); err != nil {
+		var pe *protect.Error
+		if errors.As(err, &pe) && pe.Code == CodeBadRequest {
+			writeError(w, badRequest(pe.Message))
+			return
+		}
+		writeError(w, err)
+		return
+	}
+	v, err := s.b.PutProtection(p)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// pauseProtection: POST /v1/protection/pause {"minutes": 15 | 60}.
+func (s *Server) pauseProtection(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Minutes *int `json:"minutes"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if req.Minutes == nil || (*req.Minutes != 15 && *req.Minutes != 60) {
+		writeError(w, badRequest("minutes must be 15 or 60"))
+		return
+	}
+	s.protectionOp(w, func() error { return s.b.PauseProtection(time.Duration(*req.Minutes) * time.Minute) })
+}
+
+func (s *Server) resumeProtection(w http.ResponseWriter, _ *http.Request) {
+	s.protectionOp(w, s.b.ResumeProtection)
+}
+
+func (s *Server) undoProtection(w http.ResponseWriter, _ *http.Request) {
+	s.protectionOp(w, s.b.UndoProtection)
+}
+
+// closeProtection: POST /v1/protection/close {"group"?}; no group (or an
+// empty body) closes every frozen group.
+func (s *Server) closeProtection(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Group string `json:"group"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	s.protectionOp(w, func() error { return s.b.CloseProtection(req.Group) })
+}
+
+// keepProtection: POST /v1/protection/keep {"group"}: keep it frozen for
+// this episode (no close timer); nothing is saved.
+func (s *Server) keepProtection(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Group string `json:"group"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if req.Group == "" {
+		writeError(w, badRequest("group is required"))
+		return
+	}
+	s.protectionOp(w, func() error { return s.b.KeepProtection(req.Group) })
+}
+
+// protectionOp runs op and answers with the protection state.
+func (s *Server) protectionOp(w http.ResponseWriter, op func() error) {
+	if err := op(); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.b.Protection())
+}
+
+// runCheck: POST /v1/run/check {"group"?}: may a command run protected now.
+func (s *Server) runCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Group string `json:"group"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, s.b.RunCheck(req.Group))
+}
+
+// procRef is a process as the CLI names it: PID and creation time.
+type procRef struct {
+	PID     int       `json:"pid"`
+	Created time.Time `json:"created"`
+}
+
+// startRun: POST /v1/run {"group"?, "command", "pid", "created", "cli":
+// {"pid", "created"}}: registers the process the CLI started (suspended on
+// Windows) as an ad-hoc group.
+func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Group   string    `json:"group"`
+		Command string    `json:"command"`
+		PID     int       `json:"pid"`
+		Created time.Time `json:"created"`
+		CLI     procRef   `json:"cli"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	if req.PID <= 0 || req.Created.IsZero() || req.CLI.PID <= 0 || req.CLI.Created.IsZero() {
+		writeError(w, badRequest("pid, created and cli (pid, created) are required"))
+		return
+	}
+	h, err := s.b.StartRun(protect.RunSpec{Group: req.Group, Command: req.Command,
+		Root: sysapi.ProcID{PID: req.PID, Created: req.Created}, CLI: sysapi.ProcID{PID: req.CLI.PID, Created: req.CLI.Created}})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h)
+}
+
+// runStatus: GET /v1/run/{id}: whether the run is over and whether the
+// daemon closed it in freeze.
+func (s *Server) runStatus(w http.ResponseWriter, r *http.Request) {
+	st, err := s.b.RunStatus(r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) apps(w http.ResponseWriter, _ *http.Request) {
+	apps := s.b.Apps()
+	if apps == nil {
+		apps = []protect.AppInfo{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Apps []protect.AppInfo `json:"apps"`
+	}{apps})
+}
+
+func (s *Server) networks(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Networks())
 }
 
 // ProfileInfo is a profile as the API lists it: no server address, no

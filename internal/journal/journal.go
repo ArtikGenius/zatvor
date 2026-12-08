@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 )
 
 // Entry describes one change: what we touched, its previous value and the
@@ -378,22 +380,9 @@ func (j *Journal) compact() error {
 	if st, err := os.Stat(j.path); err != nil || st.Size() == 0 {
 		return err
 	}
-	tmp, err := os.CreateTemp(j.dir, "journal-*.tmp")
+	// Replace, not Write: emptying the file is the point.
+	err := atomicfile.Replace(j.path, nil, atomicfile.Options{Pattern: "journal-*.tmp"})
 	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	if err := j.syncFile(tmp); err != nil {
-		tmp.Close()
-		os.Remove(name)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return err
-	}
-	if err := os.Rename(name, j.path); err != nil {
-		os.Remove(name)
 		return err
 	}
 	return j.syncDir(j.dir)

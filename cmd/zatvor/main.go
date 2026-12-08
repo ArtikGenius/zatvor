@@ -19,12 +19,16 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/api"
 	"github.com/ArtikGenius/zatvor/internal/appdir"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/protect"
+	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
+	"github.com/ArtikGenius/zatvor/internal/settings"
 )
 
 // Exit codes. check uses all of them; the other commands use 0, 1 (an
@@ -60,6 +64,14 @@ Commands:
   connect <id>                 connect the profile with this id (see profiles)
   disconnect                   disconnect and restore the system proxy
   quit                         stop the daemon: disconnect, restore, exit
+  run [--group NAME] [--wait SECONDS] -- COMMAND [ARGS...]
+                               run a command as a protected group: it is frozen and then
+                               closed when its traffic leaves through a non-allowed address
+  allow list|add|remove [VALUE] [--group NAME]
+                               show or edit the allowed exit addresses of a group: a country
+                               (NL), an IP address or a CIDR (IPv6 only when typed in full)
+  protection status [--json] | pause 15m|1h [--yes] | resume
+                               show protection, turn it off for 15 minutes or 1 hour, or on again
   uninstall-cleanup            for the uninstaller: stop the daemon and wait until it is gone
                                (it restores the system proxy), or, with no daemon running,
                                run "zatvord --revert-only" from this directory
@@ -69,9 +81,17 @@ the per-user data directory of this OS, as for zatvord).
 
 Exit codes of check:
   0  connected and the tunnel check is OK
-  1  not connected, or the check is bad (traffic does not go through Zatvor)
-  2  unknown: the check could not decide or could not run; also a usage error
+  1  not connected, the check is bad, or a protection group with running apps is frozen or closed
+  2  unknown: the check could not decide or could not run, or a group is still being checked;
+     also a usage error
   3  the daemon is not running
+
+Exit codes of run (the command's own exit code is passed through):
+  69 the command was not started: no daemon, it cannot be protected now, or it could
+     not be registered with the daemon (a child started suspended is stopped)
+  75 the daemon closed the command in freeze
+  127 the command could not be started
+  Ctrl+C reaches the command; run waits for it to end.
 
 Exit codes of status, diag, profiles, add, connect, disconnect and quit:
   0  done
@@ -112,6 +132,12 @@ func runWith(args []string, env func(string) string, stdin io.Reader, stdout, st
 		return cmdDisconnect(args[1:], env, stdout, stderr)
 	case "quit":
 		return cmdQuit(args[1:], env, stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], env, stdin, stdout, stderr)
+	case "allow":
+		return cmdAllow(args[1:], env, stdout, stderr)
+	case "protection":
+		return cmdProtection(args[1:], env, stdin, stdout, stderr)
 	case "uninstall-cleanup":
 		return cmdUninstallCleanup(args[1:], env, stdout, stderr)
 	}
@@ -439,12 +465,26 @@ func exitAddr(c checkJSON) string {
 // ---- check ----
 
 // checkOut is the output of `check --json`. Result is ok, bad, unknown,
-// not_connected, error or daemon_not_running; Exit is the exit code.
+// not_connected, not_allowed (a protection group's apps run through a
+// non-allowed address), checking (a group is not decided yet), unverified
+// (protection is paused or the network is trusted), no_tunnel
+// (protection-only mode: nothing to check), error or daemon_not_running;
+// Exit is the exit code.
 type checkOut struct {
 	Result string     `json:"result"`
 	Exit   int        `json:"exit"`
 	Check  *checkJSON `json:"check,omitempty"`
 	Error  *issueJSON `json:"error,omitempty"`
+	// Groups are the protection groups that have running apps and are not
+	// ok (frozen, closed or still being checked).
+	Groups []groupJSON `json:"groups,omitempty"`
+}
+
+type groupJSON struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 func cmdCheck(args []string, env func(string) string, stdout, stderr io.Writer) int {
@@ -469,10 +509,25 @@ func cmdCheck(args []string, env func(string) string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stdout, "the tunnel check could not decide: too few IP-check services answered through the tunnel")
 	case "not_connected":
 		fmt.Fprintln(stdout, "not connected")
+	case "no_tunnel":
+		fmt.Fprintln(stdout, "protection-only mode: there is no Zatvor tunnel to check; all protection groups are OK")
+	case "not_allowed":
+		fmt.Fprintln(stdout, "traffic of a protected app does not leave through an allowed address")
+	case "checking":
+		fmt.Fprintln(stdout, "a protected app is still being checked")
+	case "unverified":
+		fmt.Fprintln(stdout, out.Error.Message)
 	case "daemon_not_running":
 		fmt.Fprintln(stderr, "zatvor: the daemon is not running")
 	default:
 		fmt.Fprintf(stderr, "zatvor: the tunnel check did not run: %s\n", out.Error.Message)
+	}
+	for _, g := range out.Groups {
+		fmt.Fprintf(stdout, "group %s: %s", g.Name, g.State)
+		if g.Reason != "" {
+			fmt.Fprintf(stdout, " (%s)", g.Reason)
+		}
+		fmt.Fprintln(stdout)
 	}
 	return out.Exit
 }
@@ -480,6 +535,80 @@ func cmdCheck(args []string, env func(string) string, stdout, stderr io.Writer) 
 // runCheck asks the daemon for a fresh check; setupErr is an error from
 // before (finding the data directory).
 func runCheck(dirs appdir.Dirs, setupErr error) checkOut {
+	out := tunnelCheck(dirs, setupErr)
+	if setupErr != nil || out.Result == "daemon_not_running" {
+		return out
+	}
+	c, err := connect(dirs, shortTimeout)
+	if err != nil {
+		return out
+	}
+	var v protect.View
+	if err := c.getJSON("GET", "/v1/protection", &v); err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+			return out // a daemon without app protection
+		}
+		if out.Exit == exitOK {
+			return checkOut{Result: "error", Exit: exitUnknown, Check: out.Check, Error: &issueJSON{"error", "app protection state: " + err.Error()}}
+		}
+		return out
+	}
+	return withProtection(out, v)
+}
+
+// withProtection adds the app protection groups to the tunnel check
+// (zatvor check covers allowed addresses): 1 when a group that has running
+// apps is frozen or closed (its address is not allowed), 2 when one is
+// still being decided, else the tunnel check's own result.
+func withProtection(out checkOut, v protect.View) checkOut {
+	if !v.Enabled {
+		return out
+	}
+	if out.Result == "not_connected" && v.Mode == settings.ModeProtectionOnly {
+		// No tunnel is expected: the groups alone decide.
+		out = checkOut{Result: "no_tunnel", Exit: exitOK}
+	}
+	var bad, checking bool
+	for _, g := range v.Groups {
+		running := slices.ContainsFunc(g.Apps, func(a protect.AppView) bool { return a.Procs > 0 })
+		gj := groupJSON{ID: g.ID, Name: g.Name, State: string(g.State), Reason: g.Reason}
+		switch g.State {
+		case fsm.StateSuspect, fsm.StateClosed:
+			if running || g.State == fsm.StateClosed {
+				bad = true
+				out.Groups = append(out.Groups, gj)
+			}
+		case fsm.StateChecking:
+			if running {
+				checking = true
+				out.Groups = append(out.Groups, gj)
+			}
+		}
+	}
+	// Paused, or standing down on a trusted network: nothing is checked, so
+	// the address is not verified; never exit 0 for that (T11-5).
+	unverified := ""
+	switch {
+	case v.PausedUntil != nil:
+		unverified = "protection is paused: the exit address is not being checked"
+	case v.Trusted:
+		unverified = "trusted network: protection stands down and the exit address is not being checked"
+	}
+	switch {
+	case bad && out.Exit != exitBad:
+		out.Result, out.Exit = "not_allowed", exitBad
+	case unverified != "" && out.Exit != exitBad:
+		out.Result, out.Exit = "unverified", exitUnknown
+		out.Error = &issueJSON{"unverified", unverified}
+	case checking && out.Exit == exitOK:
+		out.Result, out.Exit = "checking", exitUnknown
+	}
+	return out
+}
+
+// tunnelCheck asks the daemon for a fresh tunnel check.
+func tunnelCheck(dirs appdir.Dirs, setupErr error) checkOut {
 	failed := func(err error) checkOut {
 		if errors.Is(err, errNotRunning) {
 			return checkOut{Result: "daemon_not_running", Exit: exitNotRunning,
