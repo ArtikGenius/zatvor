@@ -616,6 +616,13 @@ try {
     $po = Send-Cmd 'panel-open'
     Check ($po.ok -and $po.panelVisible) 'the tray "Open panel" path opens the panel'
     Test-NoConsole $uiPid 'panel open'
+    # Every section of the panel renders with the live daemon's data (the page
+    # script opens each in turn once the panel is visible).
+    $swept = Wait-For { @((Send-Cmd 'page').pages.panel.sections).Count -ge 10 } 40 'the panel section sweep'
+    Check $swept 'the panel opened every section in turn'
+    foreach ($s in @((Send-Cmd 'page').pages.panel.sections)) {
+        Check ($s.heading -and -not $s.sectionError -and -not $s.empty) "panel section '$($s.section)' rendered (heading $($s.heading), section error $($s.sectionError), empty $($s.empty))"
+    }
     $results.pages = (Send-Cmd 'page').pages
 
     # ---- quit through the tray's Quit: reverts and leaves nothing ----

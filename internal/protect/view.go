@@ -1,6 +1,7 @@
 package protect
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -160,3 +161,35 @@ var (
 	// ErrBadPause: a pause is 15 or 60 minutes.
 	ErrBadPause = errors.New("protect: a pause is 15 or 60 minutes")
 )
+
+// nonNil returns s, or an empty slice when s is nil, so that JSON carries []
+// instead of null: the UI reads every list as an array.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (v View) MarshalJSON() ([]byte, error) {
+	type plain View
+	v.Groups = nonNil(v.Groups)
+	v.Suggestions = nonNil(v.Suggestions)
+	v.Warnings = nonNil(v.Warnings)
+	return json.Marshal(plain(v))
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (g GroupView) MarshalJSON() ([]byte, error) {
+	type plain GroupView
+	g.Apps = nonNil(g.Apps)
+	return json.Marshal(plain(g))
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (c Checks) MarshalJSON() ([]byte, error) {
+	type plain Checks
+	c.Route = nonNil(c.Route)
+	return json.Marshal(plain(c))
+}

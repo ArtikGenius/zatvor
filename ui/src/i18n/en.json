@@ -630,6 +630,8 @@
   "networks.proxy.hint": "While the system proxy is on, programs go through the tunnel even on a trusted network. To let them connect directly, turn the tunnel off.",
   "nav.checks": "Checks",
   "nav.stats": "Statistics and history",
+  "panel.crash.text": "Open another section and come back. If it is still empty, send the text below with the log.",
+  "panel.crash.title": "This section did not open",
   "ov.state.protected": "Protection is on, the tunnel has been up for {time}",
   "ov.checks.title": "Checks",
   "ov.checks.more": "Details",

@@ -68,6 +68,8 @@ export const SCENARIOS = [
   "health-empty",
   "checks-mixed",
   "checks-unknown",
+  // A fresh daemon as Go encodes it: settings and protection send every empty list as null.
+  "go-nulls",
 ] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
@@ -419,6 +421,8 @@ function script(s: Scenario): Script {
       return { state: connected(), devTools: true, traffic: true, subs: [sub1({ hasHappRouting: true })] };
     case "portable":
       return { state: connected(), devTools: false, traffic: true };
+    case "go-nulls":
+      return { state: connected({ safe: true }), devTools: false, traffic: true, protection: protectionView([], { enabled: false }) };
     case "protected":
     case "protected-safe":
     case "pause-confirm":
@@ -857,5 +861,25 @@ export function fakeBridge(name: string): Bridge {
       return window.__fakeDiag === undefined ? "C:\\Users\\u\\zatvor-diagnostics.zip" : window.__fakeDiag;
     },
   };
-  return bridge;
+  if (sc !== "go-nulls") return bridge;
+  // Settings and protection come back the way a Go nil slice reaches JSON: null.
+  const goShaped = (path: string) => path === "settings" || path === "protection" || path.startsWith("protection/");
+  return {
+    ...bridge,
+    get: async <T>(path: string) => {
+      const v = await bridge.get<T>(path);
+      return (goShaped(path) ? goNulls(v) : v) as T;
+    },
+    send: async <T>(method: Parameters<Bridge["send"]>[0], path: string, body?: unknown) => {
+      const v = await bridge.send<T>(method, path, body);
+      return (goShaped(path) ? goNulls(v) : v) as T;
+    },
+  };
+}
+
+/** Every empty array in v as null, the way encoding/json writes a nil slice. */
+function goNulls(v: unknown): unknown {
+  if (Array.isArray(v)) return v.length === 0 ? null : v.map(goNulls);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, goNulls(x)]));
+  return v;
 }

@@ -59,10 +59,33 @@ const PAGE_SCRIPT: &str = r##"
     var styled = !!cs && cs.fontFamily.indexOf("Onest") >= 0 && (bg === "rgb(18,27,40)" || bg === "rgb(255,255,255)" || bg === "rgb(244,246,250)");
     var fonts = false;
     try { fonts = document.fonts.check("13px Onest"); } catch (e) {}
-    var report = { styles: styled ? "ok" : "missing", background: bg, fontLoaded: fonts, requests: seen, cspViolations: viol, errors: errs, root: !!document.querySelector("#app > *") };
+    var report = { styles: styled ? "ok" : "missing", background: bg, fontLoaded: fonts, requests: seen, cspViolations: viol, errors: errs, root: !!document.querySelector("#app > *"), sections: sections };
     try { window.__TAURI_INTERNALS__.invoke("selftest_page_report", { report: report }); } catch (e) {}
   }
-  window.addEventListener("load", function () { setTimeout(send, 2000); setTimeout(send, 8000); });
+  // The panel: open every section in turn against the live daemon and note
+  // whether it rendered (a heading, no section error), so a section that
+  // renders nothing with real daemon data fails the selftest (stage 2
+  // acceptance: Программы, Разрешённые адреса and Сети rendered nothing).
+  var sections = null, sweeping = false;
+  function sweep() {
+    var links = [].slice.call(document.querySelectorAll("nav a[href^='#']"));
+    if (sweeping || links.length === 0 || document.visibilityState !== "visible" || !document.querySelector(".shell[data-daemon='up']")) return;
+    sweeping = true;
+    var out = [], start = location.hash || "#overview", i = 0;
+    function next() {
+      if (i > 0) {
+        var main = document.querySelector(".shell main");
+        out.push({ section: links[i - 1].getAttribute("href").slice(1), heading: !!(main && main.querySelector("h1")), sectionError: !!document.querySelector("#section-error"), empty: !main || main.children.length === 0, errors: errs });
+      }
+      if (i === links.length) { location.hash = start; sections = out; sweeping = false; send(); return; }
+      location.hash = links[i].getAttribute("href");
+      i++;
+      setTimeout(next, 800);
+    }
+    next();
+  }
+  window.addEventListener("load", function () { setTimeout(send, 2000); setTimeout(send, 8000); setTimeout(sweep, 3000); });
+  document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") setTimeout(sweep, 1500); });
 })();
 "##;
 

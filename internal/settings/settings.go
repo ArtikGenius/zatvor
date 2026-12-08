@@ -267,3 +267,42 @@ func writeAtomic(dir, dest string, data []byte) error {
 	}
 	return atomicfile.Replace(dest, data, o)
 }
+
+// nonNil returns s, or an empty slice when s is nil, so that JSON carries []
+// instead of null. The UI reads every list as an array.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (p Protection) MarshalJSON() ([]byte, error) {
+	type plain Protection
+	p.Groups = nonNil(p.Groups)
+	p.Trusted = nonNil(p.Trusted)
+	return json.Marshal(plain(p))
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (g Group) MarshalJSON() ([]byte, error) {
+	type plain Group
+	g.Apps = nonNil(g.Apps)
+	return json.Marshal(plain(g))
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (r Rule) MarshalJSON() ([]byte, error) {
+	type plain Rule
+	r.Countries = nonNil(r.Countries)
+	r.CIDRs = nonNil(r.CIDRs)
+	return json.Marshal(plain(r))
+}
+
+// MarshalJSON writes empty lists as [] (never null).
+func (f Failover) MarshalJSON() ([]byte, error) {
+	type plain Failover
+	f.Profiles = nonNil(f.Profiles)
+	return json.Marshal(plain(f))
+}

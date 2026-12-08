@@ -1,5 +1,6 @@
 // The page's state: what the daemon last said, refreshed by its events (never
 // polled), and the user's actions. Every action is one API request.
+import * as normalize from "./normalize";
 import { useEffect, useState } from "preact/hooks";
 import { type Bridge, toApiError } from "./bridge";
 import { errorText, getLang, pickLang, setLang, t } from "./i18n";
@@ -137,6 +138,9 @@ export class Store {
   }
 
   private set(patch: Partial<Snapshot>): void {
+    // Lists the daemon may send as null become arrays here, once, for every screen.
+    if (patch.settings) patch = { ...patch, settings: normalize.settings(patch.settings) };
+    if (patch.protection) patch = { ...patch, protection: normalize.protectionView(patch.protection) };
     this.snap = { ...this.snap, ...patch };
     for (const fn of this.subs) fn();
   }
@@ -393,7 +397,8 @@ export class Store {
    */
   async saveProtection(change: (cur: ProtectionConfig) => ProtectionConfig): Promise<Failure | undefined> {
     const r = await this.once("protection:save", async () => {
-      const cur = (await this.bridge.get<Settings>("settings")).protection ?? EMPTY_PROTECTION;
+      const got = (await this.bridge.get<Settings>("settings")).protection;
+      const cur = got ? normalize.protectionConfig(got) : EMPTY_PROTECTION;
       const view = await this.bridge.send<ProtectionView>("PUT", "protection", change(cur));
       this.set({ protection: view });
       await this.refreshSettings();
@@ -433,7 +438,7 @@ export class Store {
   /** One settings change: the current settings are read, the change applied, and the whole object written back in one PUT. */
   async saveSettings(change: (cur: Settings) => Settings): Promise<void> {
     await this.run(async () => {
-      const cur = await this.bridge.get<Settings>("settings");
+      const cur = normalize.settings(await this.bridge.get<Settings>("settings"));
       const saved = await this.bridge.send<Settings>("PUT", "settings", change(cur));
       this.set({ settings: saved });
       this.applyPrefs(saved);
