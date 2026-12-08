@@ -76,9 +76,9 @@ const (
 	LogFile       = "zatvord.log"       // in Dirs.Logs: the daemon log (zatvord writes it, the diagnostics read it)
 )
 
-// ErrLiveRefused: live mode needs Windows and env ZATVOR_ALLOW_LIVE=1
-// (ADR 0004); nothing was started.
-var ErrLiveRefused = errors.New("daemon: live mode refused (it needs Windows and ZATVOR_ALLOW_LIVE=1)")
+// ErrLiveRefused: live mode needs Windows and an MSI build or env
+// ZATVOR_ALLOW_LIVE=1 (ADR 0004); nothing was started.
+var ErrLiveRefused = errors.New("daemon: live mode refused (it needs Windows and an MSI build or ZATVOR_ALLOW_LIVE=1)")
 
 const (
 	forwardWait     = 5 * time.Second  // a second start retries Forward this long
@@ -91,6 +91,9 @@ const (
 type Options struct {
 	Dirs       appdir.Dirs
 	Mode       safemode.Mode
+	// LiveBuild: the binary was linked as an MSI build (safemode.LiveBuild).
+	// On Windows it passes the live gate without ZATVOR_ALLOW_LIVE=1.
+	LiveBuild bool
 	XrayPath   string // the Xray binary
 	BundledGeo string // the bundled geo directory (tools/geofetch output)
 	Version    string
@@ -157,11 +160,15 @@ func (o *Options) defaults() {
 	}
 }
 
-func liveGate(o Options) error {
+func liveGate(o Options) error { return liveGateOn(o, liveSupported) }
+
+// liveGateOn: live needs Windows and either an MSI build or
+// ZATVOR_ALLOW_LIVE=1 (CI and dev builds).
+func liveGateOn(o Options, supported bool) error {
 	if o.Mode != safemode.Live {
 		return nil
 	}
-	if !liveSupported || o.Env("ZATVOR_ALLOW_LIVE") != "1" {
+	if !supported || (!o.LiveBuild && o.Env("ZATVOR_ALLOW_LIVE") != "1") {
 		return ErrLiveRefused
 	}
 	return nil

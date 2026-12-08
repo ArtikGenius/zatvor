@@ -1485,3 +1485,45 @@ func TestLatencyResults(t *testing.T) {
 		t.Fatalf("failed latency = %d %s (%v)", st, body, err)
 	}
 }
+
+func TestLiveGateLiveBuild(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	o := Options{Mode: safemode.Live, LiveBuild: true, Env: noEnv}
+	if err := liveGateOn(o, true); err != nil {
+		t.Fatalf("MSI build on Windows without the variable = %v, want nil", err)
+	}
+	if err := liveGateOn(o, false); !errors.Is(err, ErrLiveRefused) {
+		t.Fatalf("MSI build off Windows = %v, want ErrLiveRefused", err)
+	}
+	if err := liveGate(o); (err == nil) != liveSupported {
+		t.Fatalf("liveGate on this OS = %v with liveSupported=%v", err, liveSupported)
+	}
+}
+
+func TestLiveGateEnvStillWorks(t *testing.T) {
+	env := func(k string) string {
+		if k == "ZATVOR_ALLOW_LIVE" {
+			return "1"
+		}
+		return ""
+	}
+	o := Options{Mode: safemode.Live, Env: env}
+	if err := liveGateOn(o, true); err != nil {
+		t.Fatalf("ZATVOR_ALLOW_LIVE=1 on Windows = %v, want nil", err)
+	}
+	if err := liveGateOn(o, false); !errors.Is(err, ErrLiveRefused) {
+		t.Fatalf("ZATVOR_ALLOW_LIVE=1 off Windows = %v, want ErrLiveRefused", err)
+	}
+}
+
+func TestLiveGatePortableRefuses(t *testing.T) {
+	o := Options{Mode: safemode.Live, Env: func(string) string { return "" }}
+	if err := liveGateOn(o, true); !errors.Is(err, ErrLiveRefused) {
+		t.Fatalf("no MSI build, no variable = %v, want ErrLiveRefused", err)
+	}
+	// safe mode never needs the gate
+	o.Mode = safemode.Safe
+	if err := liveGateOn(o, false); err != nil {
+		t.Fatalf("safe mode = %v, want nil", err)
+	}
+}

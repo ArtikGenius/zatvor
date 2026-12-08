@@ -81,8 +81,12 @@ function New-Payload([string]$Name, [string]$BuildDefault) {
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'geo') | Out-Null
     $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
     $ld = "-s -w -X github.com/ArtikGenius/zatvor/internal/safemode.buildDefault=$BuildDefault -X main.version=$Version"
+    # Only the MSI (live) payload is a live build: it passes the daemon's liveGate without ZATVOR_ALLOW_LIVE.
+    if ($BuildDefault -eq 'live') { $ld += ' -X github.com/ArtikGenius/zatvor/internal/safemode.liveBuild=1' }
+    $ldCli = '-s -w'
+    if ($BuildDefault -eq 'live') { $ldCli += ' -X github.com/ArtikGenius/zatvor/internal/safemode.liveBuild=1' }
     Invoke-Native "go build zatvord ($BuildDefault)" { go build -trimpath -ldflags $ld -o (Join-Path $dir 'zatvord.exe') ./cmd/zatvord }
-    Invoke-Native 'go build zatvor' { go build -trimpath -ldflags '-s -w' -o (Join-Path $dir 'zatvor.exe') ./cmd/zatvor }
+    Invoke-Native 'go build zatvor' { go build -trimpath -ldflags $ldCli -o (Join-Path $dir 'zatvor.exe') ./cmd/zatvor }
     Copy-Item -LiteralPath $uiExe -Destination (Join-Path $dir 'zatvor-ui.exe')
     Copy-Item -LiteralPath $xray -Destination (Join-Path $dir 'xray.exe')
     Copy-Item -LiteralPath 'third_party/xray/pin.json' -Destination (Join-Path $dir 'xray-pin.json')

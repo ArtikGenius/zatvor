@@ -186,3 +186,9 @@ func TestFatalSources(t *testing.T) {
 		t.Fatal("non-fatal sources reported fatal")
 	}
 }
+
+func TestLiveBuildDefaultsFalse(t *testing.T) {
+	if LiveBuild() {
+		t.Fatal("LiveBuild() is true without the link-time flag")
+	}
+}

@@ -118,6 +118,7 @@ func run(args []string, env func(string) string, stdin io.Reader, stdout, stderr
 	opts := daemon.Options{
 		Dirs:       dirs,
 		Mode:       mode,
+		LiveBuild:  safemode.LiveBuild(),
 		XrayPath:   filepath.Join(exeDir, xray),
 		BundledGeo: filepath.Join(exeDir, "geo"),
 		Version:    version,

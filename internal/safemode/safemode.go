@@ -20,6 +20,17 @@ import (
 // Values: "safe", "live", "safe-only". Anything else is refused.
 var buildDefault = "safe"
 
+// liveBuild is set at link time by the MSI build only:
+// -ldflags "-X github.com/ArtikGenius/zatvor/internal/safemode.liveBuild=1"
+// Any other value, including unset, means a dev or portable build.
+var liveBuild = ""
+
+// LiveBuild reports whether this binary was linked as an MSI (live) build.
+// The daemon's live gate accepts it in place of ZATVOR_ALLOW_LIVE=1 on
+// Windows (ADR 0004; Stage 3a D8). Dev builds and the portable safe-only
+// build never have it.
+func LiveBuild() bool { return liveBuild == "1" }
+
 // Mode is safe or live.
 type Mode int
 

@@ -50,11 +50,11 @@ if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') {
 # is a CI runner, so live may be allowed. The MSI build is live by itself.
 $env:ZATVOR_ALLOW_LIVE = '1'
 # The MSI's uninstall action runs in the Windows Installer service, which does
-# not see this process's environment, and the live build is still gated by
-# ZATVOR_ALLOW_LIVE (daemon liveGate; the fix is deferred to before the first
-# public release, docs/STATUS.md). So, on this disposable runner only, the
+# not see this process's environment, and the system tests of the dev builds
+# still need ZATVOR_ALLOW_LIVE. So, on this disposable runner only, the
 # variable is also set machine-wide here and removed again in the finally
-# block. Nothing shipped (MSI, build.ps1, the binaries) sets it.
+# block (scenario C removes it to prove the MSI build needs none). Nothing
+# shipped (MSI, build.ps1, the binaries) sets it.
 function Set-RunnerLiveGate([bool]$On) {
     if ($env:CI -ne 'true' -or $env:GITHUB_ACTIONS -ne 'true') { throw 'machine-level gate only on CI runners' }
     [Environment]::SetEnvironmentVariable('ZATVOR_ALLOW_LIVE', $(if ($On) { '1' } else { $null }), 'Machine')
@@ -276,20 +276,25 @@ try {
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "B: system proxy equals the one before install ($(Format-Snapshot $after))"
 
-    # ---- scenario C: a real machine has no ZATVOR_ALLOW_LIVE (STATUS "Release blocker") ----
-    # The live daemon refuses live there, so "zatvord --revert-only --live" exits 4 and the
-    # cleanup must fall back to the safe journal and still let the uninstall through. The
-    # variable is removed machine-level (CI runner only, restored below and in finally) and
-    # from this process, whose environment an immediate action may inherit.
+    # ---- scenario C: a real machine has no ZATVOR_ALLOW_LIVE ----
+    # The MSI build is a live build by itself (safemode.LiveBuild, linked by build.ps1), so
+    # "zatvord --revert-only --live" must succeed without the variable and the uninstall must
+    # take the live journal path, not the safe fallback. The variable is removed machine-level
+    # (CI runner only, restored below and in finally) and from this process.
     Check ((Install-Msi $Msi 'install-c') -eq 0) 'C: fresh install of the release MSI'
     Remove-Item -LiteralPath (Join-Path $UserData 'run\api.json') -Force -ErrorAction SilentlyContinue
     try {
         Set-RunnerLiveGate $false
         Remove-Item Env:ZATVOR_ALLOW_LIVE -ErrorAction SilentlyContinue
+        $installed = Join-Path $InstallDir 'zatvord.exe'
+        if (Test-Path -LiteralPath $installed) {
+            & $installed --revert-only --live *> $null
+            Check ($LASTEXITCODE -eq 0) "C: zatvord --revert-only --live succeeds without ZATVOR_ALLOW_LIVE (exit $LASTEXITCODE)"
+        }
         Check ((Uninstall-Zatvor 'uninstall-c') -eq 0) 'C: uninstall succeeds without ZATVOR_ALLOW_LIVE on the machine'
         Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-c.txt') -ErrorAction SilentlyContinue
         $cleanup = Get-Content -LiteralPath (Join-Path $LogDir 'uninstall-cleanup-c.txt') -ErrorAction SilentlyContinue | Out-String
-        Check ($cleanup -match 'reverting the safe journal only') 'C: the cleanup took the safe fallback'
+        Check ($cleanup -notmatch 'reverting the safe journal only') 'C: the cleanup reverted the live journal (no safe fallback)'
     } finally {
         $env:ZATVOR_ALLOW_LIVE = '1'
         Set-RunnerLiveGate $true
