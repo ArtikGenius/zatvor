@@ -32,12 +32,6 @@ import (
 // MaxOwners is the most owners the helper keeps state for.
 const MaxOwners = 64
 
-// BootTolerance is how far the stored boot time may differ from this
-// boot's and still be the same boot. The boot time is "now - uptime"
-// rounded to the minute, so it can flip by a minute near a rounding edge or
-// move with a clock correction.
-const BootTolerance = 2 * time.Minute
-
 // Connection limits. A connection counts as unverified from its accept
 // until Verify answered; until then it costs the helper a goroutine and a
 // blocked read, so few may exist, and the first frame must arrive soon.
@@ -75,9 +69,12 @@ type ProcOps interface {
 	Owned(c Client, pid int) error
 }
 
-// Clock tells the boot time of this OS boot.
+// Clock identifies this OS boot. BootID is the same string for the whole
+// boot and differs after a reboot (on Windows: a random id kept in a
+// volatile registry key). An error means "unknown": the stored state is
+// then kept, which keeps blocks rather than lifting them.
 type Clock interface {
-	BootTime() time.Time
+	BootID() (string, error)
 }
 
 // Deps are the server's system parts.
@@ -134,14 +131,15 @@ func New(d Deps) *Server {
 	return &Server{deps: d, state: State{Owners: map[string]OwnerState{}}, wfpOK: true}
 }
 
-// Start loads state.json, empties it if it is from another boot, drops
+// Start loads state.json, empties it if it is from another boot (see
+// Clock), drops
 // owners whose logon session is gone or whose blocks no longer validate,
 // saves it and applies the union. An Apply error is returned and shows as
 // wfp "error" in status; the state is kept, so a later blocks.set retries.
 func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	boot := s.deps.Clock.BootTime().Unix()
+	boot, berr := s.deps.Clock.BootID()
 	st, err := s.deps.State.Load()
 	if err != nil {
 		s.deps.Logf("helper: state unreadable, starting empty: %v", err)
@@ -150,13 +148,16 @@ func (s *Server) Start() error {
 	if st.Owners == nil {
 		st.Owners = map[string]OwnerState{}
 	}
-	if d := st.Boot - boot; d > int64(BootTolerance/time.Second) || -d > int64(BootTolerance/time.Second) {
+	switch {
+	case berr != nil || boot == "":
+		s.deps.Logf("helper: this boot is unknown (%v); keeping the stored state", berr)
+	case st.Boot != boot:
 		if len(st.Owners) > 0 {
 			s.deps.Logf("helper: state is from another boot, dropping %d owners", len(st.Owners))
 		}
 		st.Owners = map[string]OwnerState{}
+		st.Boot = boot
 	}
-	st.Boot = boot
 	live := s.deps.Sessions()
 	for owner, o := range st.Owners {
 		switch {

@@ -23,6 +23,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 
 	"github.com/ArtikGenius/zatvor/internal/helper/pipe"
 	"github.com/ArtikGenius/zatvor/internal/helper/proto"
@@ -507,4 +508,60 @@ func TestDialWithoutAdministrators(t *testing.T) {
 }
 
 // testBoot is the boot identity of the in-process test servers.
-type testBoot = server.BootClock
+type testBoot struct{}
+
+func (testBoot) BootID() (string, error) { return "systemtest", nil }
+
+// TestRegistryBoot: the boot id is stable within a boot, lives in a
+// volatile key (no persistent subkey may be created under it), and is new
+// once the key is gone; DeleteBootKey removes the key and its empty parent.
+func TestRegistryBoot(t *testing.T) {
+	systest.Require(t)
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	parent := `SOFTWARE\Zatvor\HelperTest-` + hex.EncodeToString(b)
+	rb := server.RegistryBoot{Key: parent + `\Volatile`}
+	t.Cleanup(func() { rb.DeleteBootKey() })
+
+	id1, err := rb.BootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(id1) {
+		t.Fatalf("boot id %q", id1)
+	}
+	if id2, err := rb.BootID(); err != nil || id2 != id1 {
+		t.Fatalf("second BootID = %q, %v; want %q", id2, err, id1)
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, rb.Key, registry.CREATE_SUB_KEY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _, err := registry.CreateKey(k, "persistent", registry.ALL_ACCESS)
+	k.Close()
+	if err == nil {
+		child.Close()
+		t.Fatal("a persistent subkey was created: the boot key is not volatile")
+	}
+	const errorChildMustBeVolatile = windows.Errno(1021)
+	if !errors.Is(err, errorChildMustBeVolatile) {
+		t.Fatalf("persistent subkey: %v, want ERROR_CHILD_MUST_BE_VOLATILE", err)
+	}
+
+	if err := rb.DeleteBootKey(); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, parent, registry.QUERY_VALUE); err == nil {
+		k.Close()
+		t.Fatal("the empty parent key is still there")
+	}
+	if err := rb.DeleteBootKey(); err != nil {
+		t.Fatalf("deleting a missing key: %v", err)
+	}
+	id3, err := rb.BootID()
+	if err != nil || id3 == id1 {
+		t.Fatalf("BootID after delete = %q, %v; want a new id", id3, err)
+	}
+}

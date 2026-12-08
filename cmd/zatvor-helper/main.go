@@ -5,8 +5,9 @@
 //
 //	zatvor-helper            run as the service (svc.Run); on stop the
 //	                         blocks stay: they are state, not process
-//	zatvor-helper --cleanup  remove every WFP object of our provider and
-//	                         state.json (the uninstaller runs it)
+//	zatvor-helper --cleanup  remove every WFP object of our provider,
+//	                         state.json and the volatile boot key
+//	                         (the uninstaller runs it)
 //	zatvor-helper --console  run in the foreground, for system tests only:
 //	                         refused unless ZATVOR_HELPER_CONSOLE_TEST=1 and
 //	                         the process is elevated; --pipe, --trust-dir and

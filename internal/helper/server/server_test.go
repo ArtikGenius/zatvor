@@ -29,7 +29,8 @@ type fakes struct {
 	resetErr  error
 	resets    [][]int
 	sessions  map[string]bool
-	boot      time.Time
+	boot      string
+	bootErr   error
 	proc      *fakeProc
 	verified  int
 }
@@ -74,16 +75,19 @@ var (
 	cliA  = Client{Owner: userA.Owner, SID: userA.SID, Session: 1, Full: false}
 )
 
-type bootClock time.Time
+type bootClock struct {
+	id  string
+	err error
+}
 
-func (b bootClock) BootTime() time.Time { return time.Time(b) }
+func (b bootClock) BootID() (string, error) { return b.id, b.err }
 
 func newFakes(t *testing.T) (*fakes, string) {
 	t.Helper()
 	f := &fakes{
 		clients:  map[string]Client{"A": userA, "B": userB, "cliA": cliA},
 		sessions: map[string]bool{"000000000000aaaa": true, "000000000000bbbb": true},
-		boot:     time.Unix(1765000000, 0),
+		boot:     "6f1c0ffee0ddba11",
 		proc:     &fakeProc{owner: map[int]string{100: userA.SID, 200: userB.SID}},
 	}
 	return f, filepath.Join(t.TempDir(), "state.json")
@@ -118,7 +122,7 @@ func (f *fakes) deps(statePath string) Deps {
 		Proc:     f.proc,
 		State:    FileStore{Path: statePath},
 		Sessions: func() map[string]bool { f.mu.Lock(); defer f.mu.Unlock(); return f.sessions },
-		Clock:    bootClock(f.boot),
+		Clock:    bootClock{f.boot, f.bootErr},
 		Version:  "1.2.3",
 	}
 }
@@ -413,7 +417,7 @@ func TestStateWritten(t *testing.T) {
 	wantOK(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
 	st := readState(t, sp)
 	o, ok := st.Owners[userA.Owner]
-	if st.Boot != f.boot.Unix() || !ok || o.SID != userA.SID || o.Session != 1 || len(o.Blocks) != 1 {
+	if st.Boot != f.boot || !ok || o.SID != userA.SID || o.Session != 1 || len(o.Blocks) != 1 {
 		t.Fatalf("state %+v", st)
 	}
 }
@@ -427,7 +431,7 @@ func writeState(t *testing.T, p string, st State) {
 
 func TestStateReplayOnStart(t *testing.T) {
 	f, sp := newFakes(t)
-	writeState(t, sp, State{Boot: f.boot.Unix(), Owners: map[string]OwnerState{
+	writeState(t, sp, State{Boot: f.boot, Owners: map[string]OwnerState{
 		userA.Owner: {SID: userA.SID, Session: 1, Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}},
 		userB.Owner: {SID: userB.SID, Session: 2, Blocks: []rules.GroupBlock{cut("g", `C:\b.exe`)}},
 		// Logon session gone: dropped.
@@ -446,20 +450,26 @@ func TestStateReplayOnStart(t *testing.T) {
 	}
 }
 
-func TestStateReplayWithinBootTolerance(t *testing.T) {
+// TestBootUnknownKeepsState: if this boot cannot be identified, the stored
+// owners are kept (fail-closed) and the stored boot id is not replaced.
+func TestBootUnknownKeepsState(t *testing.T) {
 	f, sp := newFakes(t)
-	writeState(t, sp, State{Boot: f.boot.Unix() - 60, Owners: map[string]OwnerState{
+	writeState(t, sp, State{Boot: "0123456789abcdef", Owners: map[string]OwnerState{
 		userA.Owner: {SID: userA.SID, Session: 1, Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}},
 	}})
+	f.boot, f.bootErr = "", errors.New("registry: access denied")
 	start(t, f, sp)
 	if p := rulePaths(f.lastApplied(t)); !p[`C:\a.exe`] {
-		t.Fatalf("a one-minute rounding difference dropped the state: %v", p)
+		t.Fatalf("state dropped although the boot is unknown: %v", p)
+	}
+	if st := readState(t, sp); st.Boot != "0123456789abcdef" {
+		t.Fatalf("stored boot replaced with %q", st.Boot)
 	}
 }
 
 func TestStateDroppedOnNewBoot(t *testing.T) {
 	f, sp := newFakes(t)
-	writeState(t, sp, State{Boot: f.boot.Add(-time.Hour).Unix(), Owners: map[string]OwnerState{
+	writeState(t, sp, State{Boot: "previous-boot-id", Owners: map[string]OwnerState{
 		userA.Owner: {SID: userA.SID, Session: 1, Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}},
 	}})
 	start(t, f, sp)
@@ -467,7 +477,7 @@ func TestStateDroppedOnNewBoot(t *testing.T) {
 		t.Fatalf("applied %d rules from a previous boot", len(got))
 	}
 	st := readState(t, sp)
-	if st.Boot != f.boot.Unix() || len(st.Owners) != 0 {
+	if st.Boot != f.boot || len(st.Owners) != 0 {
 		t.Fatalf("state %+v", st)
 	}
 }

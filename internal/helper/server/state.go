@@ -15,10 +15,10 @@ import (
 // MaxStateFile is the largest state.json the helper reads.
 const MaxStateFile = 64 << 20
 
-// State is state.json: the boot it belongs to (unix seconds) and each
+// State is state.json: the boot it belongs to (Clock.BootID) and each
 // owner's desired blocks.
 type State struct {
-	Boot   int64                 `json:"boot"`
+	Boot   string                `json:"boot"`
 	Owners map[string]OwnerState `json:"owners"`
 }
 

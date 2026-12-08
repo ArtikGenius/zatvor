@@ -107,7 +107,7 @@ func startHelper(c config, extraLog io.Writer) (*helper, error) {
 		Proc:     server.WinProcOps{},
 		State:    server.FileStore{Path: filepath.Join(c.stateDir(), stateFile)},
 		Sessions: server.LogonSessions,
-		Clock:    server.BootClock{},
+		Clock:    server.RegistryBoot{},
 		Version:  version,
 		Logf:     logf,
 	})
@@ -331,7 +331,8 @@ func runConsole(o options, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runCleanup removes every WFP object of our provider and state.json.
+// runCleanup removes every WFP object of our provider, state.json and the
+// volatile boot key.
 func runCleanup(stdout, stderr io.Writer) int {
 	c, err := defaultConfig()
 	if err != nil {
@@ -348,6 +349,10 @@ func runCleanup(stdout, stderr io.Writer) int {
 	}
 	if err := os.Remove(filepath.Join(c.stateDir(), stateFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(stderr, "zatvor-helper: removing state: %v\n", err)
+		return 1
+	}
+	if err := (server.RegistryBoot{}).DeleteBootKey(); err != nil {
+		fmt.Fprintf(stderr, "zatvor-helper: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, "zatvor-helper: cleanup done")
