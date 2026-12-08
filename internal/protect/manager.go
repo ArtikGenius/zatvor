@@ -142,7 +142,10 @@ type group struct {
 	failNoted bool
 	ev        evidence
 	dns       rules.Verdict // D5 analysis of its services; "" when not analysed
-	verdict   rules.Verdict // the last verdict fed
+	// split: the last verdict let an IP service that saw a non-allowed
+	// address pass, the protected services' own traces being ok (ipVerdict).
+	split   bool
+	verdict rules.Verdict // the last verdict fed
 	// verdictGen is the generation of verdict.
 	verdictGen uint64
 	// scopedAt is when a round for a request of its own last started;
@@ -1623,6 +1626,7 @@ func (m *Manager) onResult(now time.Time, res roundResult) {
 // allow decision is rules.Evaluate's alone (T6-1). ok is false while
 // evidence is missing.
 func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (v rules.Verdict, why string, ok bool) {
+	g.split = false
 	base := m.observation()
 	v = rules.OK
 	for _, p := range paths {
@@ -1632,11 +1636,11 @@ func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (v rule
 		}
 		o := base
 		o.Family, o.Answers = 4, pair.v4.Answers
-		v = worse(v, rules.Evaluate(g.cfg.Rule, o))
+		v = worse(v, m.ipVerdict(g, p, traces, o))
 		switch v6 := pair.ipv6(); {
 		case len(v6.Answers) > 0:
 			o.Family, o.Answers = 6, v6.Answers
-			v = worse(v, rules.Evaluate(g.cfg.Rule, o))
+			v = worse(v, m.ipVerdict(g, p, traces, o))
 		case v6.Status == probe.StatusNone:
 			// No IPv6 egress (T9-2, T9-5): nothing leaves by IPv6.
 		default:
@@ -1674,6 +1678,75 @@ func (m *Manager) verdict(g *group, paths []PathSpec, traces []traceKey) (v rule
 		return rules.Bad, fsm.ReasonDNSConfig, true
 	}
 	return v, "", true
+}
+
+// ipVerdict is the verdict of one path's IP answers of one family. In the
+// protection-only mode another client's routing may send one IP service
+// around the VPN (seen: api.ipify.org direct, the other two through the
+// VPN). That service then reports the home address while the protected
+// services themselves see the allowed exit. Such a split is not the apps'
+// leak: when the allowed answers alone are ok (two agree) and every route
+// trace of the group on this path is ok, the answers outside the rule are
+// a warning (the IPv4 row names the service), not bad. A VPN that drops
+// shows on every service at once and stays bad; so does a protected
+// service that sees the wrong address (its trace is bad).
+func (m *Manager) ipVerdict(g *group, p PathSpec, traces []traceKey, o rules.Observation) rules.Verdict {
+	v := rules.Evaluate(g.cfg.Rule, o)
+	if v != rules.Bad || m.p.Mode != settings.ModeProtectionOnly || !m.tracesOK(g, p, traces) {
+		return v
+	}
+	var allowed []rules.Answer
+	for _, a := range o.Answers {
+		one := o
+		one.Answers, one.Single = []rules.Answer{a}, true
+		if rules.Evaluate(g.cfg.Rule, one) == rules.OK {
+			allowed = append(allowed, a)
+		}
+	}
+	if len(allowed) == len(o.Answers) {
+		return v
+	}
+	ok := o
+	ok.Answers = allowed
+	if rules.Evaluate(g.cfg.Rule, ok) != rules.OK {
+		return v
+	}
+	g.split = true
+	return rules.OK
+}
+
+// tracesOK: g has at least one route trace on path p, and every one of
+// them answered with an address the rule allows.
+func (m *Manager) tracesOK(g *group, p PathSpec, traces []traceKey) bool {
+	base := m.observation()
+	n := 0
+	for _, k := range traces {
+		if k.path != p {
+			continue
+		}
+		t, ok := g.ev.traces[k]
+		if !ok || t.Status != probe.StatusOK || !t.IP.IsValid() {
+			return false
+		}
+		o := base
+		o.Family, o.Single = 4, true
+		if !t.IP.Unmap().Is4() {
+			o.Family = 6
+		}
+		ip, loc := t.IP.Unmap(), t.Loc
+		o.Answers = []rules.Answer{{Service: k.host, Addr: t.IP}}
+		o.Country = func(a netip.Addr) string {
+			if a == ip {
+				return loc
+			}
+			return m.d.Probe.Country(a)
+		}
+		if rules.Evaluate(g.cfg.Rule, o) != rules.OK {
+			return false
+		}
+		n++
+	}
+	return n > 0
 }
 
 // observation is the tunnel part of every observation.
@@ -2046,6 +2119,9 @@ func (m *Manager) view() View {
 	}
 	if m.trusted && m.p.Mode == settings.ModeTunnel {
 		v.Warnings = append(v.Warnings, warningTrustedProxyMode)
+	}
+	if slices.ContainsFunc(m.groups, func(g *group) bool { return g.split && g.running }) {
+		v.Warnings = append(v.Warnings, warningIPSplit)
 	}
 	if exit := m.exitCountry(); exit != "" && v.Checks.DNS.Country != "" && !strings.EqualFold(exit, v.Checks.DNS.Country) {
 		v.Warnings = append(v.Warnings, warningDNSResolver)

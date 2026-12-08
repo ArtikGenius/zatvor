@@ -26,7 +26,10 @@ const (
 const (
 	warningTrustedProxyMode = "trusted_proxy_mode" // a trusted network while our proxy mode is on (K22)
 	warningDNSResolver      = "dns_resolver"       // whoami: the resolver is not in the exit country (D5: warning only)
-	warningGiveUp           = "giveup"             // the supervisor gave up and left apps frozen
+	// ip_split: an IP service saw a non-allowed address while the
+	// protected services saw the allowed exit (protection-only; ipVerdict).
+	warningIPSplit = "ip_split"
+	warningGiveUp  = "giveup" // the supervisor gave up and left apps frozen
 	// adopt_pending: the process table could not be read at start; what
 	// the previous run froze stays frozen, untouched, until it can be.
 	warningAdoptPending = "adopt_pending"

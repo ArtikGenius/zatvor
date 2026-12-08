@@ -180,6 +180,7 @@
   "protect.reason.restart.hint": "After a restart the address is checked again.",
   "protect.warning.trusted_proxy_mode": "The network is trusted, but the Zatvor system proxy is on",
   "protect.warning.dns_resolver": "The DNS server is not in the exit country",
+  "protect.warning.ip_split": "One address-check service goes around the VPN. Claude and ChatGPT themselves see an allowed country. Details in Checks.",
   "protect.warning.giveup": "The previous run quit and left apps paused",
   "protect.warning.adopt_pending": "The process list could not be read: what the previous run paused stays paused",
   "protect.warning.own_unknown": "Zatvor's own window folder is unknown: a user rule could match its window",

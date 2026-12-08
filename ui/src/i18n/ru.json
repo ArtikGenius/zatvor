@@ -180,6 +180,7 @@
   "protect.reason.restart.hint": "После перезапуска адрес проверяется заново.",
   "protect.warning.trusted_proxy_mode": "Сеть доверенная, но системный прокси Zatvor включён",
   "protect.warning.dns_resolver": "DNS-сервер находится не в стране выхода",
+  "protect.warning.ip_split": "Один сервис проверки адреса идёт мимо VPN. Сами Claude и ChatGPT видят разрешённую страну. Подробнее в «Проверке».",
   "protect.warning.giveup": "Прошлый запуск закрылся, оставив программы на паузе",
   "protect.warning.adopt_pending": "Список процессов не прочитан: что остановил прошлый запуск, остаётся на паузе",
   "protect.warning.own_unknown": "Папка окна Zatvor неизвестна: правило пользователя могло бы задеть его окно",
