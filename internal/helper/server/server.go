@@ -184,28 +184,45 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// SessionLogoff drops the owners of a Windows session that logged off.
-func (s *Server) SessionLogoff(session uint32) error {
+// PruneLogons drops the owners whose logon session is gone. The service
+// calls it on every logoff notification and again a little later; it never
+// trusts the notification's session id (the notification may be stale by
+// the time it is read, and a wrong id would lift another user's cuts).
+func (s *Server) PruneLogons() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.state.clone()
-	for owner, o := range next.Owners {
-		if o.Session == session {
+	next, dropped := pruneDead(s.state, s.deps.Sessions())
+	if dropped == 0 {
+		return nil
+	}
+	s.deps.Logf("helper: dropping %d owners whose logon session is gone", dropped)
+	return s.commit(next)
+}
+
+// pruneDead returns a copy of st without the owners whose logon is not in
+// live; a nil live (unknown) keeps everyone.
+func pruneDead(st State, live map[string]bool) (State, int) {
+	next := st.clone()
+	if live == nil {
+		return next, 0
+	}
+	for owner := range next.Owners {
+		if !live[logonOf(owner)] {
 			delete(next.Owners, owner)
 		}
 	}
-	if len(next.Owners) == len(s.state.Owners) {
-		return nil
-	}
-	s.deps.Logf("helper: session %d logged off, dropping %d owners", session, len(s.state.Owners)-len(next.Owners))
-	return s.commit(next)
+	return next, len(st.Owners) - len(next.Owners)
 }
 
 // commit applies next and then saves it. On an Apply error nothing changes
 // (the state file and s.state stay as they were). If saving fails after a
 // good Apply, the old rules are applied again so the system and the file
 // agree. s.mu must be held.
+//
+// Owners whose logon session is gone are dropped from next first, so a
+// missed or misread logoff never keeps a dead logon's blocks.
 func (s *Server) commit(next State) error {
+	next, _ = pruneDead(next, s.deps.Sessions())
 	if err := s.deps.Apply(union(next)); err != nil {
 		s.wfpOK = false
 		return fmt.Errorf("apply: %w", err)
@@ -442,21 +459,17 @@ func (s *Server) status(c Client) proto.StatusResult {
 func (s *Server) setBlocks(c Client, bs []rules.GroupBlock) *proto.Error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.state.clone()
+	live := s.deps.Sessions()
+	if live != nil && !live[logonOf(c.Owner)] {
+		// A request racing its own logoff must not re-add a dead owner.
+		return errorf(proto.Forbidden, "blocks.set: the caller's logon session has ended")
+	}
+	next, _ := pruneDead(s.state, live)
 	if len(bs) == 0 {
 		delete(next.Owners, c.Owner)
 	} else {
 		if _, ok := next.Owners[c.Owner]; !ok && len(next.Owners) >= MaxOwners {
-			if live := s.deps.Sessions(); live != nil {
-				for owner := range next.Owners {
-					if !live[logonOf(owner)] {
-						delete(next.Owners, owner)
-					}
-				}
-			}
-			if len(next.Owners) >= MaxOwners {
-				return errorf(proto.Internal, "blocks.set: the helper holds state for too many logons")
-			}
+			return errorf(proto.Internal, "blocks.set: the helper holds state for too many logons")
 		}
 		next.Owners[c.Owner] = OwnerState{SID: c.SID, Session: c.Session, Blocks: bs}
 	}

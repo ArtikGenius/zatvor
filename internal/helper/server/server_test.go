@@ -483,28 +483,103 @@ func TestStateCorruptStartsEmpty(t *testing.T) {
 	}
 }
 
-func TestLogoffDropsOwner(t *testing.T) {
-	f, sp := newFakes(t)
-	s := start(t, f, sp)
-	a, b := dial(t, s, "A"), dial(t, s, "B")
+func (f *fakes) endLogon(logon string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next := map[string]bool{}
+	for k, v := range f.sessions {
+		if k != logon {
+			next[k] = v
+		}
+	}
+	f.sessions = next
+}
+
+func setAB(t *testing.T, s *Server) (a, b *client) {
+	t.Helper()
+	a, b = dial(t, s, "A"), dial(t, s, "B")
 	a.hello()
 	b.hello()
 	wantOK(t, a.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
 	wantOK(t, b.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\b.exe`)}}))
-	if err := s.SessionLogoff(1); err != nil {
+	return a, b
+}
+
+// TestLogoffDropsOwner: a logoff prunes owners whose logon session is gone,
+// whatever session id the notification named.
+func TestLogoffDropsOwner(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	setAB(t, s)
+	f.endLogon(logonOf(userA.Owner))
+	if err := s.PruneLogons(); err != nil {
 		t.Fatal(err)
 	}
 	if p := rulePaths(f.lastApplied(t)); p[`C:\a.exe`] || !p[`C:\b.exe`] {
-		t.Fatalf("after logoff of session 1: %v", p)
+		t.Fatalf("after A's logoff: %v", p)
 	}
 	st := readState(t, sp)
 	if _, ok := st.Owners[userA.Owner]; ok || len(st.Owners) != 1 {
 		t.Fatalf("state %+v", st)
 	}
-	// A logoff of a session with no owners changes nothing.
+}
+
+// TestLogoffKeepsLiveOwners: a logoff notification (with any id, even a
+// bogus one) drops nothing whose logon is still live, and an unknown list
+// of logons drops nothing.
+func TestLogoffKeepsLiveOwners(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	setAB(t, s)
 	n := f.applyCount()
-	if err := s.SessionLogoff(9); err != nil || f.applyCount() != n {
-		t.Fatalf("logoff of an unknown session: err %v, applies %d -> %d", err, n, f.applyCount())
+	if err := s.PruneLogons(); err != nil || f.applyCount() != n {
+		t.Fatalf("prune with every logon live: err %v, applies %d -> %d", err, n, f.applyCount())
+	}
+	f.mu.Lock()
+	f.sessions = nil
+	f.mu.Unlock()
+	if err := s.PruneLogons(); err != nil || f.applyCount() != n {
+		t.Fatalf("prune with unknown logons: err %v, applies %d -> %d", err, n, f.applyCount())
+	}
+	if st := readState(t, sp); len(st.Owners) != 2 {
+		t.Fatalf("state %+v", st)
+	}
+}
+
+// TestSetAfterLogoffRefused: blocks.set from a client whose logon is gone
+// (a request racing the logoff) is refused and adds nothing.
+func TestSetAfterLogoffRefused(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	a := dial(t, s, "A")
+	a.hello()
+	f.endLogon(logonOf(userA.Owner))
+	n := f.applyCount()
+	wantCode(t, a.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}), proto.Forbidden)
+	if f.applyCount() != n {
+		t.Fatal("Apply called for a dead logon")
+	}
+	if st := readState(t, sp); len(st.Owners) != 0 {
+		t.Fatalf("state %+v", st)
+	}
+}
+
+// TestCommitDropsDeadOwners: any change also drops owners whose logon is
+// gone, so a missed logoff notification does not keep their blocks.
+func TestCommitDropsDeadOwners(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	_, b := setAB(t, s)
+	f.endLogon(logonOf(userA.Owner))
+	wantOK(t, b.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\b2.exe`)}}))
+	if p := rulePaths(f.lastApplied(t)); p[`C:\a.exe`] || !p[`C:\b2.exe`] {
+		t.Fatalf("after B's set: %v", p)
+	}
+	if st := readState(t, sp); len(st.Owners) != 1 {
+		t.Fatalf("state %+v", st)
+	}
+	if st := status(t, b); st.Owners != 1 {
+		t.Fatalf("status owners %d", st.Owners)
 	}
 }
 
@@ -747,5 +822,23 @@ func TestFirstMessageLimit(t *testing.T) {
 	expectClosed(t, c, 3*time.Second)
 	if f.verifiedCount() != 0 {
 		t.Fatal("Verify called for an oversize first message")
+	}
+}
+
+// With the logon list unknown, a failed Apply still leaves the state as it
+// was (the next state is always a copy).
+func TestApplyFailureKeepsOldStateUnknownLogons(t *testing.T) {
+	f, sp := newFakes(t)
+	f.sessions = nil
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	wantOK(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`)}}))
+	f.mu.Lock()
+	f.applyErr = errors.New("boom")
+	f.mu.Unlock()
+	wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: nil}), proto.Internal)
+	if st := status(t, c); len(st.Blocks) != 1 {
+		t.Fatalf("in-memory state changed by a failed apply: %+v", st)
 	}
 }

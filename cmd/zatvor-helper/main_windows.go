@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -68,10 +67,12 @@ func (c config) stateDir() string { return c.dirs[len(c.dirs)-1].path }
 
 // helper is a running helper: server plus listener.
 type helper struct {
-	srv  *server.Server
-	ln   *pipe.Listener
-	logf func(string, ...any)
-	done chan struct{}
+	srv    *server.Server
+	ln     *pipe.Listener
+	logf   func(string, ...any)
+	done   chan struct{} // closed when acceptLoop returns
+	quit   chan struct{} // closed by stop
+	prunes sync.WaitGroup
 }
 
 func newLogger(stateDir string, extra io.Writer) *log.Logger {
@@ -117,7 +118,7 @@ func startHelper(c config, extraLog io.Writer) (*helper, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &helper{srv: srv, ln: ln, logf: logf, done: make(chan struct{})}
+	h := &helper{srv: srv, ln: ln, logf: logf, done: make(chan struct{}), quit: make(chan struct{})}
 	go h.acceptLoop()
 	logf("helper: listening on %s", c.pipe)
 	return h, nil
@@ -141,7 +142,9 @@ func (h *helper) acceptLoop() {
 
 // stop stops accepting. Blocks stay (they are state, not process).
 func (h *helper) stop() {
+	close(h.quit)
 	_ = h.ln.Close()
+	h.prunes.Wait()
 	select {
 	case <-h.done:
 	case <-time.After(5 * time.Second):
@@ -247,7 +250,6 @@ func (*service) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Sta
 		return true, 1
 	}
 	s <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange}
-	var logoffs sync.WaitGroup
 	for req := range r {
 		switch req.Cmd {
 		case svc.Interrogate:
@@ -255,40 +257,40 @@ func (*service) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Sta
 		case svc.Stop, svc.Shutdown:
 			s <- svc.Status{State: svc.StopPending}
 			h.stop()
-			logoffs.Wait()
 			return false, 0
 		case svc.SessionChange:
-			if req.EventType != windows.WTS_SESSION_LOGOFF || req.EventData == 0 {
-				continue
+			// The notification's session id is not used: x/sys reads
+			// EventData after the handler returned, so it may be stale.
+			// Owners whose logon session is gone are pruned instead.
+			if req.EventType == windows.WTS_SESSION_LOGOFF {
+				h.logoff()
 			}
-			id, err := logoffSession(req.EventData)
-			if err != nil {
-				h.logf("helper: logoff notification: %v", err)
-				continue
-			}
-			logoffs.Add(1)
-			go func() {
-				defer logoffs.Done()
-				if err := h.srv.SessionLogoff(id); err != nil {
-					h.logf("helper: logoff of session %d: %v", id, err)
-				}
-			}()
 		}
 	}
 	return false, 0
 }
 
-// logoffSession copies the session id out of a WTSSESSION_NOTIFICATION
-// at once (it is valid only while the control handler runs). It reads
-// through ReadProcessMemory so a bad pointer is an error, not a crash.
-func logoffSession(p uintptr) (uint32, error) {
-	var n windows.WTSSESSION_NOTIFICATION
-	var got uintptr
-	size := unsafe.Sizeof(n)
-	if err := windows.ReadProcessMemory(windows.CurrentProcess(), p, (*byte)(unsafe.Pointer(&n)), size, &got); err != nil || got != size {
-		return 0, fmt.Errorf("reading the notification: %v", err)
-	}
-	return n.SessionID, nil
+// logoffPrunes are the delays after a logoff at which owners whose logon
+// session is gone are pruned: the LSA logon session can outlive the
+// notification while the user's last processes exit.
+var logoffPrunes = []time.Duration{0, 10 * time.Second, time.Minute}
+
+// logoff prunes dead logons now and again later, until the helper stops.
+func (h *helper) logoff() {
+	h.prunes.Add(1)
+	go func() {
+		defer h.prunes.Done()
+		for _, d := range logoffPrunes {
+			select {
+			case <-h.quit:
+				return
+			case <-time.After(d):
+			}
+			if err := h.srv.PruneLogons(); err != nil {
+				h.logf("helper: pruning logons after a logoff: %v", err)
+			}
+		}
+	}()
 }
 
 // tryLog opens the log if the state directory exists, for errors before
