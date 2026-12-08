@@ -156,6 +156,9 @@ type rule struct {
 	args  string // normalised command-line substring
 	both  bool   // exe/path AND args must hold (user rule with both set)
 	isArg bool
+	// not: an exe match under one of these (normalised, may hold "*")
+	// does not count (catalog NotUnder).
+	not []string
 }
 
 func refRules(ref settings.AppRef, cat map[string]catalog.App) []rule {
@@ -165,8 +168,14 @@ func refRules(ref settings.AppRef, cat map[string]catalog.App) []rule {
 		if !ok {
 			return nil
 		}
+		var not []string
+		for _, p := range a.NotUnder {
+			if full, ok := catalog.Expand(p, os.Getenv); ok {
+				not = append(not, normPath(full))
+			}
+		}
 		for _, e := range a.Exe {
-			rs = append(rs, rule{exe: strings.ToLower(e)})
+			rs = append(rs, rule{exe: strings.ToLower(e), not: not})
 		}
 		for _, s := range a.Args {
 			rs = append(rs, rule{args: normArgs(s), isArg: true})
@@ -206,7 +215,7 @@ func (r rule) matches(p ptable.Proc) bool {
 	var idOK bool
 	switch {
 	case r.exe != "":
-		idOK = p.Image != "" && strings.ToLower(baseOf(p.Image)) == r.exe
+		idOK = p.Image != "" && strings.ToLower(baseOf(p.Image)) == r.exe && !r.excluded(normPath(p.Image))
 	case r.path != "":
 		img := normPath(p.Image)
 		idOK = p.Image != "" && (img == r.path || (r.dir != "" && strings.HasPrefix(img, r.dir+`\`)))
@@ -217,6 +226,16 @@ func (r rule) matches(p ptable.Proc) bool {
 		return idOK && argOK
 	}
 	return idOK
+}
+
+// excluded reports whether img lies under one of r.not.
+func (r rule) excluded(img string) bool {
+	for _, n := range r.not {
+		if underGlob(img, n) {
+			return true
+		}
+	}
+	return false
 }
 
 // underGlob: img is the path pattern or lies under it, element by element;

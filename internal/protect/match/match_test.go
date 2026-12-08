@@ -326,3 +326,26 @@ func TestUnderGlob(t *testing.T) {
 		}
 	}
 }
+
+// ChatGPT from the Microsoft Store (package OpenAI.Codex) ships its own
+// codex.exe: that copy is part of ChatGPT, not the terminal Codex, even
+// when the Codex group comes first.
+func TestCatalogBundledCodexBelongsToChatGPT(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", `C:\Users\a\AppData\Local`)
+	t.Setenv("APPDATA", `C:\Users\a\AppData\Roaming`)
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	cat := catalog.Load()
+	pkg := `C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app`
+	procs := []ptable.Proc{
+		pr(30, 1, 1, pkg+`\ChatGPT.exe`, ""),
+		pr(31, 30, 2, pkg+`\resources\codex.exe`, ""),
+		pr(32, 1, 3, `C:\Users\a\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.exe`, ""),
+	}
+	got := Match(procs, []settings.Group{grp("b", settings.AppRef{Catalog: "codex"}), grp("a", settings.AppRef{Catalog: "chatgpt"})}, cat, Own{})
+	if _, all := pids(got["b"]); !eq(all, []int{32}) {
+		t.Fatalf("codex: %v", all)
+	}
+	if _, all := pids(got["a"]); !eq(all, []int{30, 31}) {
+		t.Fatalf("chatgpt: %v", all)
+	}
+}

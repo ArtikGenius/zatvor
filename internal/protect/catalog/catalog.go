@@ -22,7 +22,12 @@ type App struct {
 	// for any part of one path element (a Microsoft Store package folder
 	// such as WindowsApps\Claude_1.2.3.0_x64__<publisher>, whose version
 	// changes with every update).
-	Paths    []string `json:"paths,omitempty"`
+	Paths []string `json:"paths,omitempty"`
+	// NotUnder are directories, like Paths, where an Exe name does not
+	// count: another app ships its own copy there (ChatGPT from the
+	// Microsoft Store carries codex.exe), and that copy is part of that
+	// app's tree, not this app.
+	NotUnder []string `json:"notUnder,omitempty"`
 	Services []string `json:"services,omitempty"`
 	Proxy    string   `json:"proxy"` // "system" or "env"
 }

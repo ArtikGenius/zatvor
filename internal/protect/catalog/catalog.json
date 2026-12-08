@@ -41,7 +41,11 @@
     ],
     "paths": [
       "%LOCALAPPDATA%\\Programs\\ChatGPT",
-      "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\ChatGPT.exe"
+      "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\ChatGPT.exe",
+      "%ProgramFiles%\\WindowsApps\\OpenAI.Codex_*",
+      "%ProgramFiles%\\WindowsApps\\OpenAI.ChatGPT-Desktop_*",
+      "%LOCALAPPDATA%\\Packages\\OpenAI.Codex_*",
+      "%LOCALAPPDATA%\\Packages\\OpenAI.ChatGPT-Desktop_*"
     ],
     "services": [
       "chatgpt.com"
@@ -61,6 +65,10 @@
     ],
     "paths": [
       "%APPDATA%\\npm\\codex.cmd"
+    ],
+    "notUnder": [
+      "%ProgramFiles%\\WindowsApps\\OpenAI.Codex_*",
+      "%ProgramFiles%\\WindowsApps\\OpenAI.ChatGPT-Desktop_*"
     ],
     "services": [
       "api.openai.com",

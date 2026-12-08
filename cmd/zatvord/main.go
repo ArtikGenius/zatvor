@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -301,7 +302,8 @@ func runSupervisor(ctx context.Context, opts daemon.Options, exe string, stdout,
 		cmd.Stdout, cmd.Stderr = stdout, stderr
 		return cmd
 	}
-	logf := func(format string, a ...any) { fmt.Fprintf(opts.Log, "zatvord: "+format+"\n", a...) }
+	// Dated like the daemon's own lines (internal/daemon), in the same log.
+	logf := log.New(opts.Log, "zatvord: ", log.LstdFlags|log.Lmsgprefix).Printf
 	lock := func() (func(), bool) {
 		rel, held, err := instance.Acquire(name)
 		if err != nil || held {
