@@ -40,7 +40,7 @@ async function toApps(page: Page, scenario = "empty") {
   await page.locator("#first-apps").waitFor();
 }
 
-test("firstrun-apps: what is on this computer is preselected; one PUT with one group, only the tunnel", async ({ page }) => {
+test("firstrun-apps: what is on this computer is preselected; one PUT, terminal tools in a group of their own, only the tunnel", async ({ page }) => {
   await toApps(page);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(ru["first.apps.title"]);
   const rows = page.locator(".first-app");
@@ -70,7 +70,12 @@ test("firstrun-apps: what is on this computer is preselected; one PUT with one g
     mode: "tunnel",
     keepFrozen: false,
     closeAfterSec: 60,
-    groups: [{ id: "ai", name: "ИИ-программы", apps: [{ catalog: "claude" }, { catalog: "claude-code" }, { catalog: "codex" }], rule: { tunnelOnly: true, countries: [], cidrs: [] } }],
+    // A leak of a terminal tool (direct unless dev-tools routing is on)
+    // pauses only its own group, never Claude.
+    groups: [
+      { id: "ai", name: "ИИ-программы", apps: [{ catalog: "claude" }], rule: { tunnelOnly: true, countries: [], cidrs: [] } },
+      { id: "ai-terminal", name: "ИИ в терминале", apps: [{ catalog: "claude-code" }, { catalog: "codex" }], rule: { tunnelOnly: true, countries: [], cidrs: [] } },
+    ],
     trusted: [],
     failover: { enabled: false, profiles: [] },
   });
@@ -108,7 +113,9 @@ test("firstrun-apps: in protection-only mode the step asks for a country or an a
   const sent = await puts(page);
   expect(sent).toHaveLength(1);
   expect((sent[0].body as { mode: string; groups: { rule: unknown }[] }).mode).toBe("protection-only");
-  expect((sent[0].body as { groups: { rule: unknown }[] }).groups[0].rule).toEqual({ tunnelOnly: false, countries: ["DE"], cidrs: [] });
+  const groups = (sent[0].body as { groups: { id: string; rule: unknown }[] }).groups;
+  expect(groups.map((g) => g.id)).toEqual(["ai", "ai-terminal"]);
+  for (const g of groups) expect(g.rule).toEqual({ tunnelOnly: false, countries: ["DE"], cidrs: [] });
 });
 
 test("apps-custom: an empty entry is refused, a short command line too; nothing is sent", async ({ page }) => {

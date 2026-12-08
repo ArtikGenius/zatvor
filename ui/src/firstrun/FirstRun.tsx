@@ -1,11 +1,11 @@
 import { useEffect, useState } from "preact/hooks";
 import { countryName } from "../format";
 import { errorText, getLang, t } from "../i18n";
-import { catalogName, countryOptions, parseAddress, pluralForm, shown, TUNNEL_ONLY } from "../protectionEdit";
+import { catalogName, countryOptions, FIRST_RUN_GROUP_IDS, firstRunGroups, parseAddress, pluralForm, shown, TUNNEL_ONLY } from "../protectionEdit";
 import { findConflict, ConflictCard } from "../popup/ConflictCard";
 import { Toggle } from "../popup/Toggle";
 import { store, useSnapshot, type Failure, type Snapshot } from "../store";
-import type { AppRef, CatalogApp, ProfileInfo, ProtectionRule } from "../types";
+import type { CatalogApp, ProfileInfo, ProtectionRule } from "../types";
 import "./firstrun.css";
 
 type Step = "link" | "connect" | "apps" | "done";
@@ -256,11 +256,11 @@ function AppsStep({ snap, onBack, onMore, onSaved }: { snap: Snapshot; onBack: (
       }
     }
     setError(undefined);
-    const apps: AppRef[] = list.filter((a) => picked.has(a.id)).map((a) => ({ catalog: a.id }));
+    const groups = firstRunGroups(list.filter((a) => picked.has(a.id)), rule);
     const f = await store.saveProtection((cur) => ({
       ...cur,
       enabled: true,
-      groups: [...cur.groups.filter((g) => g.id !== "ai"), { id: "ai", name: t("first.apps.group"), apps, rule }],
+      groups: [...cur.groups.filter((g) => !FIRST_RUN_GROUP_IDS.includes(g.id)), ...groups],
     }));
     if (f) setError(f);
     else onSaved();

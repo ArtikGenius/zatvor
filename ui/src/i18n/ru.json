@@ -513,6 +513,7 @@
   "first.apps.only.country": "Программы будут работать, пока адрес выхода в этой стране: {name}.",
   "first.apps.back": "Назад",
   "first.apps.group": "ИИ-программы",
+  "first.apps.group.terminal": "ИИ в терминале",
   "first.apps.protect.one": "Защищать {n} программу",
   "first.apps.protect.few": "Защищать {n} программы",
   "first.apps.protect.many": "Защищать {n} программ",

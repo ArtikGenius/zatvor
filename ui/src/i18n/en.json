@@ -513,6 +513,7 @@
   "first.apps.only.country": "Programs keep working while the exit address is in this country: {name}.",
   "first.apps.back": "Back",
   "first.apps.group": "AI programs",
+  "first.apps.group.terminal": "AI in the terminal",
   "first.apps.protect.one": "Protect {n} program",
   "first.apps.protect.few": "Protect {n} programs",
   "first.apps.protect.many": "Protect {n} programs",

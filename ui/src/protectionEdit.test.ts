@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLang } from "./i18n";
-import { byCategory, consequence, customApp, nextGroupId, parseAddress, pluralForm, shown } from "./protectionEdit";
+import { byCategory, consequence, customApp, FIRST_RUN_GROUP_IDS, firstRunGroups, nextGroupId, parseAddress, pluralForm, shown, TUNNEL_ONLY } from "./protectionEdit";
 import type { CatalogApp, GroupConfig } from "./types";
 
 beforeEach(() => setLang("ru"));
@@ -69,5 +69,29 @@ describe("texts", () => {
   it("group ids and the catalog by category", () => {
     expect(nextGroupId([{ id: "g1" }, { id: "g3" }])).toBe("g2");
     expect(byCategory([app("a", "browsers"), app("b", "ai"), app("c", "x")]).map((c) => c.category)).toEqual(["ai", "browsers", "x"]);
+  });
+});
+
+describe("firstRunGroups", () => {
+  const nl = { tunnelOnly: false, countries: ["NL"], cidrs: [] };
+  it("puts the terminal tools in a group of their own, under the same rule", () => {
+    const sel = [app("claude", "ai"), app("claude-code", "ai", { terminal: true }), app("chatgpt", "ai"), app("codex", "ai", { terminal: true })];
+    expect(firstRunGroups(sel, TUNNEL_ONLY)).toEqual([
+      { id: "ai", name: "ИИ-программы", apps: [{ catalog: "claude" }, { catalog: "chatgpt" }], rule: TUNNEL_ONLY },
+      { id: "ai-terminal", name: "ИИ в терминале", apps: [{ catalog: "claude-code" }, { catalog: "codex" }], rule: TUNNEL_ONLY },
+    ]);
+    setLang("en");
+    expect(firstRunGroups(sel, nl).map((g) => [g.id, g.name, g.rule])).toEqual([
+      ["ai", "AI programs", nl],
+      ["ai-terminal", "AI in the terminal", nl],
+    ]);
+  });
+  it("leaves an empty group out", () => {
+    expect(firstRunGroups([app("claude", "ai")], TUNNEL_ONLY).map((g) => g.id)).toEqual(["ai"]);
+    expect(firstRunGroups([app("codex", "ai", { terminal: true })], TUNNEL_ONLY).map((g) => g.id)).toEqual(["ai-terminal"]);
+    expect(firstRunGroups([], TUNNEL_ONLY)).toEqual([]);
+  });
+  it("names both first-run ids, so a second run replaces them", () => {
+    expect(FIRST_RUN_GROUP_IDS).toEqual(["ai", "ai-terminal"]);
   });
 });

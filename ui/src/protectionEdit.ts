@@ -66,6 +66,15 @@ export function nextGroupId(groups: { id: string }[]): string {
 
 export const TUNNEL_ONLY: ProtectionRule = { tunnelOnly: true, countries: [], cidrs: [] };
 
+/** The ids of the groups first run writes; a second run replaces both. */
+export const FIRST_RUN_GROUP_IDS = ["ai", "ai-terminal"];
+
+/** First run's groups, under the one rule chosen there: the selected terminal tools in "ai-terminal", the rest in "ai". A terminal tool goes direct unless dev-tools routing is on, and its leak then pauses only its own group, never the desktop apps. An empty group is left out. */
+export function firstRunGroups(selected: CatalogApp[], rule: ProtectionRule): GroupConfig[] {
+  const group = (id: string, key: string, apps: CatalogApp[]): GroupConfig[] => (apps.length > 0 ? [{ id, name: t(key), apps: apps.map((a) => ({ catalog: a.id })), rule }] : []);
+  return [...group("ai", "first.apps.group", selected.filter((a) => !a.terminal)), ...group("ai-terminal", "first.apps.group.terminal", selected.filter((a) => a.terminal))];
+}
+
 /** A catalog app's display name, or its id when the catalog is not loaded. */
 export function appLabel(a: AppRef, catalog: CatalogApp[], lang: Lang): string {
   if (a.catalog) {
