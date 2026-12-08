@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/netwatch"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
@@ -61,11 +62,12 @@ func TestNotRunningEnvAppIsNoEvidence(t *testing.T) {
 	}
 }
 
-// C1 (b): in our tunnel mode an env app without a proxy of its own goes
-// through the dev-tools inbound (the shell blocks and wrappers set it), so
-// that is the path its probe takes; never direct.
+// C1 (b): in our tunnel mode with dev-tools routing on, an env app without
+// a proxy of its own goes through the dev-tools inbound (the shell blocks
+// and wrappers set it), so that is the path its probe takes; never direct.
 func TestTunnelModeEnvAppProbedThroughDevTools(t *testing.T) {
 	h := newHarness(t, tunnelMode(aiGroup()))
+	h.devOn.Store(true)
 	h.eng.set(func(s *engine.State) { s.Ports.DevTools = 10809 })
 	h.pr.setIP(PathDirect, homeIP)
 	h.tbl.set(proc(100, claudeExe), codexProc(200))
@@ -90,6 +92,48 @@ func TestTunnelModeEnvAppProbedThroughDevTools(t *testing.T) {
 	if h.pr.traces("chatgpt.com") == 0 {
 		t.Fatal("the running env app's services were not traced")
 	}
+}
+
+// Final re-review C1: with dev-tools routing off (the default) nothing
+// hands the dev-tools inbound to Codex, so in our tunnel mode it really
+// goes direct. The probe takes that path too: the home address freezes
+// the group as not allowed, though the engine still has a dev-tools port.
+func TestTunnelModeDevToolsOffEnvAppProbedDirect(t *testing.T) {
+	h := newHarness(t, tunnelMode(aiGroup()))
+	h.eng.set(func(s *engine.State) { s.Ports.DevTools = 10809 })
+	h.pr.setIP(PathDirect, homeIP)
+	h.tbl.set(proc(100, claudeExe), codexProc(200))
+	h.start()
+	h.waitState("ai", fsm.StateSuspect, 15*time.Second)
+	if r := h.group("ai").Reason; r != "not_allowed" {
+		t.Fatalf("reason %q, want not_allowed", r)
+	}
+	if h.ctl.get(h.ctl.suspends, 200) != 1 {
+		t.Fatal("Codex was not frozen")
+	}
+	for _, p := range h.pr.usedPaths() {
+		if p.Kind == PathEnv {
+			t.Fatalf("the dev-tools inbound was probed with dev-tools routing off: %+v", p)
+		}
+	}
+}
+
+// Turning dev-tools routing off while Codex runs judges its path again at
+// once (direct now), not at the next 60 s tunnel check; turning it back on
+// gives the dev-tools inbound again.
+func TestDevToolsToggleReprobes(t *testing.T) {
+	h := newHarness(t, tunnelMode(aiGroup()))
+	h.devOn.Store(true)
+	h.eng.set(func(s *engine.State) { s.Ports.DevTools = 10809 })
+	h.pr.setIP(PathDirect, homeIP)
+	h.tbl.set(proc(100, claudeExe), codexProc(200))
+	h.start()
+	h.waitState("ai", fsm.StateOK, 15*time.Second)
+	h.run(5 * time.Second)
+	h.devOn.Store(false)
+	h.waitState("ai", fsm.StateSuspect, 5*time.Second)
+	h.devOn.Store(true)
+	h.waitState("ai", fsm.StateOK, 5*time.Second)
 }
 
 // Without the engine's dev-tools port the env app follows the system path.
@@ -189,6 +233,13 @@ func TestAppStartingWhileTunnelDownFrozenWithoutProbe(t *testing.T) {
 	h.waitState("claude", fsm.StateSuspect, scanSlow+time.Second) // the next scan sees it
 	if h.ctl.get(h.ctl.suspends, 100) != 1 {
 		t.Fatal("not frozen")
+	}
+	// The pause says why: the tunnel is down, not "address not allowed".
+	if r := h.group("claude").Reason; r != "tunnel_down" {
+		t.Fatalf("reason %q, want tunnel_down", r)
+	}
+	if ev := h.history(history.KindFrozen); len(ev) == 0 || ev[len(ev)-1].Reason != "tunnel_down" {
+		t.Fatalf("frozen events %+v, want the reason tunnel_down", ev)
 	}
 	h.run(30 * time.Second)
 	if d := h.pr.calls() - ip; d != 0 {

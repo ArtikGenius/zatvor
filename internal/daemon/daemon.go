@@ -450,6 +450,7 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 		GiveUpPath: GiveUpMarker(o.Dirs, o.Mode),
 		ExitsPath:  filepath.Join(o.Dirs.Data, protect.ExitsFile),
 		RunsPath:   RunsFileFor(o.Dirs, o.Mode),
+		DevToolsOn: b.devOn.Load,
 		NetwatchOK: func() bool { return d.netwatchState() != netwatchPending && d.netwatchState() != netwatchUnavailable },
 		OnChange:   func(v protect.View) { b.fan.publish(api.ProtectionEvent(v)) },
 		Logf:       d.logf,

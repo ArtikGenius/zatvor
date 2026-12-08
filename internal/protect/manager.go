@@ -96,6 +96,13 @@ type Deps struct {
 	// Hold opens a handle on a tracked run process so its PID stays its
 	// own (T11-8); default DefaultHold.
 	Hold HoldFunc
+	// DevToolsOn reports whether dev-tools routing is on (the shell blocks,
+	// wrappers and settings that hand Zatvor's dev-tools inbound to env
+	// tools); nil: off. Only then does an env app without a proxy of its
+	// own reach the net through that inbound in our tunnel mode; otherwise
+	// it goes direct, and that is the path its probe takes (final
+	// re-review C1).
+	DevToolsOn func() bool
 	// NetwatchOK reports whether the network and power watch runs (the
 	// daemon's netwatch start returned without error); nil: it does.
 	NetwatchOK func() bool
@@ -230,6 +237,9 @@ type Manager struct {
 	engKnown bool
 	engUp    bool
 	engProf  string
+	// devOn: dev-tools routing is on (Deps.DevToolsOn, read with the
+	// engine at every scan); it decides an env app's path (appPath).
+	devOn    bool
 	cfg      []byte
 	cfgCheck CheckView
 
@@ -881,6 +891,14 @@ func (m *Manager) engineInput(now time.Time) {
 		st = m.d.Engine.State()
 	}
 	m.eng = st
+	if on := m.d.DevToolsOn != nil && m.d.DevToolsOn(); on != m.devOn {
+		m.devOn = on
+		if m.p.Mode == settings.ModeTunnel {
+			// An env app's path changed (appPath): judge it again at once,
+			// not at the next tunnel check.
+			m.routeDue, m.wantProbe = true, true
+		}
+	}
 	up := st.Phase == engine.Connected
 	if up && st.Check.Status == engine.OK && st.Country != "" && st.Profile != "" && m.exits[st.Profile] != st.Country {
 		m.exits[st.Profile] = st.Country
@@ -1271,7 +1289,7 @@ func (m *Manager) badWithoutProbe(now time.Time) {
 			continue
 		}
 		g.verdict, g.verdictGen = rules.Bad, gen
-		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: rules.Bad}), now)
+		m.do(g, g.fsm.Step(fsm.Input{Kind: fsm.Verdict, At: now, Gen: gen, Verdict: rules.Bad, Reason: fsm.ReasonTunnelDown}), now)
 	}
 	m.wantProbe = false
 }
@@ -1374,11 +1392,14 @@ func (g *group) evidenceApps(scoped bool) []int {
 }
 
 // appPath is the path of one app in the current mode: an env app without
-// a proxy of its own goes direct in protection-only mode and through the
-// dev-tools inbound in our tunnel mode (envPath).
+// a proxy of its own goes through the dev-tools inbound (the system path
+// while the engine has no dev-tools port) only in our tunnel mode with
+// dev-tools routing on, the one case where something hands it that
+// inbound; otherwise it goes direct, and so does its probe (envPath;
+// final re-review C1).
 func (m *Manager) appPath(ref settings.AppRef) PathSpec {
 	fallback := PathSpec{Kind: PathDirect}
-	if m.p.Mode == settings.ModeTunnel {
+	if m.p.Mode == settings.ModeTunnel && m.devOn {
 		fallback = PathSpec{Kind: PathSystem}
 		if port := m.eng.Ports.DevTools; port > 0 {
 			fallback = PathSpec{Kind: PathEnv, URL: "http://127.0.0.1:" + strconv.Itoa(port)}

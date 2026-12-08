@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,6 +343,7 @@ type harness struct {
 	gwErr   error
 	own     match.Own
 	holds   *fakeHolds
+	devOn   atomic.Bool // dev-tools routing (Deps.DevToolsOn)
 }
 
 type hopt func(*harness, *Deps)
@@ -380,6 +382,7 @@ func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
 			return out
 		},
 		Hold:       h.holds.hold,
+		DevToolsOn: h.devOn.Load,
 		Gateway:    func() (string, error) { return h.gateway, h.gwErr },
 		Home:       h.dir,
 		UserEnv:    func(string) string { return "" },

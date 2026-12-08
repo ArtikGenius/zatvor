@@ -106,6 +106,9 @@ const (
 	// ReasonDNSConfig: the exit is allowed, but the running config resolves
 	// the group's services outside the tunnel (D5).
 	ReasonDNSConfig = "dns_config"
+	// ReasonTunnelDown: our tunnel is down; a Bad verdict given without a
+	// probe while it is down carries it.
+	ReasonTunnelDown = reasonTunnelDown
 )
 
 // Group is the automaton of one group. The zero value is not usable; use New.

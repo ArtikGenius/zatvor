@@ -184,6 +184,40 @@ func TestProtectionWired(t *testing.T) {
 	}
 }
 
+// TestProtectionSeesDevTools: the manager's DevToolsOn follows the
+// dev-tools routing state, which decides an env app's probe path in our
+// tunnel mode (final re-review C1).
+func TestProtectionSeesDevTools(t *testing.T) {
+	r := newRig(t)
+	var devOn func() bool
+	r.opts.hooks.protect = func(d *protect.Deps) {
+		devOn = d.DevToolsOn
+		d.Table = &stubTable{}
+		d.Probe = stubProbes{}
+		d.Gateway = func() (string, error) { return "", netwatch.ErrNoGateway }
+		d.Bypass = func([]int) map[int]bool { return nil }
+	}
+	run := r.start()
+	if devOn == nil {
+		t.Fatal("DevToolsOn is not wired")
+	}
+	if devOn() {
+		t.Fatal("dev tools on at start with the setting off")
+	}
+	if st, body := run.call("POST", "/v1/devtools", map[string]bool{"on": true}); st != 200 {
+		t.Fatalf("devtools on: %d %s", st, body)
+	}
+	if !devOn() {
+		t.Fatal("DevToolsOn false after dev tools were turned on")
+	}
+	if st, body := run.call("POST", "/v1/devtools", map[string]bool{"on": false}); st != 200 {
+		t.Fatalf("devtools off: %d %s", st, body)
+	}
+	if devOn() {
+		t.Fatal("DevToolsOn true after dev tools were turned off")
+	}
+}
+
 // exitProbes answers every IPv4 check with the exit the rig's engine check
 // reports (203.0.113.9), so a tunnel-only group is ok while connected.
 type exitProbes struct{ stubProbes }
