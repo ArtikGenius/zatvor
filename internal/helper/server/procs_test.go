@@ -43,3 +43,19 @@ func TestProcOpsOwnUserOnly(t *testing.T) {
 		t.Errorf("protected: %v", err)
 	}
 }
+
+// TestProcOpsIntegrityUpToHigh: zatvord (medium) may act on its user's own
+// elevated (high) app, but never on a process at System integrity or above.
+func TestProcOpsIntegrityUpToHigh(t *testing.T) {
+	c := Client{Owner: "S-1-5-21-9-1001:0000000000001234", SID: "S-1-5-21-9-1001", Session: 2, Full: true}
+	for _, il := range []uint32{IntegrityLow, IntegrityMedium, IntegrityMedium + 0x100, IntegrityHigh} {
+		if err := CheckTarget(c, TargetInfo{SID: c.SID, Session: 2, Integrity: il}); err != nil {
+			t.Errorf("integrity %#x refused: %v", il, err)
+		}
+	}
+	for _, il := range []uint32{IntegrityHigh + 1, IntegritySystem, 0x5000} {
+		if err := CheckTarget(c, TargetInfo{SID: c.SID, Session: 2, Integrity: il}); !errors.Is(err, sysapi.ErrAccessDenied) {
+			t.Errorf("integrity %#x: %v, want ErrAccessDenied", il, err)
+		}
+	}
+}

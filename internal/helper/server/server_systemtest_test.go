@@ -373,6 +373,21 @@ func TestWinProcOpsOwnChild(t *testing.T) {
 			t.Errorf("services.exe (pid %d) counted as the caller's", pid)
 		}
 	}
+	// Integrity: the elevated runner's child is High and is acted on
+	// (Suspend above); winlogon.exe runs at System integrity.
+	ti, err := server.TargetInfoOf(id.PID)
+	if err != nil || ti.Integrity < server.IntegrityMedium || ti.Integrity > server.IntegrityHigh {
+		t.Errorf("own child: %+v, %v; want Medium..High integrity", ti, err)
+	}
+	if pid := findProcess(t, "winlogon.exe"); pid != 0 {
+		if ti, err := server.TargetInfoOf(pid); err != nil {
+			t.Logf("winlogon.exe (pid %d): %v", pid, err)
+		} else if ti.Integrity != server.IntegritySystem {
+			t.Errorf("winlogon.exe integrity %#x, want System", ti.Integrity)
+		} else if err := server.CheckTarget(server.Client{SID: ti.SID, Session: ti.Session}, ti); !errors.Is(err, sysapi.ErrAccessDenied) && !errors.Is(err, server.ErrNotOwned) {
+			t.Errorf("winlogon.exe accepted: %v", err)
+		}
+	}
 	if err := ops.Terminate(me, id); err != nil {
 		t.Fatalf("Terminate(own child) = %v", err)
 	}

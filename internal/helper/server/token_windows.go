@@ -68,3 +68,22 @@ func processToken(h windows.Handle) (sid string, session uint32, err error) {
 	}
 	return sid, session, nil
 }
+
+// tokenIntegrity is the RID of the token's mandatory integrity label.
+func tokenIntegrity(t windows.Token) (uint32, error) {
+	var n uint32
+	_ = windows.GetTokenInformation(t, windows.TokenIntegrityLevel, nil, 0, &n)
+	if n < uint32(unsafe.Sizeof(windows.Tokenmandatorylabel{})) {
+		return 0, fmt.Errorf("token integrity: size %d", n)
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(t, windows.TokenIntegrityLevel, &buf[0], n, &n); err != nil {
+		return 0, fmt.Errorf("token integrity: %w", err)
+	}
+	sid := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0])).Label.Sid
+	c := sid.SubAuthorityCount()
+	if c == 0 {
+		return 0, fmt.Errorf("token integrity: label %s has no RID", sid)
+	}
+	return sid.SubAuthority(uint32(c - 1)), nil
+}

@@ -76,8 +76,8 @@ func actOn(c Client, id sysapi.ProcID, right uint32, fn func(windows.Handle) err
 	return nil
 }
 
-// targetInfo reads the token user, session and protection of the process
-// of h (PROCESS_QUERY_LIMITED_INFORMATION).
+// targetInfo reads the token user, session, integrity level and protection
+// of the process of h (PROCESS_QUERY_LIMITED_INFORMATION).
 func targetInfo(h windows.Handle) (TargetInfo, error) {
 	sid, session, err := processToken(h)
 	if err != nil {
@@ -88,5 +88,19 @@ func targetInfo(h windows.Handle) (TargetInfo, error) {
 	if err := windows.NtQueryInformationProcess(h, windows.ProcessProtectionInformation, unsafe.Pointer(&prot), 1, &n); err != nil {
 		return TargetInfo{}, fmt.Errorf("NtQueryInformationProcess(protection): %w", err)
 	}
-	return TargetInfo{SID: sid, Session: session, Protected: prot != 0}, nil
+	il, err := processIntegrity(h)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	return TargetInfo{SID: sid, Session: session, Protected: prot != 0, Integrity: il}, nil
+}
+
+// processIntegrity is the integrity level RID of the process of h.
+func processIntegrity(h windows.Handle) (uint32, error) {
+	var t windows.Token
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY, &t); err != nil {
+		return 0, freeze.Classify(fmt.Errorf("OpenProcessToken: %w", err))
+	}
+	defer t.Close()
+	return tokenIntegrity(t)
 }

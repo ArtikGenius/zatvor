@@ -12,11 +12,20 @@ import (
 // client's session, or runs as a service account or in session 0.
 var ErrNotOwned = errors.New("helper: process is not the caller's")
 
+// Mandatory integrity levels (the RID of the token's integrity label).
+const (
+	IntegrityLow    = 0x1000
+	IntegrityMedium = 0x2000
+	IntegrityHigh   = 0x3000
+	IntegritySystem = 0x4000
+)
+
 // TargetInfo is what the helper reads from a target process's token.
 type TargetInfo struct {
 	SID       string // token user SID
 	Session   uint32 // Windows session id
 	Protected bool   // a protected process (PP/PPL)
+	Integrity uint32 // integrity level RID
 }
 
 // serviceSIDs are LocalSystem, LocalService and NetworkService.
@@ -25,7 +34,9 @@ var serviceSIDs = map[string]bool{"S-1-5-18": true, "S-1-5-19": true, "S-1-5-20"
 // CheckTarget decides whether a client may act on a process (R3.8): only
 // on a process of the client's own user SID and session, never in session
 // 0, never one running as SYSTEM, LocalService or NetworkService, and never
-// a protected process (sysapi.ErrAccessDenied).
+// a protected process or one above High integrity (sysapi.ErrAccessDenied).
+// High is allowed: zatvord runs at Medium and must reach its user's own
+// elevated apps (R3.8); System and above never.
 func CheckTarget(c Client, t TargetInfo) error {
 	switch {
 	case t.SID == "" || serviceSIDs[strings.ToUpper(t.SID)]:
@@ -38,6 +49,8 @@ func CheckTarget(c Client, t TargetInfo) error {
 		return fmt.Errorf("%w: runs in another session", ErrNotOwned)
 	case t.Protected:
 		return fmt.Errorf("protected process: %w", sysapi.ErrAccessDenied)
+	case t.Integrity > IntegrityHigh:
+		return fmt.Errorf("integrity level %#x is above High: %w", t.Integrity, sysapi.ErrAccessDenied)
 	}
 	return nil
 }
