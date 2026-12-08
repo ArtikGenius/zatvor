@@ -1,0 +1,28 @@
+// Package pipe is the helper's named-pipe listener (Windows): synchronous
+// I/O, one connection per Accept, a DACL from SDDL, remote clients
+// rejected, and the client's identity (process id, impersonation token).
+// Other OSes have no implementation: Listen returns ErrUnsupported.
+package pipe
+
+import "errors"
+
+// SDDL is the helper pipe's security descriptor: SYSTEM and Administrators
+// full control; interactive users read and write without
+// FILE_CREATE_PIPE_INSTANCE.
+//
+// The plan's form was "(A;;GRGW;;;IU)". On a pipe, GENERIC_WRITE maps to
+// FILE_GENERIC_WRITE, which includes FILE_APPEND_DATA ==
+// FILE_CREATE_PIPE_INSTANCE: any interactive user could then create a
+// server instance of our pipe name and receive other users' zatvord
+// connections. 0x12019b is FILE_GENERIC_READ | FILE_GENERIC_WRITE without
+// FILE_APPEND_DATA (0x120089 | 0x120116 &^ 0x4).
+const SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)"
+
+// DefaultName is the installed service's pipe.
+const DefaultName = `\\.\pipe\zatvor-helper`
+
+// ErrClosed is returned by Accept after Close.
+var ErrClosed = errors.New("pipe: listener closed")
+
+// ErrUnsupported is returned by Listen on OSes other than Windows.
+var ErrUnsupported = errors.New("pipe: named pipes are Windows only")

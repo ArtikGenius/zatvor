@@ -22,25 +22,50 @@ var (
 const terminateExitCode = 1
 
 func suspend(id sysapi.ProcID) error {
-	return onVerifiedHandle(id, windows.PROCESS_SUSPEND_RESUME, ntCall(procNtSuspendProcess))
+	return onVerifiedHandle(id, windows.PROCESS_SUSPEND_RESUME, SuspendHandle)
 }
 
 func resume(id sysapi.ProcID) error {
-	return onVerifiedHandle(id, windows.PROCESS_SUSPEND_RESUME, ntCall(procNtResumeProcess))
+	return onVerifiedHandle(id, windows.PROCESS_SUSPEND_RESUME, ResumeHandle)
 }
 
 func terminate(id sysapi.ProcID) error {
-	return onVerifiedHandle(id, windows.PROCESS_TERMINATE, func(h windows.Handle) error {
-		if err := windows.TerminateProcess(h, terminateExitCode); err != nil {
-			// A process that is already exiting refuses with access denied.
-			if exited(h) {
-				return fmt.Errorf("TerminateProcess: %w: %w", sysapi.ErrGone, err)
-			}
-			return fmt.Errorf("TerminateProcess: %w", classify(err))
-		}
-		return nil
-	})
+	return onVerifiedHandle(id, windows.PROCESS_TERMINATE, TerminateHandle)
 }
+
+// OnVerifiedHandle is the handle check of Suspend, Resume and Terminate for
+// callers that add their own checks on the same handle (the helper checks
+// the process's token user and session): it opens id.PID with right plus
+// PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE, verifies the creation
+// time and that the process still runs, and calls fn on that handle. It
+// does not do the pid checks of the package functions.
+func OnVerifiedHandle(id sysapi.ProcID, right uint32, fn func(windows.Handle) error) error {
+	return onVerifiedHandle(id, right, fn)
+}
+
+// SuspendHandle suspends the process of h (PROCESS_SUSPEND_RESUME).
+func SuspendHandle(h windows.Handle) error { return ntCall(procNtSuspendProcess)(h) }
+
+// ResumeHandle resumes the process of h (PROCESS_SUSPEND_RESUME).
+func ResumeHandle(h windows.Handle) error { return ntCall(procNtResumeProcess)(h) }
+
+// TerminateHandle terminates the process of h (PROCESS_TERMINATE, and
+// SYNCHRONIZE to tell an exiting process from a refusal).
+func TerminateHandle(h windows.Handle) error {
+	if err := windows.TerminateProcess(h, terminateExitCode); err != nil {
+		// A process that is already exiting refuses with access denied.
+		if exited(h) {
+			return fmt.Errorf("TerminateProcess: %w: %w", sysapi.ErrGone, err)
+		}
+		return fmt.Errorf("TerminateProcess: %w", classify(err))
+	}
+	return nil
+}
+
+// Classify wraps ERROR_ACCESS_DENIED in sysapi.ErrAccessDenied and
+// ERROR_INVALID_PARAMETER (OpenProcess of a pid no process has) in
+// sysapi.ErrGone.
+func Classify(err error) error { return classify(err) }
 
 // ntCall calls NtSuspendProcess or NtResumeProcess on the handle.
 func ntCall(fn *windows.LazyProc) func(windows.Handle) error {
