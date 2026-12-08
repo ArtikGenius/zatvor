@@ -38,11 +38,22 @@ const MaxOwners = 64
 // move with a clock correction.
 const BootTolerance = 2 * time.Minute
 
-// Conn is one accepted pipe connection.
+// Connection limits. A connection counts as unverified from its accept
+// until Verify answered; until then it costs the helper a goroutine and a
+// blocked read, so few may exist, and the first frame must arrive soon.
+const (
+	MaxUnverified     = 8
+	MaxConns          = 32
+	FirstFrameTimeout = 5 * time.Second
+)
+
+// Conn is one accepted pipe connection. SetDeadline bounds reads and writes
+// as on net.Conn (the zero time removes the deadline).
 type Conn interface {
 	io.Reader
 	io.Writer
 	io.Closer
+	SetDeadline(time.Time) error
 }
 
 // Client is a verified pipe client.
@@ -71,6 +82,10 @@ type Clock interface {
 
 // Deps are the server's system parts.
 type Deps struct {
+	// Admit is the check that needs nothing from the client (on Windows:
+	// the client process image). It runs right after accept, before
+	// anything is read; an error closes the connection at once. Nil admits.
+	Admit func(Conn) error
 	// Verify identifies the client of a connection. It is called after the
 	// first message was read (Windows impersonates a pipe client only after
 	// a read). An error refuses the connection with "forbidden".
@@ -87,6 +102,9 @@ type Deps struct {
 	Sessions func() map[string]bool
 	Clock    Clock
 	Version  string
+	// FirstFrameTimeout bounds the wait for the first frame and Verify;
+	// zero is FirstFrameTimeout.
+	FirstFrameTimeout time.Duration
 	// Logf logs; nil is log.Printf. Messages hold no secrets: pids, codes,
 	// counts and error texts.
 	Logf func(format string, args ...any)
@@ -99,12 +117,19 @@ type Server struct {
 	mu    sync.Mutex
 	state State
 	wfpOK bool
+
+	cmu        sync.Mutex
+	conns      int // connections being served
+	unverified int // of those, not yet verified
 }
 
 // New returns a server; call Start before serving.
 func New(d Deps) *Server {
 	if d.Logf == nil {
 		d.Logf = log.Printf
+	}
+	if d.FirstFrameTimeout <= 0 {
+		d.FirstFrameTimeout = FirstFrameTimeout
 	}
 	return &Server{deps: d, state: State{Owners: map[string]OwnerState{}}, wfpOK: true}
 }
@@ -199,6 +224,13 @@ func (s *Server) commit(next State) error {
 
 // Serve serves one connection until it closes, a framing error or a fatal
 // protocol error. It closes conn.
+//
+// Before the client is verified, the connection is cheap to refuse and
+// bounded: at most MaxConns connections and MaxUnverified unverified ones
+// (others are closed at once), Admit runs before any read (a refusal is a
+// "forbidden" reply with id 0, then close), and the first
+// frame (at most proto.MaxFirstMessage bytes) and Verify must complete
+// within FirstFrameTimeout.
 func (s *Server) Serve(conn Conn) {
 	defer conn.Close()
 	defer func() {
@@ -206,7 +238,23 @@ func (s *Server) Serve(conn Conn) {
 			s.deps.Logf("helper: connection handler panic: %v", r)
 		}
 	}()
-	first, err := proto.ReadFrame(conn)
+	if !s.enter() {
+		return
+	}
+	verified := false
+	defer func() { s.leave(!verified) }()
+	if conn.SetDeadline(time.Now().Add(s.deps.FirstFrameTimeout)) != nil {
+		return
+	}
+	if s.deps.Admit != nil {
+		if err := s.deps.Admit(conn); err != nil {
+			// Nothing was read: the refusal carries id 0.
+			s.deps.Logf("helper: refused a client: %v", err)
+			s.reply(conn, 0, nil, &proto.Error{Code: proto.Forbidden, Message: "this client may not use the helper"})
+			return
+		}
+	}
+	first, err := proto.ReadFrameMax(conn, proto.MaxFirstMessage)
 	if err != nil {
 		return
 	}
@@ -216,6 +264,11 @@ func (s *Server) Serve(conn Conn) {
 		s.reply(conn, requestID(first), nil, &proto.Error{Code: proto.Forbidden, Message: "this client may not use the helper"})
 		return
 	}
+	if conn.SetDeadline(time.Time{}) != nil {
+		return
+	}
+	verified = true
+	s.verified()
 	hello := false
 	for msg := first; ; {
 		var req proto.Request
@@ -231,6 +284,34 @@ func (s *Server) Serve(conn Conn) {
 			return
 		}
 	}
+}
+
+// enter counts a new connection; false means a limit is reached and the
+// connection must be closed.
+func (s *Server) enter() bool {
+	s.cmu.Lock()
+	defer s.cmu.Unlock()
+	if s.conns >= MaxConns || s.unverified >= MaxUnverified {
+		return false
+	}
+	s.conns++
+	s.unverified++
+	return true
+}
+
+func (s *Server) verified() {
+	s.cmu.Lock()
+	s.unverified--
+	s.cmu.Unlock()
+}
+
+func (s *Server) leave(unverified bool) {
+	s.cmu.Lock()
+	s.conns--
+	if unverified {
+		s.unverified--
+	}
+	s.cmu.Unlock()
 }
 
 func (s *Server) reply(w io.Writer, id uint64, res any, perr *proto.Error) error {

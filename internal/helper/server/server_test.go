@@ -612,3 +612,140 @@ func TestPanicInDepClosesOnlyThatConnection(t *testing.T) {
 	}
 	<-c.done
 }
+
+// expectClosed waits until the server side of c is closed.
+func expectClosed(t *testing.T, c *client, within time.Duration) {
+	t.Helper()
+	select {
+	case <-c.done:
+	case <-time.After(within):
+		t.Fatal("Serve still running")
+	}
+	_ = c.c.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := proto.ReadFrame(c.c); err == nil {
+		t.Fatal("got a frame from a closed connection")
+	}
+}
+
+func (f *fakes) verifiedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.verified
+}
+
+func TestAdmitRefusedBeforeRead(t *testing.T) {
+	f, sp := newFakes(t)
+	d := f.deps(sp)
+	admitted := 0
+	d.Admit = func(Conn) error { admitted++; return errors.New("image is not zatvord.exe") }
+	s := New(d)
+	c := dial(t, s, "A")
+	// Nothing is written: Serve must refuse without waiting for a frame.
+	var r proto.Response
+	if err := proto.ReadMessage(c.c, &r); err != nil {
+		t.Fatalf("no refusal: %v", err)
+	}
+	if r.ID != 0 {
+		t.Fatalf("refusal id %d", r.ID)
+	}
+	wantCode(t, r, proto.Forbidden)
+	expectClosed(t, c, 2*time.Second)
+	if admitted != 1 || f.verifiedCount() != 0 {
+		t.Fatalf("admit %d, verify %d", admitted, f.verifiedCount())
+	}
+}
+
+func (s *Server) connCounts() (all, unverified int) {
+	s.cmu.Lock()
+	defer s.cmu.Unlock()
+	return s.conns, s.unverified
+}
+
+func waitCounts(t *testing.T, s *Server, all, unverified int) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if a, u := s.connCounts(); a == all && u == unverified {
+			return
+		}
+	}
+	a, u := s.connCounts()
+	t.Fatalf("connections %d/%d unverified, want %d/%d", a, u, all, unverified)
+}
+
+func TestUnverifiedConnectionsCapped(t *testing.T) {
+	f, sp := newFakes(t)
+	d := f.deps(sp)
+	d.FirstFrameTimeout = time.Minute
+	s := New(d)
+	var idle []*client
+	for i := 0; i < MaxUnverified; i++ {
+		idle = append(idle, dial(t, s, "A"))
+	}
+	waitCounts(t, s, MaxUnverified, MaxUnverified)
+	extra := dial(t, s, "A")
+	expectClosed(t, extra, 2*time.Second)
+	// One idle client verifies: a new connection is served again.
+	idle[0].hello()
+	waitCounts(t, s, MaxUnverified, MaxUnverified-1)
+	ok := dial(t, s, "A")
+	ok.hello()
+}
+
+func TestConnectionsCapped(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	var cs []*client
+	for i := 0; i < MaxConns; i++ {
+		c := dial(t, s, "A")
+		c.hello()
+		cs = append(cs, c)
+	}
+	waitCounts(t, s, MaxConns, 0)
+	extra := dial(t, s, "A")
+	expectClosed(t, extra, 2*time.Second)
+	cs[0].c.Close()
+	<-cs[0].done
+	waitCounts(t, s, MaxConns-1, 0)
+	dial(t, s, "A").hello()
+}
+
+func TestFirstFrameDeadline(t *testing.T) {
+	f, sp := newFakes(t)
+	d := f.deps(sp)
+	d.FirstFrameTimeout = 100 * time.Millisecond
+	s := New(d)
+	// Silent client.
+	expectClosed(t, dial(t, s, "A"), 3*time.Second)
+	// Slow client: a header and one byte of a 100-byte body.
+	slow := dial(t, s, "A")
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], 100)
+	if _, err := slow.c.Write(append(hdr[:], '{')); err != nil {
+		t.Fatal(err)
+	}
+	expectClosed(t, slow, 3*time.Second)
+	if f.verifiedCount() != 0 {
+		t.Fatal("Verify called for a client that never sent a whole frame")
+	}
+	waitCounts(t, s, 0, 0)
+	// A verified client is not bound by the first-frame deadline.
+	c := dial(t, s, "A")
+	c.hello()
+	time.Sleep(300 * time.Millisecond)
+	status(t, c)
+}
+
+func TestFirstMessageLimit(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	big := make([]byte, proto.MaxFirstMessage+1)
+	for i := range big {
+		big[i] = ' '
+	}
+	go proto.WriteFrame(c.c, big) // the server stops reading after the header
+	expectClosed(t, c, 3*time.Second)
+	if f.verifiedCount() != 0 {
+		t.Fatal("Verify called for an oversize first message")
+	}
+}

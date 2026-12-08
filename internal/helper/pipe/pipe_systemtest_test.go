@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -125,11 +127,11 @@ func TestPipeDACLNoRemote(t *testing.T) {
 		t.Logf("remote open through %s refused: %v", host, err)
 	}
 	// And a local client still connects.
-	lh, err := open(name, windows.GENERIC_READ|windows.GENERIC_WRITE)
+	lc, err := pipe.Dial(name, 5*time.Second)
 	if err != nil {
-		t.Fatalf("local open after remote attempts: %v", err)
+		t.Fatalf("local Dial after remote attempts: %v", err)
 	}
-	windows.CloseHandle(lh)
+	lc.Close()
 }
 
 func TestListenRefusesTakenName(t *testing.T) {
@@ -154,5 +156,70 @@ func TestCloseWakesAccept(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Accept still blocked after Close")
+	}
+}
+
+// TestReadDeadline: a silent client cannot hold a server read past the
+// deadline, and the connection still works after a timed-out read.
+func TestReadDeadline(t *testing.T) {
+	systest.Require(t)
+	name := uniqueName(t)
+	ln, err := pipe.Listen(name, pipe.SDDL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	accepted := make(chan *pipe.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			t.Error(err)
+			close(accepted)
+			return
+		}
+		accepted <- c
+	}()
+	cl, err := pipe.Dial(name, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cl.Close()
+	sc := <-accepted
+	if sc == nil {
+		t.FailNow()
+	}
+	defer sc.Close()
+	if pid, err := sc.ClientPID(); err != nil || pid != uint32(os.Getpid()) {
+		t.Fatalf("ClientPID = %d, %v", pid, err)
+	}
+	if pid, err := cl.ServerPID(); err != nil || pid != uint32(os.Getpid()) {
+		t.Fatalf("ServerPID = %d, %v", pid, err)
+	}
+	sc.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	start := time.Now()
+	buf := make([]byte, 4)
+	if _, err := sc.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read with no data: %v, want os.ErrDeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Read returned after %v", d)
+	}
+	sc.SetDeadline(time.Time{})
+	if _, err := cl.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(sc, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("read after timeout: %q %v", buf, err)
+	}
+	if _, err := sc.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(cl, buf); err != nil || string(buf) != "pong" {
+		t.Fatalf("client read: %q %v", buf, err)
+	}
+	// A closed client ends the server's read with io.EOF.
+	cl.Close()
+	if _, err := sc.Read(buf); err != io.EOF {
+		t.Fatalf("read after client close: %v, want io.EOF", err)
 	}
 }

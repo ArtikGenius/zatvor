@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -55,7 +58,7 @@ func Listen(name, sddl string) (*Listener, error) {
 }
 
 func (l *Listener) create(first bool) (windows.Handle, error) {
-	flags := uint32(windows.PIPE_ACCESS_DUPLEX)
+	flags := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
 	if first {
 		flags |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 	}
@@ -82,10 +85,7 @@ func (l *Listener) Accept() (*Conn, error) {
 		h := l.next
 		l.mu.Unlock()
 
-		err := windows.ConnectNamedPipe(h, nil)
-		if errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
-			err = nil
-		}
+		err := connect(h)
 
 		l.mu.Lock()
 		if l.closed {
@@ -115,6 +115,27 @@ func (l *Listener) Accept() (*Conn, error) {
 	}
 }
 
+// connect is ConnectNamedPipe on an overlapped instance, waiting for the
+// client without a timeout (Close wakes it with a self-connect).
+func connect(h windows.Handle) error {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(ev)
+	ov := &windows.Overlapped{HEvent: ev}
+	err = windows.ConnectNamedPipe(h, ov)
+	if errors.Is(err, windows.ERROR_IO_PENDING) {
+		var n uint32
+		err = windows.GetOverlappedResult(h, ov, &n, true)
+	}
+	runtime.KeepAlive(ov)
+	if errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+		return nil
+	}
+	return err
+}
+
 // Close stops the listener: a pending Accept returns ErrClosed. It wakes a
 // blocked ConnectNamedPipe by connecting to the pipe itself.
 func (l *Listener) Close() error {
@@ -136,37 +157,94 @@ func (l *Listener) Close() error {
 	return nil
 }
 
-// Conn is one connected pipe instance, synchronous.
+// Conn is one end of a connected pipe: a server instance from Accept or a
+// client handle from Dial. I/O is overlapped so that a deadline can cancel
+// it (CancelIoEx); Read and Write may not run concurrently with Close.
 type Conn struct {
-	h    windows.Handle
-	once sync.Once
+	h        windows.Handle
+	deadline atomic.Int64 // unix nanoseconds; 0 is none
+	once     sync.Once
+}
+
+// SetDeadline bounds every later Read and Write, like net.Conn: past it they
+// fail with os.ErrDeadlineExceeded. The zero time removes the deadline.
+func (c *Conn) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		c.deadline.Store(0)
+	} else {
+		c.deadline.Store(t.UnixNano())
+	}
+	return nil
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	var n uint32
-	err := windows.ReadFile(c.h, p, &n, nil)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
-			return int(n), io.EOF
-		}
-		return int(n), err
+	n, err := c.io(false, p)
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
+		return n, io.EOF
 	}
-	return int(n), nil
+	return n, err
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
 	total := 0
 	for total < len(p) {
-		var n uint32
-		if err := windows.WriteFile(c.h, p[total:], &n, nil); err != nil {
+		n, err := c.io(true, p[total:])
+		total += n
+		if err != nil {
 			return total, err
 		}
-		total += int(n)
 	}
 	return total, nil
+}
+
+// io runs one overlapped ReadFile or WriteFile and waits for it until the
+// deadline; past it the I/O is cancelled.
+func (c *Conn) io(write bool, p []byte) (int, error) {
+	timeout := uint32(windows.INFINITE)
+	if d := c.deadline.Load(); d != 0 {
+		left := time.Until(time.Unix(0, d))
+		if left <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		ms := left.Milliseconds() + 1
+		if ms >= int64(windows.INFINITE) {
+			ms = int64(windows.INFINITE) - 1
+		}
+		timeout = uint32(ms)
+	}
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+	ov := &windows.Overlapped{HEvent: ev}
+	if write {
+		err = windows.WriteFile(c.h, p, nil, ov)
+	} else {
+		err = windows.ReadFile(c.h, p, nil, ov)
+	}
+	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return 0, err
+	}
+	timedOut := false
+	if err != nil {
+		r, werr := windows.WaitForSingleObject(ev, timeout)
+		if werr != nil || r != windows.WAIT_OBJECT_0 {
+			timedOut = true
+			_ = windows.CancelIoEx(c.h, ov)
+		}
+	}
+	var n uint32
+	err = windows.GetOverlappedResult(c.h, ov, &n, true)
+	runtime.KeepAlive(ov)
+	runtime.KeepAlive(p)
+	if err != nil && timedOut && errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+		return int(n), os.ErrDeadlineExceeded
+	}
+	return int(n), err
 }
 
 // Close closes the instance. Data written and not yet read stays readable
@@ -175,6 +253,43 @@ func (c *Conn) Close() error {
 	var err error
 	c.once.Do(func() { err = windows.CloseHandle(c.h) })
 	return err
+}
+
+// ServerPID is GetNamedPipeServerProcessId: a client checks with it that
+// the pipe is served by the real helper (a SYSTEM process).
+func (c *Conn) ServerPID() (uint32, error) {
+	var pid uint32
+	if err := windows.GetNamedPipeServerProcessId(c.h, &pid); err != nil {
+		return 0, fmt.Errorf("GetNamedPipeServerProcessId: %w", err)
+	}
+	return pid, nil
+}
+
+// ClientAccess is the access Dial asks for: read, and write without
+// FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE), which SDDL denies to
+// non-admin users. GENERIC_WRITE would include it and fail for them.
+const ClientAccess = windows.FILE_GENERIC_READ | windows.FILE_WRITE_DATA
+
+// Dial connects to the pipe name as a client, waiting up to timeout while
+// every instance is busy. The handle allows the server to identify the
+// client but not to impersonate it (SECURITY_IDENTIFICATION).
+func Dial(name string, timeout time.Duration) (*Conn, error) {
+	n16, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	end := time.Now().Add(timeout)
+	for {
+		h, err := windows.CreateFile(n16, ClientAccess, 0, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
+		if err == nil {
+			return &Conn{h: h}, nil
+		}
+		if !errors.Is(err, windows.ERROR_PIPE_BUSY) || time.Now().After(end) {
+			return nil, fmt.Errorf("pipe: open %s: %w", name, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // ClientPID is GetNamedPipeClientProcessId.
