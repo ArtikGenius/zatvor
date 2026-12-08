@@ -57,7 +57,7 @@ pub const PANEL_MIN_H: f64 = 480.0;
 /// unless the work area itself is smaller.
 pub fn panel_size(ww: f64, wh: f64) -> (f64, f64) {
     let fit = |pref: f64, least: f64, work: f64| {
-        if !(work > 0.0) {
+        if work.is_nan() || work <= 0.0 {
             return pref;
         }
         pref.min((work * 0.92).floor()).max(least.min(work))
