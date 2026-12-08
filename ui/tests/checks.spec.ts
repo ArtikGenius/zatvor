@@ -131,7 +131,10 @@ test("history: newest first with time and duration; a filter shows one kind", as
   await expect(page.locator(".event[data-kind=tunnel_up]")).toContainText("длилось 6 с");
   await expect(page.locator(".event[data-kind=closed]")).toContainText("Claude");
   await expect(page.locator(".event[data-kind=leak]")).toContainText("Программа идёт мимо прокси");
-  await expect(page.locator(".event time").first()).toContainText("сегодня в");
+  // The newest event is two hours old: "today" only when that is still today on the page's clock.
+  const today = await page.evaluate(() => new Date(Date.now() - 2 * 3600_000).toDateString() === new Date().toDateString());
+  if (today) await expect(page.locator(".event time").first()).toContainText("сегодня в");
+  else await expect(page.locator(".event time").first()).not.toContainText("сегодня");
 
   await page.locator("#filter-drops").click();
   await expect(page.locator("#filter-drops")).toHaveAttribute("aria-pressed", "true");
