@@ -115,9 +115,8 @@ func run(args []string, env func(string) string, stdout, stderr io.Writer) int {
 	}
 }
 
-// netBackend is the network side of the helper: WFP blocks and TCP
-// connection reset. Task 4 (internal/helper/wfp, internal/helper/connreset)
-// provides the real one.
+// netBackend is the network side of the helper: WFP blocks
+// (internal/helper/wfp) and TCP connection reset (internal/helper/connreset).
 type netBackend interface {
 	// Apply makes our provider's filters exactly rs, in one transaction.
 	Apply(rs []rules.Rule) error
@@ -126,22 +125,6 @@ type netBackend interface {
 	// Cleanup deletes every filter of our provider, then the sublayer and
 	// the provider.
 	Cleanup() error
+	// Close closes the WFP session; filters stay.
+	Close()
 }
-
-// errNotImplemented is what the helper answers until Task 4 lands.
-var errNotImplemented = errors.New("WFP backend not implemented yet (stage 3a Task 4)")
-
-// notImplementedBackend refuses everything, so status shows wfp "error"
-// and zatvord falls back to freezing.
-//
-// TODO(stage 3a Task 4): replace with the WFP backend (newNetBackend).
-type notImplementedBackend struct{}
-
-func (notImplementedBackend) Apply([]rules.Rule) error { return errNotImplemented }
-func (notImplementedBackend) Reset([]int) error        { return errNotImplemented }
-func (notImplementedBackend) Cleanup() error           { return errNotImplemented }
-
-// newNetBackend returns the backend the helper uses.
-//
-// TODO(stage 3a Task 4): return the WFP/connreset backend.
-var newNetBackend = func() (netBackend, error) { return notImplementedBackend{}, nil }

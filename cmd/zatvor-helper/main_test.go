@@ -68,13 +68,3 @@ func TestConsoleRefusedExitCode(t *testing.T) {
 		t.Fatalf("code %d, stderr %q", code, errb.String())
 	}
 }
-
-func TestNotImplementedBackendIsObvious(t *testing.T) {
-	b := notImplementedBackend{}
-	if err := b.Apply(nil); err == nil || !strings.Contains(err.Error(), "Task 4") {
-		t.Fatalf("Apply err = %v", err)
-	}
-	if b.Reset([]int{1}) == nil || b.Cleanup() == nil {
-		t.Fatal("Reset/Cleanup succeeded")
-	}
-}

@@ -62,6 +62,7 @@ func (c config) stateDir() string { return c.dirs[len(c.dirs)-1].path }
 type helper struct {
 	srv    *server.Server
 	ln     *pipe.Listener
+	net    netBackend
 	logf   func(string, ...any)
 	done   chan struct{} // closed when acceptLoop returns
 	quit   chan struct{} // closed by stop
@@ -94,10 +95,7 @@ func startHelper(c config, extraLog io.Writer) (*helper, error) {
 		logf("%s", m)
 	}
 	logf("zatvor-helper %s starting (pid %d)", version, os.Getpid())
-	backend, err := newNetBackend()
-	if err != nil {
-		return nil, fmt.Errorf("network backend: %w", err)
-	}
+	backend := newNetBackend(logf)
 	srv := server.New(server.Deps{
 		Admit:    server.CallerCheck{Dir: c.trustDir}.Admit,
 		Verify:   server.CallerCheck{Dir: c.trustDir}.Verify,
@@ -115,9 +113,10 @@ func startHelper(c config, extraLog io.Writer) (*helper, error) {
 	}
 	ln, err := pipe.Listen(c.pipe, pipe.SDDL)
 	if err != nil {
+		backend.Close()
 		return nil, err
 	}
-	h := &helper{srv: srv, ln: ln, logf: logf, done: make(chan struct{}), quit: make(chan struct{})}
+	h := &helper{srv: srv, ln: ln, net: backend, logf: logf, done: make(chan struct{}), quit: make(chan struct{})}
 	go h.acceptLoop()
 	logf("helper: listening on %s", c.pipe)
 	return h, nil
@@ -148,6 +147,7 @@ func (h *helper) stop() {
 	case <-h.done:
 	case <-time.After(5 * time.Second):
 	}
+	h.net.Close()
 	h.logf("helper: stopped; blocks kept")
 }
 
@@ -263,29 +263,29 @@ func runConsole(o options, stdout, stderr io.Writer) int {
 }
 
 // runCleanup removes every WFP object of our provider, state.json and the
-// volatile boot key.
+// volatile boot key. It tries every step even if one fails, and exits 1 if
+// any did.
 func runCleanup(stdout, stderr io.Writer) int {
-	c, err := defaultConfig()
-	if err != nil {
-		fmt.Fprintf(stderr, "zatvor-helper: %v\n", err)
-		return 1
+	code := 0
+	fail := func(format string, a ...any) {
+		fmt.Fprintf(stderr, "zatvor-helper: "+format+"\n", a...)
+		code = 1
 	}
-	backend, err := newNetBackend()
-	if err == nil {
-		err = backend.Cleanup()
+	backend := newNetBackend(func(string, ...any) {})
+	if err := backend.Cleanup(); err != nil {
+		fail("cleanup: %v", err)
 	}
-	if err != nil {
-		fmt.Fprintf(stderr, "zatvor-helper: cleanup: %v\n", err)
-		return 1
-	}
-	if err := os.Remove(filepath.Join(c.stateDir(), stateFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(stderr, "zatvor-helper: removing state: %v\n", err)
-		return 1
+	backend.Close()
+	if c, err := defaultConfig(); err != nil {
+		fail("%v", err)
+	} else if err := os.Remove(filepath.Join(c.stateDir(), stateFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fail("removing state: %v", err)
 	}
 	if err := (server.RegistryBoot{}).DeleteBootKey(); err != nil {
-		fmt.Fprintf(stderr, "zatvor-helper: %v\n", err)
-		return 1
+		fail("%v", err)
 	}
-	fmt.Fprintln(stdout, "zatvor-helper: cleanup done")
-	return 0
+	if code == 0 {
+		fmt.Fprintln(stdout, "zatvor-helper: cleanup done")
+	}
+	return code
 }
