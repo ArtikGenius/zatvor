@@ -9,6 +9,7 @@ import (
 	"time"
 
 	hrules "github.com/ArtikGenius/zatvor/internal/helper/rules"
+	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect/catalog"
 	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
@@ -399,9 +400,15 @@ func (m *Manager) pushBlocks(now time.Time) error {
 }
 
 // noteCutErrors gives every group that should be cut but is not (fully)
-// covered the reason, unless it has one; with no helper installed there is
-// nothing to say (stage 2 as before).
+// covered the reason, unless it has one, and clears it once the cut is
+// complete again; with no helper installed there is nothing to say (stage
+// 2 as before).
 func (m *Manager) noteCutErrors(err error) {
+	for _, g := range m.groups {
+		if g.cutErr != "" && m.cutComplete(g) {
+			g.cutErr = ""
+		}
+	}
 	if m.d.Blocker == nil || m.blk.quitting || !m.blk.begun ||
 		(!m.helperOK() && m.d.Blocker.Status().State == sysapi.StatusAbsent) {
 		return
@@ -595,8 +602,35 @@ func (m *Manager) syncBlocks(now time.Time) {
 		_ = m.pushBlocks(now)
 	}
 	for _, g := range m.groups {
+		m.thawCovered(g, now)
 		m.configureFSM(g)
 	}
+}
+
+// thawCovered: with OnProblem "block", a process of a suspect group that was
+// frozen while its cut was in doubt is resumed once the confirmed cut
+// covers it again (its own connections reset, coveredAt); the cut is in
+// place, so nothing needs lifting first. What the cut does not cover
+// (args-only, outside the paths, not reset) stays frozen. "block+freeze"
+// keeps everything frozen, as in stage 2.
+func (m *Manager) thawCovered(g *group, now time.Time) {
+	if !m.cuts(g) || m.onProblem() != settings.OnProblemBlock || g.fsm.View().State != fsm.StateSuspect {
+		return
+	}
+	var ids []sysapi.ProcID
+	for _, id := range m.d.Freezer.Frozen()[g.cfg.ID] {
+		i := slices.IndexFunc(g.procs, func(p ptable.Proc) bool { return sameID(p.ID, id) })
+		if i >= 0 && m.coveredAt(g, g.procs[i], hrules.LevelCut) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if err := m.d.Freezer.ResumeOnly(g.cfg.ID, ids...); err != nil {
+		m.d.Logf("protect: group %q: resume under the cut: %v", g.cfg.ID, err)
+	}
+	m.d.Record(history.Event{At: now, Kind: history.KindResumed, Group: g.name(), Apps: g.runningNames(m.cat)})
 }
 
 // configureFSM sets g's close timer: with OnProblem "block" and a confirmed

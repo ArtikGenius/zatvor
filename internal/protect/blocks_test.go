@@ -995,3 +995,98 @@ func mustLast(t *testing.T, blk *fakeBlocker) []sysapi.BlockRule {
 	}
 	return bs
 }
+
+// helperHiccup cuts claude in block mode, lets one set fail while a child
+// appears (both freeze), then lets the helper work again.
+func helperHiccup(t *testing.T, p settings.Protection) (*harness, *fakeBlocker) {
+	t.Helper()
+	blk := &fakeBlocker{}
+	h := newHarness(t, p, withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	blk.set(func(f *fakeBlocker) { f.failSet = errors.New("wfp: no") })
+	h.tbl.add(kid(101, `C:\Apps\Claude\resources\helper.exe`))
+	h.run(scanFast)
+	if h.ctl.get(h.ctl.suspends, 101) != 1 || h.ctl.get(h.ctl.suspends, 100) != 1 {
+		t.Fatalf("setup: suspends child %d claude %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
+	}
+	if h.group("claude").CutError == "" {
+		t.Fatal("setup: no cut error")
+	}
+	blk.set(func(f *fakeBlocker) { f.failSet = nil })
+	h.run(2 * time.Second)
+	return h, blk
+}
+
+// Item 3: with OnProblem "block", what was frozen while the cut was in
+// doubt is resumed once the cut covers it again (its connections reset),
+// and nothing is closed automatically.
+func TestBlockModeThawsAfterHelperRecovers(t *testing.T) {
+	h, blk := helperHiccup(t, tunnelMode(pathGroup("claude", claudeExe)))
+	if !resetHas(blk, 101) {
+		t.Fatalf("resets %v", blk.resets)
+	}
+	if h.ctl.get(h.ctl.resumes, 100) != 1 || h.ctl.get(h.ctl.resumes, 101) != 1 {
+		t.Fatalf("resumes: claude %d child %d", h.ctl.get(h.ctl.resumes, 100), h.ctl.get(h.ctl.resumes, 101))
+	}
+	g := h.group("claude")
+	if g.State != fsm.StateSuspect || g.Isolation != "cut" || g.CloseAt != nil || g.Apps[0].Status != StatusCut {
+		t.Fatalf("view %+v", g)
+	}
+	h.run(10 * time.Minute)
+	if h.ctl.get(h.ctl.closes, 100) != 0 || h.ctl.get(h.ctl.closes, 101) != 0 {
+		t.Fatal("closed in block mode after the helper recovered")
+	}
+}
+
+// Item 3: an args-only process stays frozen after the recovery: no cut
+// covers it.
+func TestBlockModeThawKeepsArgsOnlyFrozen(t *testing.T) {
+	blk := &fakeBlocker{}
+	grp := settings.Group{ID: "claude", Name: "claude", Rule: nlRule(),
+		Apps: []settings.AppRef{{Path: claudeExe}, {Args: "claude-code"}}}
+	h := newHarness(t, tunnelMode(grp), withBlocker(blk))
+	node := proc(200, `C:\node\node.exe`)
+	node.Cmdline = `node C:\npm\claude-code\cli.js`
+	h.tbl.set(proc(100, claudeExe), node)
+	cutByTunnelLoss(t, h)
+	blk.set(func(f *fakeBlocker) { f.state = sysapi.StatusStopped })
+	h.run(scanFast)
+	blk.set(func(f *fakeBlocker) { f.state = sysapi.StatusOK })
+	h.run(2 * time.Second)
+	if h.ctl.get(h.ctl.resumes, 100) != 1 || h.ctl.get(h.ctl.resumes, 200) != 0 {
+		t.Fatalf("resumes: claude %d node %d", h.ctl.get(h.ctl.resumes, 100), h.ctl.get(h.ctl.resumes, 200))
+	}
+	if g := h.group("claude"); g.Isolation != "cut+frozen" {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// Item 3: "block+freeze" keeps stage 2 after the recovery: frozen, with the
+// close timer.
+func TestBlockFreezeStaysFrozenAfterRecovery(t *testing.T) {
+	h, _ := helperHiccup(t, onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemBlockFreeze))
+	if h.ctl.get(h.ctl.resumes, 100) != 0 || h.ctl.get(h.ctl.resumes, 101) != 0 {
+		t.Fatal("resumed under block+freeze")
+	}
+	if g := h.group("claude"); g.Isolation != "cut+frozen" || g.CloseAt == nil {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// Item 4: the cut error goes once the cut is complete again.
+func TestCutErrorClearsOnRecovery(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := blockCut(t, blk)
+	blk.set(func(f *fakeBlocker) { f.failReset = errors.New("reset: no") })
+	h.tbl.add(kid(101, `C:\Apps\Claude\resources\helper.exe`))
+	h.run(scanFast)
+	if h.group("claude").CutError != cutErrFailed {
+		t.Fatalf("setup: %+v", h.group("claude"))
+	}
+	blk.set(func(f *fakeBlocker) { f.failReset = nil })
+	h.run(2 * time.Second)
+	if g := h.group("claude"); g.CutError != "" || g.Isolation != "cut" {
+		t.Fatalf("view %+v", g)
+	}
+}
