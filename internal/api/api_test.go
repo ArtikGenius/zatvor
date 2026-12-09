@@ -29,6 +29,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subhdr"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 // Secret-looking test values. None is real; each must never leave the daemon.
@@ -69,6 +70,7 @@ type fakeBackend struct {
 	diagBody   []byte // what Diag writes, also before it fails with err
 	hist       []history.Event
 	prot       protect.View
+	helper     sysapi.HelperStatus
 	protSet    *settings.Protection
 	paused     time.Duration
 	protCalls  []string
@@ -301,6 +303,12 @@ func (f *fakeBackend) Stats() history.Stats {
 }
 
 func (f *fakeBackend) setErr(err error) { f.mu.Lock(); f.err = err; f.mu.Unlock() }
+
+func (f *fakeBackend) Helper() sysapi.HelperStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.helper
+}
 
 func (f *fakeBackend) Protection() protect.View { f.mu.Lock(); defer f.mu.Unlock(); return f.prot }
 

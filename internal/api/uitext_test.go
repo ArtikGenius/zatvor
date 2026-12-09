@@ -50,8 +50,10 @@ func TestUICatalogHasProtectionWords(t *testing.T) {
 		"freeze reasons": {"internal/protect/fsm/fsm.go", reasonConst, func(c string) []string {
 			return []string{"protect.reason." + c, "protect.reason." + c + ".hint"}
 		}, 12},
-		"view warnings": {"internal/protect/view.go", warningConst, one("protect.warning."), 5},
-		"notice kinds":  {"internal/history/notify.go", noticeConst, one("notice."), 6},
+		"view warnings":  {"internal/protect/view.go", warningConst, one("protect.warning."), 5},
+		"notice kinds":   {"internal/history/notify.go", noticeConst, one("notice."), 6},
+		"helper states":  {"internal/sysapi/netblocker.go", statusConst, one("helper.state."), 5},
+		"helper reasons": {"internal/sysapi/netblocker.go", reasonConst, one("helper.reason."), 5},
 	}
 	cats := map[string]map[string]string{}
 	for _, lang := range []string{"ru", "en"} {

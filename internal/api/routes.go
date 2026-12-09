@@ -230,6 +230,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/diag", s.diag)
 	mux.HandleFunc("GET /v1/history", s.history)
 	mux.HandleFunc("GET /v1/stats", s.stats)
+	mux.HandleFunc("GET /v1/helper", s.getHelper)
 	mux.HandleFunc("GET /v1/protection", s.getProtection)
 	mux.HandleFunc("PUT /v1/protection", s.putProtection)
 	mux.HandleFunc("POST /v1/protection/pause", s.pauseProtection)
@@ -622,6 +623,11 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) stats(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.b.Stats())
+}
+
+// getHelper: GET /v1/helper, the sysapi.HelperStatus.
+func (s *Server) getHelper(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.b.Helper())
 }
 
 func (s *Server) getProtection(w http.ResponseWriter, _ *http.Request) {

@@ -11,6 +11,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 // EventKind is the SSE event name.
@@ -30,6 +31,9 @@ const (
 	// EventProtection carries a protect.View. A stream sends at most four a
 	// second: a newer one replaces one not yet sent.
 	EventProtection EventKind = "protection"
+	// EventHelper carries a sysapi.HelperStatus: the privileged helper
+	// came, went or changed its state.
+	EventHelper EventKind = "helper"
 )
 
 // Event is one entry of GET /v1/events. Only the field of its Kind is used.
@@ -41,10 +45,14 @@ type Event struct {
 	Traffic      Traffic
 	Notice       history.Notice
 	Protection   protect.View
+	Helper       sysapi.HelperStatus
 }
 
 // ProtectionEvent reports the protection state.
 func ProtectionEvent(v protect.View) Event { return Event{Kind: EventProtection, Protection: v} }
+
+// HelperEvent reports the helper status.
+func HelperEvent(h sysapi.HelperStatus) Event { return Event{Kind: EventHelper, Helper: h} }
 
 // Traffic is one sample of the tunnel's traffic: the speed in bytes per
 // second over the last interval and the totals since Xray started.
@@ -106,6 +114,8 @@ func (e Event) data() any {
 		return e.Notice
 	case EventProtection:
 		return e.Protection
+	case EventHelper:
+		return e.Helper
 	case EventShow:
 		return struct{}{}
 	case EventWarning:

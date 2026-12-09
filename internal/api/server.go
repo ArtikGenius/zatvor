@@ -34,6 +34,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/protect"
 	"github.com/ArtikGenius/zatvor/internal/settings"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
 const (
@@ -114,6 +115,9 @@ type Backend interface {
 	History(since time.Time) []history.Event
 	// Stats is the VPN health of the last week.
 	Stats() history.Stats
+
+	// Helper is the state of the privileged helper (absent in safe mode).
+	Helper() sysapi.HelperStatus
 
 	// Protection is the app protection state.
 	Protection() protect.View

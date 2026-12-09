@@ -759,5 +759,15 @@
   "set.onquit.title": "Снимать программы с паузы при выходе?",
   "set.onquit.warn": "Программы будут выходить в сеть без проверки адреса",
   "set.onquit.confirm": "Да, снимать с паузы",
-  "set.onquit.cancel": "Отмена"
+  "set.onquit.cancel": "Отмена",
+  "helper.state.ok": "Помощник Zatvor работает",
+  "helper.state.absent": "Помощник Zatvor не установлен",
+  "helper.state.stopped": "Помощник Zatvor остановился; подключаемся заново",
+  "helper.state.version": "Версия помощника Zatvor не совпадает; переустановите Zatvor",
+  "helper.state.error": "С помощником Zatvor проблема",
+  "helper.reason.safe_mode": "Безопасный режим: ничего не устанавливается и не меняется",
+  "helper.reason.untrusted_server": "Канал помощника обслуживает не служба Zatvor; ничего не отправлено",
+  "helper.reason.dial_failed": "Не удаётся открыть канал помощника",
+  "helper.reason.handshake": "Помощник ответил неверно",
+  "helper.reason.replay_failed": "Помощник отклонил сохранённые блокировки сети"
 }

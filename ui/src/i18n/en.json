@@ -759,5 +759,15 @@
   "set.onquit.title": "Resume apps when you quit?",
   "set.onquit.warn": "Apps will go online without the address check",
   "set.onquit.confirm": "Yes, resume them",
-  "set.onquit.cancel": "Cancel"
+  "set.onquit.cancel": "Cancel",
+  "helper.state.ok": "The Zatvor helper is running",
+  "helper.state.absent": "The Zatvor helper is not installed",
+  "helper.state.stopped": "The Zatvor helper stopped; reconnecting",
+  "helper.state.version": "The Zatvor helper is a different version; reinstall Zatvor",
+  "helper.state.error": "The Zatvor helper has a problem",
+  "helper.reason.safe_mode": "Safe mode: nothing is installed or changed",
+  "helper.reason.untrusted_server": "The helper pipe is not served by the Zatvor service; nothing was sent",
+  "helper.reason.dial_failed": "The helper pipe cannot be opened",
+  "helper.reason.handshake": "The helper did not answer correctly",
+  "helper.reason.replay_failed": "The helper refused the saved network blocks"
 }
