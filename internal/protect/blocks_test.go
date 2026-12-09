@@ -809,3 +809,102 @@ func TestQuitCloseKeepsCutForSurvivor(t *testing.T) {
 		t.Fatalf("the cut was lifted over a running process: %+v", bs)
 	}
 }
+
+// ---- fix round 2 ----
+
+// sameImage is a second claude.exe started at created (not a child).
+func sameImage(pid int, created time.Time) ptable.Proc {
+	p := proc(pid, claudeExe)
+	p.ID.Created = created
+	return p
+}
+
+func resetHas(blk *fakeBlocker, pid int) bool {
+	blk.mu.Lock()
+	defer blk.mu.Unlock()
+	return slices.ContainsFunc(blk.resets, func(r []int) bool { return slices.Contains(r, pid) })
+}
+
+// Item 1: a process the cut's reset never reached is not covered by its
+// path alone. One started before the cut was confirmed is reset on the scan
+// that sees it (frozen if that reset fails); one started after the
+// confirmation needs no reset.
+func TestUnresetProcessNotCovered(t *testing.T) {
+	t.Run("reset", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		h := blockCut(t, blk)
+		h.tbl.add(sameImage(102, t0.Add(-time.Minute))) // older than the cut
+		h.run(scanFast)
+		if !resetHas(blk, 102) {
+			t.Fatalf("resets %v: the old same-image process was never reset", blk.resets)
+		}
+		if h.ctl.get(h.ctl.suspends, 102) != 0 {
+			t.Fatal("frozen although its reset succeeded")
+		}
+		if g := h.group("claude"); g.Apps[0].Status != StatusCut || g.CutError != "" {
+			t.Fatalf("view %+v", g)
+		}
+	})
+	t.Run("reset fails", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		h := blockCut(t, blk)
+		blk.set(func(f *fakeBlocker) { f.failReset = errors.New("reset: no") })
+		h.tbl.add(sameImage(102, t0.Add(-time.Minute)))
+		h.run(scanFast)
+		if h.ctl.get(h.ctl.suspends, 102) != 1 || h.ctl.get(h.ctl.suspends, 100) != 0 {
+			t.Fatalf("suspends: new %d claude %d", h.ctl.get(h.ctl.suspends, 102), h.ctl.get(h.ctl.suspends, 100))
+		}
+		if g := h.group("claude"); g.CutError != cutErrFailed || g.Apps[0].Status == StatusCut {
+			t.Fatalf("view %+v", g)
+		}
+	})
+	t.Run("missed by the event's reset", func(t *testing.T) {
+		// The cut comes from an event (sleep), on the last scan's picture: a
+		// process that started after that scan is not in the reset. It is
+		// never covered without a reset of its own.
+		blk := &fakeBlocker{}
+		h := newHarness(t, protOnly(pathGroup("claude", claudeExe)), withBlocker(blk))
+		h.tbl.set(proc(100, claudeExe))
+		h.start()
+		h.waitState("claude", fsm.StateOK, 15*time.Second)
+		h.setGate(make(chan struct{})) // no verdict ends the cut
+		h.tbl.add(sameImage(102, h.clk.Now()))
+		h.net <- netwatch.Event{Kind: netwatch.KindSleep}
+		h.settle()
+		if g := h.group("claude"); g.Isolation != "cut" {
+			t.Fatalf("setup: %+v", g)
+		}
+		if resetHas(blk, 102) {
+			t.Fatal("setup: the event's reset already saw it")
+		}
+		blk.set(func(f *fakeBlocker) { f.failReset = errors.New("reset: no") })
+		h.run(scanFast)
+		if h.ctl.get(h.ctl.suspends, 102) != 1 {
+			t.Fatalf("suspends %d: a process never reset was covered", h.ctl.get(h.ctl.suspends, 102))
+		}
+	})
+	t.Run("started after the cut", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		h := blockCut(t, blk)
+		blk.set(func(f *fakeBlocker) { f.failReset = errors.New("reset: no") })
+		h.clk.Advance(time.Second)
+		h.tbl.add(sameImage(102, h.clk.Now()))
+		h.run(scanFast)
+		if h.ctl.get(h.ctl.suspends, 102) != 0 || resetHas(blk, 102) {
+			t.Fatalf("suspends %d resets %v: a process started under the cut needs no reset", h.ctl.get(h.ctl.suspends, 102), blk.resets)
+		}
+		if g := h.group("claude"); g.Apps[0].Status != StatusCut {
+			t.Fatalf("view %+v", g)
+		}
+	})
+	t.Run("unknown creation time", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		h := blockCut(t, blk)
+		blk.set(func(f *fakeBlocker) { f.failReset = errors.New("reset: no") })
+		h.tbl.add(sameImage(102, time.Time{}))
+		h.run(scanFast)
+		if h.ctl.get(h.ctl.suspends, 102) != 1 {
+			t.Fatalf("suspends %d: an unknown start time is no proof", h.ctl.get(h.ctl.suspends, 102))
+		}
+	})
+}

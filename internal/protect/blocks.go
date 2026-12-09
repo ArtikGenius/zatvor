@@ -3,7 +3,6 @@ package protect
 import (
 	"context"
 	"errors"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -150,6 +149,8 @@ type blockState struct {
 	last  []sysapi.BlockRule
 	known bool
 	paths map[string]map[string]bool
+	// seq counts the sets the helper confirmed (setLast).
+	seq uint64
 	// begun: begin applied a first process snapshot. Nothing is read or
 	// sent before it: a held cut is adopted only for a group seen running
 	// (K11).
@@ -222,6 +223,7 @@ func (m *Manager) levelOf(g *group) hrules.Level {
 // setLast records bs as the set the helper confirmed.
 func (m *Manager) setLast(bs []sysapi.BlockRule) {
 	m.blk.last, m.blk.known = bs, true
+	m.blk.seq++
 	m.blk.paths = map[string]map[string]bool{}
 	for _, r := range bs {
 		set := map[string]bool{}
@@ -236,14 +238,40 @@ func (m *Manager) setLast(bs []sysapi.BlockRule) {
 // thing that spares a process the freeze (and bypass detection): the
 // helper is up and confirmed g's rule at lv with p's image among its
 // paths, p was not matched through its command line only, and for a cut
-// the connections of that path were reset after it joined. Any doubt is
-// "not covered" (fail closed).
+// p holds no connection from before its path was cut (cutCovers). Any
+// doubt is "not covered" (fail closed).
 func (m *Manager) coveredAt(g *group, p ptable.Proc, lv hrules.Level) bool {
 	if p.Image == "" || g.argsOnly[p.ID] || m.levelOf(g) != lv {
 		return false
 	}
+	if lv == hrules.LevelCut {
+		return m.cutCovers(g, p)
+	}
+	return m.blk.paths[g.cfg.ID][strings.ToLower(p.Image)]
+}
+
+// cutCovers: p's image is in g's confirmed cut and p can hold no
+// connection opened before: this very process (PID and creation time) was
+// reset since its path joined the cut, or it started after the set that
+// added its path was confirmed. An unknown creation time proves nothing.
+func (m *Manager) cutCovers(g *group, p ptable.Proc) bool {
+	if p.Image == "" {
+		return false
+	}
 	k := strings.ToLower(p.Image)
-	return m.blk.paths[g.cfg.ID][k] && (lv != hrules.LevelCut || g.resetPaths[k])
+	seq, ok := g.cutSeq[k]
+	if !ok || !m.blk.paths[g.cfg.ID][k] {
+		return false
+	}
+	if rs, ok := g.resetSeq[p.ID]; ok && rs >= seq {
+		return true
+	}
+	return !p.ID.Created.IsZero() && p.ID.Created.After(g.cutTime[k])
+}
+
+// needsReset: p's image is in g's cut, but p is not covered by it yet.
+func (m *Manager) needsReset(g *group, p ptable.Proc) bool {
+	return p.Image != "" && m.blk.paths[g.cfg.ID][strings.ToLower(p.Image)] && !m.cutCovers(g, p)
 }
 
 // covered: p's network is decided by the kernel for g now (cut or
@@ -252,17 +280,10 @@ func (m *Manager) covered(g *group, p ptable.Proc) bool {
 	return m.coveredAt(g, p, hrules.LevelCut) || m.coveredAt(g, p, hrules.LevelProxyOnly)
 }
 
-// cutComplete: g is confirmed cut and every path of its cut was reset.
+// cutComplete: g is confirmed cut and every process of it whose image is
+// in the cut is covered (no reset is due).
 func (m *Manager) cutComplete(g *group) bool {
-	if m.levelOf(g) != hrules.LevelCut {
-		return false
-	}
-	for k := range m.blk.paths[g.cfg.ID] {
-		if !g.resetPaths[k] {
-			return false
-		}
-	}
-	return true
+	return m.levelOf(g) == hrules.LevelCut && !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return m.needsReset(g, p) })
 }
 
 // blockPathsOf are g's paths (D3): the catalog's installed executables,
@@ -410,7 +431,7 @@ func (m *Manager) pushSet(now time.Time) error {
 		}
 	}
 	want := m.desiredSet()
-	if !m.blk.known || !equalBlocks(want, m.blk.last) {
+	if wasKnown := m.blk.known; !wasKnown || !equalBlocks(want, m.blk.last) {
 		ctx, cancel := helperCtx()
 		err := m.d.Blocker.SetBlocks(ctx, want)
 		cancel()
@@ -421,60 +442,91 @@ func (m *Manager) pushSet(now time.Time) error {
 		}
 		prev := m.blk.last
 		m.setLast(want)
-		m.markResets(prev)
+		// After a doubt (a failed call, the helper down) nothing the helper
+		// held before is trusted: every cut path joins anew.
+		m.markResets(prev, !wasKnown)
 	}
 	return m.resetConns(now)
 }
 
-// markResets keeps, for each cut group, the reset paths still in its cut
-// (a cut that is new starts with none): a path that joined the cut covers
-// nothing until its group's connections are reset (D1 step 1).
-func (m *Manager) markResets(prev []sysapi.BlockRule) {
+// markResets records, for each cut group, when each path of its cut
+// joined: a path that is new to the cut (all of them for a new cut, or
+// when fresh) joins with the set just confirmed, at the time it was
+// confirmed; a process of that path is covered only after its own
+// connections are reset, unless it started later (D1 step 1, cutCovers).
+func (m *Manager) markResets(prev []sysapi.BlockRule, fresh bool) {
+	at := m.d.Clock.Now() // after the helper confirmed the set
 	for _, g := range m.groups {
-		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut || ruleOf(prev, g.cfg.ID).Level != hrules.LevelCut {
-			g.resetPaths = nil
+		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut {
+			g.cutSeq, g.cutTime, g.resetSeq = nil, nil, nil
 			continue
 		}
+		if fresh || ruleOf(prev, g.cfg.ID).Level != hrules.LevelCut || g.cutSeq == nil {
+			g.cutSeq, g.cutTime, g.resetSeq = map[string]uint64{}, map[string]time.Time{}, map[sysapi.ProcID]uint64{}
+		}
 		cur := m.blk.paths[g.cfg.ID]
-		for k := range g.resetPaths {
+		for k := range g.cutSeq {
 			if !cur[k] {
-				delete(g.resetPaths, k)
+				delete(g.cutSeq, k)
+				delete(g.cutTime, k)
+			}
+		}
+		for k := range cur {
+			if _, ok := g.cutSeq[k]; !ok {
+				g.cutSeq[k], g.cutTime[k] = m.blk.seq, at
 			}
 		}
 	}
 }
 
-// resetConns resets the TCP connections of each cut group with a path that
-// was not reset yet; its paths count as cut only after the reset returned.
+// maxResetPIDs is the most PIDs one ResetConns call takes.
+const maxResetPIDs = 4096
+
+// resetConns resets the TCP connections of every process of a cut group
+// that its cut does not cover yet, when one of them has its image in the
+// cut (needsReset); each process counts as reset only after the call
+// returned (cutCovers).
 func (m *Manager) resetConns(now time.Time) error {
 	for _, g := range m.groups {
 		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut {
 			continue
 		}
-		cur := m.blk.paths[g.cfg.ID]
-		if !slices.ContainsFunc(slices.Collect(maps.Keys(cur)), func(k string) bool { return !g.resetPaths[k] }) {
+		for id := range g.resetSeq {
+			if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id }) {
+				delete(g.resetSeq, id)
+			}
+		}
+		if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return m.needsReset(g, p) }) {
 			continue
 		}
+		var ids []sysapi.ProcID
 		var pids []int
 		for _, p := range g.procs {
-			if p.ID.PID > 0 && !slices.Contains(pids, p.ID.PID) {
+			if p.ID.PID <= 0 || m.cutCovers(g, p) {
+				continue
+			}
+			if !slices.Contains(pids, p.ID.PID) {
+				if len(pids) == maxResetPIDs {
+					continue // left uncovered: frozen, and reset on a later scan
+				}
 				pids = append(pids, p.ID.PID)
 			}
+			ids = append(ids, p.ID)
 		}
-		if len(pids) > 4096 {
-			pids = pids[:4096]
+		if len(pids) == 0 {
+			continue
 		}
-		if len(pids) > 0 {
-			ctx, cancel := helperCtx()
-			err := m.d.Blocker.ResetConns(ctx, pids)
-			cancel()
-			if err != nil {
-				m.blk.retryAt = now.Add(helperRetry)
-				m.d.Logf("protect: group %q: the helper did not reset its connections (%s)", g.cfg.ID, cutError(err))
-				return err
-			}
+		ctx, cancel := helperCtx()
+		err := m.d.Blocker.ResetConns(ctx, pids)
+		cancel()
+		if err != nil {
+			m.blk.retryAt = now.Add(helperRetry)
+			m.d.Logf("protect: group %q: the helper did not reset its connections (%s)", g.cfg.ID, cutError(err))
+			return err
 		}
-		g.resetPaths = maps.Clone(cur)
+		for _, id := range ids {
+			g.resetSeq[id] = m.blk.seq
+		}
 	}
 	return nil
 }
@@ -498,7 +550,7 @@ func (m *Manager) readHeld(now time.Time) error {
 	}
 	m.blk.read = true
 	m.setLast(held)
-	m.markResets(nil) // a held cut is reset again before it covers anything
+	m.markResets(nil, true) // a held cut is reset again before it covers anything
 	for _, g := range m.groups {
 		if g.run != nil || ruleOf(held, g.cfg.ID).Level != hrules.LevelCut {
 			continue

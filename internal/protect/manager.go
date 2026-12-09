@@ -171,12 +171,18 @@ type group struct {
 	// run is set for an ad-hoc "zatvor run" group (not in settings).
 	run *runState
 
-	// Network blocks (blocks.go). resetPaths: the paths (lower-case) of its
-	// confirmed cut whose connections were reset since they joined it; only
-	// they cover a process at "cut". cutErr: why the last cut failed or is
-	// not complete (what it does not cover is frozen instead).
-	resetPaths map[string]bool
-	cutErr     string
+	// Network blocks (blocks.go). cutSeq and cutTime: for each path
+	// (lower-case) of its confirmed cut, the confirmed set it joined in
+	// (blockState.seq) and the time that set was confirmed; resetSeq: for
+	// each process whose connections were reset, the confirmed set then in
+	// force. A process counts as cut only if it was reset since its path
+	// joined, or it started after that (cutCovers). cutErr: why the last
+	// cut failed or is not complete (what it does not cover is frozen
+	// instead).
+	cutSeq   map[string]uint64
+	cutTime  map[string]time.Time
+	resetSeq map[sysapi.ProcID]uint64
+	cutErr   string
 	// static are the paths of its configuration, seen the images of its
 	// trees by lower-case path (D3); argsOnly the processes of trees whose
 	// root matched only through its command line, which no path can block;
