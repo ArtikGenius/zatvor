@@ -663,3 +663,26 @@ func TestHoldLeavesEntryAlone(t *testing.T) {
 		t.Fatalf("journal g after release and resume = %v, want empty", got)
 	}
 }
+
+// ResumeOnly resumes only the named entries of the group (by PID and
+// creation time); the rest stay frozen and journaled.
+func TestResumeOnly(t *testing.T) {
+	pc := newFake()
+	f, path := newFreezer(t, pc)
+	f.Freeze("g", []ptable.Proc{proc(100, 4), proc(101, 100), proc(102, 100)})
+	f.Freeze("other", []ptable.Proc{proc(200, 4)})
+	stale := proc(102, 100).ID
+	stale.Created = stale.Created.Add(time.Second) // another process with that PID
+	if err := f.ResumeOnly("g", proc(101, 100).ID, stale, proc(200, 4).ID); err != nil {
+		t.Fatalf("ResumeOnly: %v", err)
+	}
+	if got := pc.callsString(); got != "suspend 100, suspend 101, suspend 102, suspend 200, resume 101" {
+		t.Fatalf("calls = %s", got)
+	}
+	if got := entryPIDs(journal(t, path), "g"); !slices.Equal(got, []int{100, 102}) {
+		t.Fatalf("journal g = %v, want 100 102", got)
+	}
+	if err := f.ResumeOnly("g"); err != nil || len(pc.Calls()) != 5 {
+		t.Fatalf("an empty ResumeOnly acted: %v", err)
+	}
+}

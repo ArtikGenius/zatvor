@@ -250,7 +250,20 @@ func rootFirst(procs []ptable.Proc) []ptable.Proc {
 // An entry whose Resume failed otherwise stays, and the error is returned.
 // A group with no entries is a no-op.
 func (f *Freezer) Resume(group string) error {
-	_, err := f.act(group, "resume", f.pc.Resume)
+	_, err := f.act(group, "resume", nil, f.pc.Resume)
+	return err
+}
+
+// ResumeOnly is Resume for the entries of group among ids only (matched
+// with their creation time); the group's other entries stay frozen.
+func (f *Freezer) ResumeOnly(group string, ids ...sysapi.ProcID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	only := func(id sysapi.ProcID) bool {
+		return slices.ContainsFunc(ids, func(x sysapi.ProcID) bool { return sameProc(x, id) })
+	}
+	_, err := f.act(group, "resume", only, f.pc.Resume)
 	return err
 }
 
@@ -258,17 +271,19 @@ func (f *Freezer) Resume(group string) error {
 // still frozen: never Resume first. It returns how many it terminated.
 // Entries are removed like in Resume.
 func (f *Freezer) Close(group string) (closed int, err error) {
-	return f.act(group, "terminate", f.pc.Terminate)
+	return f.act(group, "terminate", nil, f.pc.Terminate)
 }
 
-func (f *Freezer) act(group, what string, do func(sysapi.ProcID) error) (done int, err error) {
+// act does do to the entries of group (only those only accepts, when not
+// nil).
+func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func(sysapi.ProcID) error) (done int, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var errs []error
 	changed := false
 	kept := f.entries[:0:0]
 	for _, e := range f.entries {
-		if e.Group != group || f.isHeld(e.ID) {
+		if e.Group != group || f.isHeld(e.ID) || only != nil && !only(e.ID) {
 			kept = append(kept, e)
 			continue
 		}
