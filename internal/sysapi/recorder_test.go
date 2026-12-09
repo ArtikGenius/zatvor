@@ -2,6 +2,7 @@ package sysapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -118,5 +119,41 @@ func TestRecorderPerConnection(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], `"conn":"Office VPN"`) || !strings.Contains(lines[1], `"auto_detect":true`) {
 		t.Fatalf("set_conn args = %s, want conn and state", lines[1])
+	}
+}
+
+func TestRecorderRecordsBlocks(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRecorder(&buf)
+	bs := []BlockRule{{Group: "claude", Paths: []string{`C:\a\claude.exe`}, Level: "cut"}}
+	if err := r.SetBlocks(context.Background(), bs); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ResetConns(context.Background(), []int{42}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Elevated().Suspend(ProcID{PID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var e struct {
+			Op   string          `json:"op"`
+			Args json.RawMessage `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(l), &e); err != nil {
+			t.Fatal(err)
+		}
+		ops = append(ops, e.Op)
+		if e.Op == "blocks.set" && !strings.Contains(string(e.Args), `"claude"`) {
+			t.Errorf("blocks.set args: %s", e.Args)
+		}
+	}
+	if strings.Join(ops, ",") != "blocks.set,conns.reset,proc.suspend" {
+		t.Fatalf("ops = %v", ops)
+	}
+	st := r.Status()
+	if st.State != StatusAbsent || st.Reason != ReasonSafeMode {
+		t.Fatalf("status = %+v", st)
 	}
 }

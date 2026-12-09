@@ -1,6 +1,7 @@
 package sysapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"slices"
@@ -17,10 +18,11 @@ type Recorder struct {
 	w     io.Writer
 	proxy ProxyState            // LAN settings
 	conns map[string]ProxyState // RAS entries set through SetConn
+	since time.Time
 }
 
 // NewRecorder returns a Recorder that logs to w.
-func NewRecorder(w io.Writer) *Recorder { return &Recorder{w: w} }
+func NewRecorder(w io.Writer) *Recorder { return &Recorder{w: w, since: time.Now()} }
 
 type entry struct {
 	TS   string `json:"ts"`
@@ -112,3 +114,30 @@ func (r *Recorder) proc(op string, id ProcID) error {
 	defer r.mu.Unlock()
 	return r.record(op, id)
 }
+
+// SetBlocks records the desired set; nothing is blocked.
+func (r *Recorder) SetBlocks(_ context.Context, bs []BlockRule) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if bs == nil {
+		bs = []BlockRule{}
+	}
+	return r.record("blocks.set", map[string]any{"blocks": bs})
+}
+
+// ResetConns records the call; no connection is touched.
+func (r *Recorder) ResetConns(_ context.Context, pids []int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.record("conns.reset", map[string]any{"pids": pids})
+}
+
+// Elevated is the Recorder itself: the process calls are only recorded.
+func (r *Recorder) Elevated() ProcessControl { return r }
+
+// Status is absent with reason safe_mode: there is no helper to ask.
+func (r *Recorder) Status() HelperStatus {
+	return HelperStatus{State: StatusAbsent, Reason: ReasonSafeMode, Since: r.since}
+}
+
+var _ NetBlocker = (*Recorder)(nil)
