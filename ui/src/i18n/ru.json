@@ -109,6 +109,7 @@
   "protect.app.proxy_only": "только через Затвор",
   "protect.app.needs_devtools": "без «Маршрутизации для инструментов» у программы нет сети",
   "protect.app.not_blockable_args": "найдена по командной строке: сеть не отключить, ставится на паузу",
+  "protect.app.close_pending": "Не закрылась: ждёт ответа в окне программы",
   "protect.cutError.helper_unavailable": "служба Затвора недоступна: программы поставлены на паузу",
   "protect.cutError.helper_timeout": "служба Затвора не ответила вовремя: программы поставлены на паузу",
   "protect.cutError.helper_failed": "служба Затвора не смогла отключить сеть: программы поставлены на паузу",

@@ -109,7 +109,9 @@ type Deps struct {
 	// daemon's netwatch start returned without error); nil: it does.
 	NetwatchOK func() bool
 	// Blocker is the privileged helper's per-app network blocking (stage
-	// 3a); nil: none, every OnProblem value acts as freeze (D1).
+	// 3a); nil: none, every OnProblem value acts as freeze (D1). New also
+	// hands it to the Freezer, which acts through it on the processes our
+	// own handle may not touch (R3.8).
 	Blocker sysapi.NetBlocker
 	// OnChange is told every new View (the daemon publishes the SSE event;
 	// the API coalesces it). Called with the manager's lock held: it must
@@ -183,6 +185,13 @@ type group struct {
 	cutTime  map[string]time.Time
 	resetSeq map[sysapi.ProcID]uint64
 	cutErr   string
+	// Polite close (polite.go, D6): closing while one waits for the
+	// processes to exit; closeAgain: a Close came meanwhile and runs after
+	// it; pending: the processes the last one left running (cut, shown as
+	// close_pending) while the group stays closed.
+	closing    bool
+	closeAgain bool
+	pending    []sysapi.ProcID
 	// static are the paths of its configuration, seen the images of its
 	// trees by lower-case path (D3); argsOnly the processes of trees whose
 	// root matched only through its command line, which no path can block;
@@ -312,6 +321,8 @@ type Manager struct {
 	kick    chan struct{}
 
 	blk blockState
+	// elevHelper: the helper was ok at the last process scan (R3.8).
+	elevHelper bool
 
 	lastView View
 	// loop state, read by tests through the lock
@@ -351,6 +362,9 @@ func New(d Deps) *Manager {
 	}
 	if d.Save == nil {
 		d.Save = func(settings.Protection) error { return nil }
+	}
+	if d.Blocker != nil {
+		d.Freezer.SetHelper(d.Blocker) // R3.8: elevated apps through the helper
 	}
 	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{}, runs: map[string]*runRec{}, wantGroups: map[string]bool{},
 		results: make(chan roundResult, 4), kick: make(chan struct{}, 1), routeDue: true, dnsDue: true, sysEnv: os.Getenv}
@@ -666,6 +680,8 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 		}
 	}
 	frozen := m.d.Freezer.Frozen()
+	helperUp := m.helperOK()
+	defer func() { m.elevHelper = helperUp }()
 	for gi, g := range m.groups {
 		wasLive := g.liveApps()
 		g.appProcs = make([][]ptable.Proc, len(g.cfg.Apps))
@@ -721,8 +737,11 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 				delete(g.elevated, id)
 			}
 		}
+		if helperUp && !m.elevHelper {
+			clear(g.elevated) // what our own handle could not touch goes through the helper now (R3.8)
+		}
 		for _, p := range g.procs {
-			if p.Elevated {
+			if p.Elevated && !helperUp {
 				g.elevated[p.ID] = true
 			}
 		}
@@ -730,6 +749,7 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 			return !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return sameID(p.ID, id) })
 		}
 		g.closed = slices.DeleteFunc(g.closed, gone)
+		g.pending = slices.DeleteFunc(g.pending, gone)
 		g.failed = slices.DeleteFunc(g.failed, func(f failedFreeze) bool { return gone(f.id) })
 		running := len(g.procs) > 0
 		switch {
@@ -875,11 +895,13 @@ func (g *group) failedAt(id sysapi.ProcID) int {
 }
 
 // candidates are the group's processes the freezer may act on: not the
-// ones the last close ended, and not elevated ones it cannot touch.
+// ones the last close ended, and not elevated ones it cannot touch (a
+// process the table marks elevated is in g.elevated while the helper is not
+// ok; with the helper it is frozen through it, R3.8).
 func (g *group) candidates() []ptable.Proc {
 	var out []ptable.Proc
 	for _, p := range g.procs {
-		if !slices.ContainsFunc(g.closed, func(id sysapi.ProcID) bool { return sameID(id, p.ID) }) && !g.elevated[p.ID] && !p.Elevated {
+		if !slices.ContainsFunc(g.closed, func(id sysapi.ProcID) bool { return sameID(id, p.ID) }) && !g.elevated[p.ID] {
 			out = append(out, p)
 		}
 	}
@@ -1277,24 +1299,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 		case fsm.Resume:
 			m.liftThenResume(g, now)
 		case fsm.Close:
-			if m.cuts(g) {
-				// Under a cut the group may run unfrozen; until the polite
-				// close (Task 7) a close is the stage 2 one: terminate while
-				// frozen, never resumed first (ruling P3).
-				m.freeze(g, g.targets(now), now)
-			}
-			g.closed = append(g.closed, m.d.Freezer.Frozen()[g.cfg.ID]...)
-			n, err := m.d.Freezer.Close(g.cfg.ID)
-			if err != nil {
-				m.d.Logf("protect: close group: %v", err)
-			}
-			if g.run != nil && n > 0 {
-				g.run.rec.closed = true // "zatvor run" exits 75
-				m.saveRuns(now, true)   // a restart before the CLI reads it keeps it
-			}
-			if names := g.runningNames(m.cat); n > 0 && len(names) > 0 {
-				m.d.Record(history.Event{At: now, Kind: history.KindClosed, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
-			}
+			m.closeGroup(g, now) // polite under a complete cut (D6), else stage 2
 		case fsm.WantProbe:
 			m.wantProbe = true
 		}
@@ -1302,6 +1307,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 	if st := g.fsm.View().State; st != fsm.StateSuspect && st != fsm.StateClosed {
 		g.failed, g.failNoted = nil, false // the episode is over
 		g.cutErr = ""
+		m.endPending(g) // what a polite close left runs on normally
 	}
 }
 
@@ -2196,7 +2202,7 @@ func (m *Manager) view() View {
 		noAutoClose := m.blockOnly(g) && !m.frozenCovered(g) // D1: "block" closes nothing by itself
 		gv := GroupView{ID: g.cfg.ID, Name: g.cfg.Name, State: fv.State, Since: fv.Since, CloseAt: fv.CloseAt, Reason: fv.Reason,
 			Kept:      fv.State == fsm.StateSuspect && fv.CloseAt == nil && !m.p.KeepFrozen && !noAutoClose,
-			Isolation: m.isolation(g), Level: string(m.levelOf(g)), CutError: g.cutErr, Apps: []AppView{}}
+			Isolation: m.isolation(g), Level: string(m.levelOf(g)), CutError: g.cutErr, Closing: g.closing, Apps: []AppView{}}
 		frozen := m.d.Freezer.Frozen()[g.cfg.ID]
 		for ai, ref := range g.cfg.Apps {
 			var procs []ptable.Proc
@@ -2270,7 +2276,11 @@ func (m *Manager) appStatus(g *group, st fsm.State, ref settings.AppRef, procs [
 		return StatusClosed
 	case len(procs) == 0:
 		return StatusNotRunning
-	case slices.ContainsFunc(procs, func(p ptable.Proc) bool { return g.elevated[p.ID] || p.Elevated }):
+	case slices.ContainsFunc(procs, func(p ptable.Proc) bool {
+		return slices.ContainsFunc(g.pending, func(id sysapi.ProcID) bool { return sameID(id, p.ID) })
+	}):
+		return StatusClosePending // D6: a polite close left it running, cut
+	case slices.ContainsFunc(procs, func(p ptable.Proc) bool { return g.elevated[p.ID] || p.Elevated && !m.helperOK() }):
 		return StatusElevated
 	case (st == fsm.StateSuspect || st == fsm.StateClosed) &&
 		slices.ContainsFunc(procs, func(p ptable.Proc) bool {
@@ -2279,7 +2289,7 @@ func (m *Manager) appStatus(g *group, st fsm.State, ref settings.AppRef, procs [
 		return StatusFreezeFailed
 	case level != hrules.LevelNone && slices.ContainsFunc(procs, func(p ptable.Proc) bool { return g.argsOnly[p.ID] }):
 		return StatusNotBlockableArgs // D3: matched by its command line, frozen instead
-	case st == fsm.StateSuspect && all(hrules.LevelCut):
+	case (st == fsm.StateSuspect || st == fsm.StateClosed) && all(hrules.LevelCut):
 		return StatusCut
 	case st == fsm.StateSuspect:
 		return StatusFrozen // a frozen app with an old connection is frozen (AppView.Bypass says it)

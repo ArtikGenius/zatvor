@@ -30,6 +30,10 @@ const (
 	// executable cannot be blocked without blocking every other run of it,
 	// so it is frozen instead (D3).
 	StatusNotBlockableArgs = "not_blockable_args"
+	// StatusClosePending: a polite close (D6) asked it to close and it did
+	// not within 30 s («Не закрылась: ждёт ответа в окне программы»); it
+	// runs on with its network cut. Never terminated.
+	StatusClosePending = "close_pending"
 )
 
 // View warnings (stable codes the UI words).
@@ -95,8 +99,11 @@ type GroupView struct {
 	Level string `json:"level,omitempty"`
 	// CutError is why its network could not be cut, so it was frozen
 	// instead: helper_unavailable, helper_timeout or helper_failed.
-	CutError string    `json:"cutError,omitempty"`
-	Apps     []AppView `json:"apps"`
+	CutError string `json:"cutError,omitempty"`
+	// Closing: a polite close (D6) is waiting for its apps to exit (up to
+	// 30 s); its network stays cut meanwhile.
+	Closing bool      `json:"closing,omitempty"`
+	Apps    []AppView `json:"apps"`
 }
 
 // AppView is one app of a group.

@@ -67,3 +67,19 @@ func TestViewJSONBlockFields(t *testing.T) {
 		}
 	}
 }
+
+// D6: a polite close in progress and what it left reach the UI.
+func TestViewJSONPoliteClose(t *testing.T) {
+	b, err := json.Marshal(GroupView{ID: "ai", Closing: true, Apps: []AppView{{ID: "claude", Status: StatusClosePending}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"closing":true`, `"status":"close_pending"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s missing in %s", want, b)
+		}
+	}
+	if b, _ := json.Marshal(GroupView{ID: "x"}); strings.Contains(string(b), "closing") {
+		t.Errorf("closing set on a group that is not closing: %s", b)
+	}
+}

@@ -83,6 +83,7 @@ type fakeBlocker struct {
 	held      []sysapi.BlockRule
 	readErr   error
 	reads     int
+	elev      sysapi.ProcessControl // Elevated(); nil: none
 }
 
 func (f *fakeBlocker) SetBlocks(_ context.Context, bs []sysapi.BlockRule) error {
@@ -112,7 +113,14 @@ func (f *fakeBlocker) HeldBlocks(context.Context) ([]sysapi.BlockRule, error) {
 	return slices.Clone(f.held), f.readErr
 }
 
-func (f *fakeBlocker) Elevated() sysapi.ProcessControl { return nil }
+func (f *fakeBlocker) Elevated() sysapi.ProcessControl {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.elev == nil {
+		return nil
+	}
+	return f.elev
+}
 
 func (f *fakeBlocker) Status() sysapi.HelperStatus {
 	f.mu.Lock()
@@ -392,7 +400,7 @@ func TestQuitPolicies(t *testing.T) {
 	}{
 		{settings.OnQuitKeep, false, true, 0, 0},
 		{settings.OnQuitResume, false, false, 0, 0},
-		{settings.OnQuitClose, false, false, 1, 1},
+		{settings.OnQuitClose, false, false, 0, 0}, // polite (D6): nothing frozen or terminated
 		{settings.OnQuitClose, true, true, 0, 0},
 	} {
 		t.Run(fmt.Sprintf("%s keep=%v", tc.policy, tc.keep), func(t *testing.T) {
@@ -412,6 +420,9 @@ func TestQuitPolicies(t *testing.T) {
 			}
 			if h.ctl.get(h.ctl.closes, 100) != tc.closed || h.ctl.get(h.ctl.suspends, 100) != tc.suspend {
 				t.Fatalf("closes %d suspends %d", h.ctl.get(h.ctl.closes, 100), h.ctl.get(h.ctl.suspends, 100))
+			}
+			if asked := len(h.polite.calls()) > 0; asked != (tc.policy == settings.OnQuitClose && !tc.keep) {
+				t.Fatalf("polite close asked %v", h.polite.calls())
 			}
 			n := len(blk.allSets())
 			h.run(5 * time.Second)
@@ -795,16 +806,20 @@ func TestNoPushBeforeBegin(t *testing.T) {
 }
 
 // M2: OnQuit "close" keeps the cut of a group a process of which survives
-// the close (its freeze failed, so it was never terminated).
+// the close: under a complete cut the polite close (D6) left it running,
+// and nothing terminates it.
 func TestQuitCloseKeepsCutForSurvivor(t *testing.T) {
 	blk := &fakeBlocker{}
 	p := tunnelMode(pathGroup("claude", claudeExe))
 	p.OnQuit = settings.OnQuitClose
 	h := newHarness(t, p, withBlocker(blk))
-	h.ctl.failSuspend = map[int]error{100: errors.New("access denied")}
+	h.polite.remain[100] = true // a "save?" prompt
 	h.tbl.set(proc(100, claudeExe))
 	cutByTunnelLoss(t, h)
 	h.m.QuitBlocks()
+	if h.ctl.get(h.ctl.closes, 100) != 0 {
+		t.Fatal("a process the polite close left was terminated")
+	}
 	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelCut {
 		t.Fatalf("the cut was lifted over a running process: %+v", bs)
 	}
@@ -1098,24 +1113,24 @@ func TestCutErrorClearsOnRecovery(t *testing.T) {
 }
 
 // Item 5: OnQuit "close" looks at the processes as they are at the quit,
-// not at the last scan: one started since is closed with the group, and one
-// that cannot be frozen keeps the cut.
+// not at the last scan: one started since is closed with the group (its
+// path joins the cut and it is reset first, so the close is polite), and
+// one that does not close keeps the cut.
 func TestQuitCloseSeesLateProcess(t *testing.T) {
 	for _, failing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("freeze fails %v", failing), func(t *testing.T) {
+		t.Run(fmt.Sprintf("late stays %v", failing), func(t *testing.T) {
 			blk := &fakeBlocker{}
 			p := tunnelMode(pathGroup("claude", claudeExe))
 			p.OnQuit = settings.OnQuitClose
 			h := newHarness(t, p, withBlocker(blk))
 			h.tbl.set(proc(100, claudeExe))
 			cutByTunnelLoss(t, h)
-			if failing {
-				h.ctl.mu.Lock()
-				h.ctl.failSuspend = map[int]error{102: errors.New("access denied")}
-				h.ctl.mu.Unlock()
-			}
+			h.polite.remain[102] = failing
 			h.tbl.add(kid(102, `C:\Apps\Claude\resources\late.exe`)) // no scan sees it
 			h.m.QuitBlocks()
+			if asked := h.polite.calls(); len(asked) != 1 || len(asked[0]) != 2 {
+				t.Fatalf("polite close asked %v, want claude and the late process", asked)
+			}
 			cut := levelIn(mustLast(t, blk), "claude") == hrules.LevelCut
 			if failing {
 				if !cut {
@@ -1123,7 +1138,7 @@ func TestQuitCloseSeesLateProcess(t *testing.T) {
 				}
 				return
 			}
-			if cut || h.ctl.get(h.ctl.closes, 102) != 1 || h.ctl.get(h.ctl.closes, 100) != 1 {
+			if cut || h.ctl.get(h.ctl.closes, 102) != 0 || h.ctl.get(h.ctl.closes, 100) != 0 {
 				t.Fatalf("cut %v closes: late %d claude %d", cut, h.ctl.get(h.ctl.closes, 102), h.ctl.get(h.ctl.closes, 100))
 			}
 		})

@@ -350,6 +350,7 @@ type harness struct {
 	gwErr   error
 	own     match.Own
 	holds   *fakeHolds
+	polite  *fakePolite
 	devOn   atomic.Bool // dev-tools routing (Deps.DevToolsOn)
 }
 
@@ -362,6 +363,7 @@ func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
 		dir: t.TempDir(), gwErr: netwatch.ErrNoGateway}
 	h.pc = h.ctl
 	h.holds = &fakeHolds{h: h}
+	h.polite = &fakePolite{remain: map[int]bool{}}
 	cur := p
 	d := Deps{
 		Settings: func() settings.Protection { return cur },
@@ -406,6 +408,7 @@ func newHarness(t *testing.T, p settings.Protection, opts ...hopt) *harness {
 		}
 		d.Freezer = fz
 	}
+	d.Freezer.SetPoliteClose(h.polite.close)
 	h.m = New(d)
 	return h
 }
@@ -593,3 +596,42 @@ func (k *fakeHold) Exited() (time.Time, bool) {
 }
 
 func (k *fakeHold) Close() { k.f.mu.Lock(); k.f.closed++; k.f.mu.Unlock() }
+
+// ---- fake polite close (never touches a process) ----
+
+// fakePolite stands in for politeclose.Close: every process closes except
+// the PIDs in remain; with gate set it waits until the gate is closed.
+type fakePolite struct {
+	mu     sync.Mutex
+	remain map[int]bool
+	gate   chan struct{}
+	asked  [][]sysapi.ProcID
+	grace  time.Duration
+}
+
+func (f *fakePolite) close(ids []sysapi.ProcID, grace time.Duration) (closed, remaining []sysapi.ProcID) {
+	f.mu.Lock()
+	f.asked = append(f.asked, slices.Clone(ids))
+	f.grace = grace
+	gate := f.gate
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range ids {
+		if f.remain[id.PID] {
+			remaining = append(remaining, id)
+		} else {
+			closed = append(closed, id)
+		}
+	}
+	return closed, remaining
+}
+
+func (f *fakePolite) calls() [][]sysapi.ProcID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.asked)
+}

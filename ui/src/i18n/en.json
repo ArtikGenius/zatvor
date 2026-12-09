@@ -109,6 +109,7 @@
   "protect.app.proxy_only": "only through Zatvor",
   "protect.app.needs_devtools": "without \"Developer tools\" routing this app has no network",
   "protect.app.not_blockable_args": "matched by its command line: its network cannot be cut, it is paused",
+  "protect.app.close_pending": "Did not close: waiting for an answer in its window",
   "protect.cutError.helper_unavailable": "the Zatvor service is unavailable: the apps were paused instead",
   "protect.cutError.helper_timeout": "the Zatvor service did not answer in time: the apps were paused instead",
   "protect.cutError.helper_failed": "the Zatvor service could not cut the network: the apps were paused instead",

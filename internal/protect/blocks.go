@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	hrules "github.com/ArtikGenius/zatvor/internal/helper/rules"
@@ -186,7 +187,13 @@ func (m *Manager) cuts(g *group) bool {
 
 // wantLevel is the level g should have now (D2).
 func (m *Manager) wantLevel(g *group) hrules.Level {
-	if g.run != nil || !m.p.Enabled {
+	if g.run != nil {
+		return hrules.LevelNone
+	}
+	if g.closing {
+		return hrules.LevelCut // D6: never lifted while a polite close waits
+	}
+	if !m.p.Enabled {
 		return hrules.LevelNone
 	}
 	switch g.fsm.View().State {
@@ -603,6 +610,7 @@ func (m *Manager) syncBlocks(now time.Time) {
 	}
 	for _, g := range m.groups {
 		m.thawCovered(g, now)
+		m.holdPending(g, now)
 		m.configureFSM(g)
 	}
 }
@@ -714,13 +722,16 @@ func (m *Manager) isolation(g *group) string {
 
 // QuitBlocks applies Protection.OnQuit to the groups that are cut when the
 // user quits (D4): "keep" leaves their cut until Zatvor starts again,
-// "resume" lifts it, and "close" closes them (while frozen, as in stage 2;
-// with KeepFrozen they stay cut, like frozen apps stay frozen; a group with
-// a process that survived the close stays cut too). "close" first reads
-// the process table afresh, so a process that started after the last scan
-// is closed too or keeps the cut; when that read fails every cut stays.
-// Every other block is lifted. Only the user's quit calls it; nothing is
-// sent after it.
+// "resume" lifts it, and "close" closes them: politely when the cut covers
+// every process of the group (D6; it waits up to 30 s, off the lock), else
+// while frozen as in stage 2. With KeepFrozen they stay cut, like frozen
+// apps stay frozen; a group with a process that survived the close stays
+// cut too, and so does a group whose polite close is still under way.
+// "close" first reads the process table afresh, so a process that started
+// after the last scan is closed too or keeps the cut; when that read fails
+// every cut stays. Every other block is lifted. Only the user's quit calls
+// it; the scan loop sends nothing from its start on, and nothing is sent
+// after it.
 func (m *Manager) QuitBlocks() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -742,16 +753,30 @@ func (m *Manager) QuitBlocks() {
 			m.applyProcs(now, procs)
 		}
 	}
-	var final []sysapi.BlockRule
+	type politeJob struct {
+		g                 *group
+		ids               []sysapi.ProcID
+		closed, remaining []sysapi.ProcID
+		err               error
+	}
+	var jobs []*politeJob
+	keeps := map[*group]bool{}
 	for _, g := range m.groups {
 		if g.run != nil || m.heldLevel(g) != hrules.LevelCut {
 			continue
 		}
-		keep := policy == settings.OnQuitKeep
-		if policy == settings.OnQuitClose {
-			if m.p.KeepFrozen || !seen {
+		keep := policy == settings.OnQuitKeep || g.closing // D6: never lifted while a polite close waits
+		if policy == settings.OnQuitClose && !keep {
+			switch {
+			case m.p.KeepFrozen || !seen:
 				keep = true
-			} else {
+			case m.politeOK(g):
+				ids := g.politeIDs()
+				g.closing = true
+				g.closed = addIDs(g.closed, ids...)
+				jobs = append(jobs, &politeJob{g: g, ids: ids})
+				continue // decided by its outcome
+			default:
 				m.freeze(g, g.targets(now), now)
 				frozen := m.d.Freezer.Frozen()[g.cfg.ID]
 				// A process that is not frozen is not terminated: it would
@@ -768,7 +793,36 @@ func (m *Manager) QuitBlocks() {
 				}
 			}
 		}
-		if keep {
+		keeps[g] = keep
+	}
+	// From here on the scan loop sends nothing: the helper keeps the set it
+	// holds while the polite closes wait.
+	m.blk.quitting = true
+	if len(jobs) > 0 {
+		m.mu.Unlock()
+		var wg sync.WaitGroup
+		for _, j := range jobs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				j.closed, j.remaining, j.err = m.d.Freezer.ClosePolitely(j.g.cfg.ID, j.ids)
+			}()
+		}
+		wg.Wait()
+		m.mu.Lock()
+		for _, j := range jobs {
+			j.g.closing = false
+			if j.err != nil {
+				m.d.Logf("protect: quit: polite close: %v", j.err)
+			}
+			j.g.closed = addIDs(addIDs(j.g.closed, j.closed...), j.remaining...)
+			j.g.pending = slices.Clone(j.remaining)
+			keeps[j.g] = len(j.remaining) > 0 || j.err != nil // what did not close stays cut
+		}
+	}
+	var final []sysapi.BlockRule
+	for _, g := range m.groups {
+		if keeps[g] && m.heldLevel(g) == hrules.LevelCut {
 			final = append(final, ruleOf(m.blk.last, g.cfg.ID))
 		}
 	}
@@ -786,7 +840,6 @@ func (m *Manager) QuitBlocks() {
 		}
 		cancel()
 	}
-	m.blk.quitting = true
 }
 
 // broadDir (ruling R6-4): dir (from installDir) is a folder that holds
