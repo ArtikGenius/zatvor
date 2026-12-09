@@ -51,6 +51,7 @@ const (
 
 var (
 	errBlocksQuitting = errors.New("protect: quitting, the blocks are settled")
+	errBlocksNotYet   = errors.New("protect: no process snapshot applied yet")
 	errBlocksLater    = errors.New("protect: a helper call failed a moment ago")
 	errNotCut         = errors.New("protect: the cut is not confirmed")
 )
@@ -149,6 +150,10 @@ type blockState struct {
 	last  []sysapi.BlockRule
 	known bool
 	paths map[string]map[string]bool
+	// begun: begin applied a first process snapshot. Nothing is read or
+	// sent before it: a held cut is adopted only for a group seen running
+	// (K11).
+	begun bool
 	// read: the blocks an earlier run left with the helper were read (or
 	// there is no way to read them). Nothing is sent before that, so a cut
 	// that outlived a crash is never lifted without a fresh ok verdict (K11).
@@ -351,7 +356,7 @@ func cutError(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return cutErrTimeout
-	case errors.Is(err, sysapi.ErrHelperUnavailable), errors.Is(err, errBlocksLater), errors.Is(err, errBlocksQuitting):
+	case errors.Is(err, sysapi.ErrHelperUnavailable), errors.Is(err, errBlocksLater), errors.Is(err, errBlocksQuitting), errors.Is(err, errBlocksNotYet):
 		return cutErrUnavailable
 	}
 	return cutErrFailed
@@ -369,7 +374,7 @@ func (m *Manager) pushBlocks(now time.Time) error {
 // covered the reason, unless it has one; with no helper installed there is
 // nothing to say (stage 2 as before).
 func (m *Manager) noteCutErrors(err error) {
-	if m.d.Blocker == nil || m.blk.quitting ||
+	if m.d.Blocker == nil || m.blk.quitting || !m.blk.begun ||
 		(!m.helperOK() && m.d.Blocker.Status().State == sysapi.StatusAbsent) {
 		return
 	}
@@ -391,6 +396,8 @@ func (m *Manager) pushSet(now time.Time) error {
 	switch {
 	case m.blk.quitting:
 		return errBlocksQuitting
+	case !m.blk.begun:
+		return errBlocksNotYet
 	case !m.helperOK():
 		m.blk.known = false // what it holds when it is back is unknown
 		return sysapi.ErrHelperUnavailable

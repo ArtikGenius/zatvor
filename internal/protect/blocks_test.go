@@ -764,3 +764,32 @@ func TestAppChangeKeepsRunningPaths(t *testing.T) {
 		t.Fatalf("suspends: child %d claude %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
 	}
 }
+
+// M1: a command before the first scan sends nothing and reads nothing: a
+// cut the helper holds is adopted with the group running, never lifted.
+func TestNoPushBeforeBegin(t *testing.T) {
+	blk := &fakeBlocker{held: []sysapi.BlockRule{{Group: "claude", Paths: []string{claudeExe}, Level: hrules.LevelCut}}}
+	p := tunnelMode(pathGroup("claude", claudeExe))
+	h := newHarness(t, p, withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	if err := h.m.Configure(p); err != nil {
+		t.Fatal(err)
+	}
+	if blk.reads != 0 || len(blk.allSets()) != 0 {
+		t.Fatalf("before begin: reads %d sets %d", blk.reads, len(blk.allSets()))
+	}
+	gate := make(chan struct{})
+	h.setGate(gate)
+	h.start()
+	h.run(3 * time.Second)
+	for _, c := range blk.allSets() {
+		if levelIn(c.bs, "claude") != hrules.LevelCut {
+			t.Fatalf("lifted before a fresh check: %+v", c.bs)
+		}
+	}
+	if g := h.group("claude"); g.State != fsm.StateSuspect || g.Isolation != "cut" {
+		t.Fatalf("view %+v", g)
+	}
+	h.setGate(nil)
+	close(gate)
+}

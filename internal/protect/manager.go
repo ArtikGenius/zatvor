@@ -530,6 +530,7 @@ func (m *Manager) adopt(now time.Time, procs []ptable.Proc) {
 		}
 	}
 	m.applyProcs(now, procs)
+	m.blk.begun = true // the helper's held blocks can be read against it (K11)
 	for id := range adopted {
 		g := m.find(id)
 		if g == nil || g.fsm.View().State == fsm.StateOff || g.fsm.View().State == fsm.StatePaused {
