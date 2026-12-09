@@ -31,6 +31,11 @@ const (
 // requestTimeout bounds one request/response exchange.
 const requestTimeout = 15 * time.Second
 
+// elevatedTimeout bounds one process op through the helper (Elevated): a
+// freeze or close waits on it, so it gives up sooner than other requests.
+// A variable for tests.
+var elevatedTimeout = 10 * time.Second
+
 // Conn is one connection to the helper.
 type Conn interface {
 	io.ReadWriteCloser
@@ -423,7 +428,7 @@ func (e elevated) Resume(id sysapi.ProcID) error    { return e.proc(proto.OpProc
 func (e elevated) Terminate(id sysapi.ProcID) error { return e.proc(proto.OpProcTerminate, id) }
 
 func (e elevated) proc(op string, id sysapi.ProcID) error {
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), elevatedTimeout)
 	defer cancel()
 	err := e.c.call(ctx, op, id, nil)
 	var pe *proto.Error

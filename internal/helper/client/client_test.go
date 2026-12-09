@@ -393,3 +393,27 @@ func TestResetConnsReturnsUnreset(t *testing.T) {
 		t.Fatalf("unreset: %v %v", left, err)
 	}
 }
+
+// Elevated process ops have their own, shorter bound than other requests.
+func TestElevatedTimeout(t *testing.T) {
+	if elevatedTimeout > 10*time.Second || elevatedTimeout >= requestTimeout {
+		t.Fatalf("elevatedTimeout %s, want at most 10 s and below %s", elevatedTimeout, requestTimeout)
+	}
+	old := elevatedTimeout
+	elevatedTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { elevatedTimeout = old })
+	f := newFake(t)
+	c := started(t, fast(f))
+	waitFor(t, "ok", func() bool { return c.Status().State == sysapi.StatusOK })
+	f.mu.Lock()
+	f.delay = time.Second
+	f.mu.Unlock()
+	start := time.Now()
+	err := c.Elevated().Suspend(sysapi.ProcID{PID: 5, Created: time.Unix(100, 0)})
+	if err == nil {
+		t.Fatal("a slow helper answered in time")
+	}
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("took %v", d)
+	}
+}
