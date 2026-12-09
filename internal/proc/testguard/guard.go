@@ -95,7 +95,9 @@ func handshakeFile(dir string) string { return filepath.Join(dir, "handshake") }
 // testguard/child flags: -counter <path> writes an incrementing counter to
 // path every 50 ms; -spawn starts a grandchild (see Check) whose counter is
 // -grandchild-counter; -dial <host:port> keeps a TCP connection there open;
-// -life bounds its life (default 10 minutes).
+// -life bounds its life (default 10 minutes); -window opens a visible
+// top-level window (Windows) and exits when it gets WM_CLOSE, and
+// -window-ignore-close opens one that ignores WM_CLOSE.
 func Spawn(t *testing.T, name string, args ...string) ProcID {
 	t.Helper()
 	if name != "child" {

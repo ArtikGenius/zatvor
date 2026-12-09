@@ -28,6 +28,8 @@ func main() {
 	gcounter := flag.String("grandchild-counter", "", "the grandchild's -counter")
 	dial := flag.String("dial", "", "keep a TCP connection to this host:port open (dialled again when it closes)")
 	life := flag.Duration("life", 10*time.Minute, "exit after this long (a backstop in case the parent cannot kill us)")
+	window := flag.Bool("window", false, "open a visible top-level window (Windows) and exit when it gets WM_CLOSE")
+	ignoreClose := flag.Bool("window-ignore-close", false, "like -window, but ignore WM_CLOSE (an app waiting on a prompt)")
 	flag.Parse()
 
 	token, dir := os.Getenv("ZATVOR_TEST_TOKEN"), os.Getenv("ZATVOR_GUARD_DIR")
@@ -56,10 +58,27 @@ func main() {
 		go hold(*dial)
 	}
 
-	deadline := time.Now().Add(*life)
+	if *window || *ignoreClose {
+		go func() {
+			count(*counter, *life)
+			os.Exit(0)
+		}()
+		if err := runWindow(*ignoreClose); err != nil {
+			fmt.Fprintln(os.Stderr, "child: window:", err)
+			os.Exit(1)
+		}
+		os.Exit(0) // the window was closed
+	}
+	count(*counter, *life)
+}
+
+// count writes an incrementing counter to path (when not empty) every
+// 50 ms until life has passed.
+func count(counter string, life time.Duration) {
+	deadline := time.Now().Add(life)
 	for n := 1; time.Now().Before(deadline); n++ {
-		if *counter != "" {
-			if err := os.WriteFile(*counter, []byte(strconv.Itoa(n)+"\n"), 0o600); err != nil {
+		if counter != "" {
+			if err := os.WriteFile(counter, []byte(strconv.Itoa(n)+"\n"), 0o600); err != nil {
 				fmt.Fprintln(os.Stderr, "child: counter:", err)
 				os.Exit(1)
 			}
