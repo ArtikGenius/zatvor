@@ -324,6 +324,15 @@ type statusJSON struct {
 	Error        *issueJSON   `json:"error"`
 	Safe         bool         `json:"safe"`
 	GeoBootstrap bool         `json:"geoBootstrap"`
+	// Helper is the privileged helper's state; absent when the daemon is
+	// older than the helper API.
+	Helper *helperJSON `json:"helper,omitempty"`
+}
+
+type helperJSON struct {
+	State   string `json:"state"`
+	Version string `json:"version,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 type profileJSON struct {
@@ -408,6 +417,10 @@ func cmdStatus(args []string, env func(string) string, stdout, stderr io.Writer)
 		_ = c.getJSON("GET", "/v1/profiles", &pl) // the name only; the ID is enough without it
 	}
 	out := statusOf(st, pl.Profiles)
+	var hs helperJSON
+	if c.getJSON("GET", "/v1/helper", &hs) == nil && hs.State != "" {
+		out.Helper = &hs
+	}
 	if *asJSON {
 		printJSON(stdout, out)
 		return exitOK
@@ -443,6 +456,16 @@ func printStatus(w io.Writer, s statusJSON) {
 	}
 	if s.Error != nil {
 		fmt.Fprintf(w, "error:    %s: %s\n", s.Error.Code, s.Error.Message)
+	}
+	if h := s.Helper; h != nil {
+		switch {
+		case h.State == "ok" && h.Version != "":
+			fmt.Fprintf(w, "helper:   ok %s\n", h.Version)
+		case h.Reason != "":
+			fmt.Fprintf(w, "helper:   %s (%s)\n", h.State, h.Reason)
+		default:
+			fmt.Fprintf(w, "helper:   %s\n", h.State)
+		}
 	}
 	for _, x := range s.Warnings {
 		fmt.Fprintf(w, "warning:  %s: %s\n", x.Code, x.Message)

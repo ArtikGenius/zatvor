@@ -280,9 +280,10 @@ func TestStatusHuman(t *testing.T) {
 		"GET /v1/status": serve(200, `{"phase":"connected","profile":"p1","ports":{"Mixed":31001,"Probe":33101,"DevTools":35201,"API":37301},
 		"check":{"status":"ok","ipv4":"203.0.113.9","at":"2026-11-22T10:00:00Z","gen":2},"warnings":[{"code":"proxy_drift","message":"m"}],"safe":true}`),
 		"GET /v1/profiles": serve(200, `{"profiles":[{"id":"p1","name":"Frankfurt"}]}`),
+		"GET /v1/helper":   serve(200, `{"state":"ok","version":"0.9.1","since":"2026-12-01T00:00:00Z"}`),
 	})
 	code, out, _ := zatvor(t, f.token, "status", "--data-dir", f.dataDir)
-	for _, want := range []string{"connected", "safe mode", "Frankfurt", "31001", "ok", "203.0.113.9", "proxy_drift"} {
+	for _, want := range []string{"connected", "safe mode", "Frankfurt", "31001", "ok", "203.0.113.9", "proxy_drift", "helper:   ok 0.9.1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output lacks %q:\n%s", want, out)
 		}
@@ -582,5 +583,20 @@ func TestConnectErrorsAndNotRunning(t *testing.T) {
 		if code, _, errOut := zatvor(t, "", args...); code != 3 || !strings.Contains(errOut, "not running") {
 			t.Errorf("zatvor %s = %d %q, want 3", c, code, errOut)
 		}
+	}
+}
+
+func TestStatusHelperLine(t *testing.T) {
+	f := newFakeAPI(t, map[string]http.HandlerFunc{
+		"GET /v1/status": serve(200, `{"phase":"disconnected","ports":{},"check":{"status":"","at":"0001-01-01T00:00:00Z","gen":0},"safe":true}`),
+		"GET /v1/helper": serve(200, `{"state":"absent","reason":"safe_mode","since":"2026-12-01T00:00:00Z"}`),
+	})
+	_, out, _ := zatvor(t, f.token, "status", "--data-dir", f.dataDir)
+	if !strings.Contains(out, "helper:   absent (safe_mode)") {
+		t.Errorf("status output lacks the helper line:\n%s", out)
+	}
+	_, js, _ := zatvor(t, f.token, "status", "--json", "--data-dir", f.dataDir)
+	if !strings.Contains(js, `"helper"`) || !strings.Contains(js, `"state": "absent"`) {
+		t.Errorf("status --json lacks the helper:\n%s", js)
 	}
 }

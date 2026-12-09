@@ -214,3 +214,22 @@ func TestRunRoutes(t *testing.T) {
 		t.Fatalf("unknown run = %d, want 404", st)
 	}
 }
+
+// TestPutProtectionOnProblem: onProblem is part of the protection
+// configuration; a known value is stored, an unknown one is refused.
+func TestPutProtectionOnProblem(t *testing.T) {
+	f := newFake()
+	e := startServer(t, f)
+	body := func(v string) string {
+		return `{"enabled":true,"mode":"tunnel","closeAfterSec":60,"onProblem":"` + v + `","groups":[]}`
+	}
+	for _, v := range []string{"block", "block+freeze", "freeze", ""} {
+		if st, b := e.do("PUT", "/v1/protection", body(v)); st != 200 {
+			t.Errorf("onProblem %q: %d %s", v, st, b)
+		}
+	}
+	st, b := e.do("PUT", "/v1/protection", body("explode"))
+	if st != 422 && st != 400 {
+		t.Errorf("unknown onProblem: %d %s", st, b)
+	}
+}
