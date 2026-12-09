@@ -266,6 +266,27 @@ func TestCLIOnlyHelloStatus(t *testing.T) {
 	}
 }
 
+// D-a: a CLI connection (hello and status only) is closed after
+// CLITimeout in all, so it cannot hold a slot; zatvord's is not.
+func TestCLIConnectionDeadline(t *testing.T) {
+	f, sp := newFakes(t)
+	d := f.deps(sp)
+	d.CLITimeout = 200 * time.Millisecond
+	s := New(d)
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cli := dial(t, s, "cliA")
+	full := dial(t, s, "A")
+	cli.hello()
+	full.hello()
+	status(t, cli)
+	expectClosed(t, cli, 3*time.Second)
+	time.Sleep(300 * time.Millisecond)
+	status(t, full) // still served
+	waitCounts(t, s, 1, 0)
+}
+
 func rulePaths(rs []rules.Rule) map[string]bool {
 	m := map[string]bool{}
 	for _, r := range rs {

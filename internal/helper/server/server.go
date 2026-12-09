@@ -36,10 +36,13 @@ const MaxOwners = 64
 // Connection limits. A connection counts as unverified from its accept
 // until Verify answered; until then it costs the helper a goroutine and a
 // blocked read, so few may exist, and the first frame must arrive soon.
+// A verified client that may only read (zatvor.exe: hello and status) has
+// CLITimeout in all, so it cannot hold one of the MaxConns slots.
 const (
 	MaxUnverified     = 8
 	MaxConns          = 32
 	FirstFrameTimeout = 5 * time.Second
+	CLITimeout        = 10 * time.Second
 )
 
 // Conn is one accepted pipe connection. SetDeadline bounds reads and writes
@@ -108,6 +111,9 @@ type Deps struct {
 	// FirstFrameTimeout bounds the wait for the first frame and Verify;
 	// zero is FirstFrameTimeout.
 	FirstFrameTimeout time.Duration
+	// CLITimeout bounds the whole life of a connection whose client is not
+	// Full (zatvor.exe); zero is CLITimeout.
+	CLITimeout time.Duration
 	// Logf logs; nil is log.Printf. Messages hold no secrets: pids, codes,
 	// counts and error texts.
 	Logf func(format string, args ...any)
@@ -133,6 +139,9 @@ func New(d Deps) *Server {
 	}
 	if d.FirstFrameTimeout <= 0 {
 		d.FirstFrameTimeout = FirstFrameTimeout
+	}
+	if d.CLITimeout <= 0 {
+		d.CLITimeout = CLITimeout
 	}
 	return &Server{deps: d, state: State{Owners: map[string]OwnerState{}}, wfpOK: true}
 }
@@ -254,7 +263,8 @@ func (s *Server) commit(next State) error {
 // (others are closed at once), Admit runs before any read (a refusal is a
 // "forbidden" reply with id 0, then close), and the first
 // frame (at most proto.MaxFirstMessage bytes) and Verify must complete
-// within FirstFrameTimeout.
+// within FirstFrameTimeout. A verified client that is not Full is served
+// for CLITimeout at most.
 func (s *Server) Serve(conn Conn) {
 	defer conn.Close()
 	defer func() {
@@ -288,7 +298,14 @@ func (s *Server) Serve(conn Conn) {
 		s.reply(conn, requestID(first), nil, &proto.Error{Code: proto.Forbidden, Message: "this client may not use the helper"})
 		return
 	}
-	if conn.SetDeadline(time.Time{}) != nil {
+	// zatvord's connection is long-lived; a CLI one ends CLITimeout after
+	// it was accepted (counted from now: the first frame came within
+	// FirstFrameTimeout).
+	deadline := time.Time{}
+	if !client.Full {
+		deadline = time.Now().Add(s.deps.CLITimeout)
+	}
+	if conn.SetDeadline(deadline) != nil {
 		return
 	}
 	verified = true
