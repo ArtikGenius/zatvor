@@ -1023,7 +1023,13 @@ func helperHiccup(t *testing.T, p settings.Protection) (*harness, *fakeBlocker) 
 // and nothing is closed automatically.
 func TestBlockModeThawsAfterHelperRecovers(t *testing.T) {
 	h, blk := helperHiccup(t, tunnelMode(pathGroup("claude", claudeExe)))
-	if !resetHas(blk, 101) {
+	// After the doubt nothing the helper held is trusted: claude.exe, reset
+	// at the first cut, is reset again before it is resumed.
+	blk.mu.Lock()
+	last := blk.resets[len(blk.resets)-1]
+	n := len(blk.resets)
+	blk.mu.Unlock()
+	if n < 2 || !slices.Contains(last, 100) || !slices.Contains(last, 101) {
 		t.Fatalf("resets %v", blk.resets)
 	}
 	if h.ctl.get(h.ctl.resumes, 100) != 1 || h.ctl.get(h.ctl.resumes, 101) != 1 {
