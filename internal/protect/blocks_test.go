@@ -1090,3 +1090,53 @@ func TestCutErrorClearsOnRecovery(t *testing.T) {
 		t.Fatalf("view %+v", g)
 	}
 }
+
+// Item 5: OnQuit "close" looks at the processes as they are at the quit,
+// not at the last scan: one started since is closed with the group, and one
+// that cannot be frozen keeps the cut.
+func TestQuitCloseSeesLateProcess(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("freeze fails %v", failing), func(t *testing.T) {
+			blk := &fakeBlocker{}
+			p := tunnelMode(pathGroup("claude", claudeExe))
+			p.OnQuit = settings.OnQuitClose
+			h := newHarness(t, p, withBlocker(blk))
+			h.tbl.set(proc(100, claudeExe))
+			cutByTunnelLoss(t, h)
+			if failing {
+				h.ctl.mu.Lock()
+				h.ctl.failSuspend = map[int]error{102: errors.New("access denied")}
+				h.ctl.mu.Unlock()
+			}
+			h.tbl.add(kid(102, `C:\Apps\Claude\resources\late.exe`)) // no scan sees it
+			h.m.QuitBlocks()
+			cut := levelIn(mustLast(t, blk), "claude") == hrules.LevelCut
+			if failing {
+				if !cut {
+					t.Fatal("the cut was lifted over a process that started after the last scan")
+				}
+				return
+			}
+			if cut || h.ctl.get(h.ctl.closes, 102) != 1 || h.ctl.get(h.ctl.closes, 100) != 1 {
+				t.Fatalf("cut %v closes: late %d claude %d", cut, h.ctl.get(h.ctl.closes, 102), h.ctl.get(h.ctl.closes, 100))
+			}
+		})
+	}
+}
+
+// Item 5: a failed snapshot at the quit proves nothing: the cut stays.
+func TestQuitCloseSnapshotFailsKeepsCut(t *testing.T) {
+	blk := &fakeBlocker{}
+	p := tunnelMode(pathGroup("claude", claudeExe))
+	p.OnQuit = settings.OnQuitClose
+	h := newHarness(t, p, withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	h.tbl.mu.Lock()
+	h.tbl.fail = 1
+	h.tbl.mu.Unlock()
+	h.m.QuitBlocks()
+	if levelIn(mustLast(t, blk), "claude") != hrules.LevelCut {
+		t.Fatal("the cut was lifted without a fresh look at the processes")
+	}
+}

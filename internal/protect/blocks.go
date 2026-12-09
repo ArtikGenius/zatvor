@@ -716,13 +716,32 @@ func (m *Manager) isolation(g *group) string {
 // user quits (D4): "keep" leaves their cut until Zatvor starts again,
 // "resume" lifts it, and "close" closes them (while frozen, as in stage 2;
 // with KeepFrozen they stay cut, like frozen apps stay frozen; a group with
-// a process that survived the close stays cut too). Every other block is
-// lifted. Only the user's quit calls it; nothing is sent after it.
+// a process that survived the close stays cut too). "close" first reads
+// the process table afresh, so a process that started after the last scan
+// is closed too or keeps the cut; when that read fails every cut stays.
+// Every other block is lifted. Only the user's quit calls it; nothing is
+// sent after it.
 func (m *Manager) QuitBlocks() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.d.Clock.Now()
 	policy := settings.NormalizeOnQuit(m.p.OnQuit)
+	seen := true // the processes of every group are known as of now
+	if policy == settings.OnQuitClose && !m.p.KeepFrozen && slices.ContainsFunc(m.groups, func(g *group) bool {
+		return g.run == nil && m.heldLevel(g) == hrules.LevelCut
+	}) {
+		procs, err := m.d.Table.Snapshot()
+		switch {
+		case err != nil:
+			m.d.Logf("protect: quit: process table: %v; the cut groups stay cut", err)
+			seen = false
+		case m.adoptPending:
+			seen = false // the journal was never adopted: nothing to trust
+		default:
+			m.lastProcs = procs
+			m.applyProcs(now, procs)
+		}
+	}
 	var final []sysapi.BlockRule
 	for _, g := range m.groups {
 		if g.run != nil || m.heldLevel(g) != hrules.LevelCut {
@@ -730,7 +749,7 @@ func (m *Manager) QuitBlocks() {
 		}
 		keep := policy == settings.OnQuitKeep
 		if policy == settings.OnQuitClose {
-			if m.p.KeepFrozen {
+			if m.p.KeepFrozen || !seen {
 				keep = true
 			} else {
 				m.freeze(g, g.targets(now), now)
