@@ -732,7 +732,37 @@ func (m *Manager) isolation(g *group) string {
 // every cut stays. Every other block is lifted. Only the user's quit calls
 // it; the scan loop sends nothing from its start on, and nothing is sent
 // after it.
+//
+// It runs in three phases: quitDecide and quitSettle hold the manager's
+// lock (each with its own deferred unlock), the polite closes between them
+// wait without it.
 func (m *Manager) QuitBlocks() {
+	jobs, keeps := m.quitDecide()
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			j.closed, j.remaining, j.notAsked, j.err = m.d.Freezer.ClosePolitely(j.g.cfg.ID, j.ids)
+		}()
+	}
+	wg.Wait()
+	m.quitSettle(jobs, keeps)
+}
+
+// quitPolite is one polite close of QuitBlocks and its outcome.
+type quitPolite struct {
+	g                           *group
+	ids                         []sysapi.ProcID
+	closed, remaining, notAsked []sysapi.ProcID
+	err                         error
+}
+
+// quitDecide is the first phase of QuitBlocks: it decides for each cut
+// group whether its cut stays (keeps), closes the groups that close as in
+// stage 2, and returns the polite closes to run. From its end on the scan
+// loop sends nothing.
+func (m *Manager) quitDecide() ([]*quitPolite, map[*group]bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.d.Clock.Now()
@@ -753,13 +783,7 @@ func (m *Manager) QuitBlocks() {
 			m.applyProcs(now, procs)
 		}
 	}
-	type politeJob struct {
-		g                 *group
-		ids               []sysapi.ProcID
-		closed, remaining []sysapi.ProcID
-		err               error
-	}
-	var jobs []*politeJob
+	var jobs []*quitPolite
 	keeps := map[*group]bool{}
 	for _, g := range m.groups {
 		if g.run != nil || m.heldLevel(g) != hrules.LevelCut {
@@ -774,7 +798,7 @@ func (m *Manager) QuitBlocks() {
 				ids := g.politeIDs()
 				g.closing = true
 				g.closed = addIDs(g.closed, ids...)
-				jobs = append(jobs, &politeJob{g: g, ids: ids})
+				jobs = append(jobs, &quitPolite{g: g, ids: ids})
 				continue // decided by its outcome
 			default:
 				m.freeze(g, g.targets(now), now)
@@ -798,27 +822,24 @@ func (m *Manager) QuitBlocks() {
 	// From here on the scan loop sends nothing: the helper keeps the set it
 	// holds while the polite closes wait.
 	m.blk.quitting = true
-	if len(jobs) > 0 {
-		m.mu.Unlock()
-		var wg sync.WaitGroup
-		for _, j := range jobs {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				j.closed, j.remaining, _, j.err = m.d.Freezer.ClosePolitely(j.g.cfg.ID, j.ids)
-			}()
+	return jobs, keeps
+}
+
+// quitSettle is the last phase of QuitBlocks: it takes the outcome of the
+// polite closes and sends the blocks that stay.
+func (m *Manager) quitSettle(jobs []*quitPolite, keeps map[*group]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range jobs {
+		j.g.closing = false
+		if j.err != nil {
+			m.d.Logf("protect: quit: polite close: %v", j.err)
 		}
-		wg.Wait()
-		m.mu.Lock()
-		for _, j := range jobs {
-			j.g.closing = false
-			if j.err != nil {
-				m.d.Logf("protect: quit: polite close: %v", j.err)
-			}
-			j.g.closed = addIDs(addIDs(j.g.closed, j.closed...), j.remaining...)
-			j.g.pending = slices.Clone(j.remaining)
-			keeps[j.g] = len(j.remaining) > 0 || j.err != nil // what did not close stays cut
-		}
+		m.notAsked(j.g, j.notAsked)
+		j.g.closed = addIDs(addIDs(j.g.closed, j.closed...), j.remaining...)
+		j.g.pending = slices.Clone(j.remaining)
+		// What did not close, or was not asked, stays cut.
+		keeps[j.g] = len(j.remaining) > 0 || len(j.notAsked) > 0 || j.err != nil
 	}
 	var final []sysapi.BlockRule
 	for _, g := range m.groups {
