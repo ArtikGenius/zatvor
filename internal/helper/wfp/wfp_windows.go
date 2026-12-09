@@ -548,6 +548,9 @@ var (
 	procFwpmFreeMemory0              = modfwpuclnt.NewProc("FwpmFreeMemory0")
 )
 
+// uintptrescapes keeps pointers passed as uintptr alive and unmoved until the call returns.
+//
+//go:uintptrescapes
 func fwpCall(p *windows.LazyProc, args ...uintptr) error {
 	if err := p.Find(); err != nil {
 		return err

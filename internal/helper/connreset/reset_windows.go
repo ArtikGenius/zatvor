@@ -72,6 +72,9 @@ func ResetWithLog(pids []int, logf func(string, ...any)) (n int, err error) {
 	return n, nil
 }
 
+// uintptrescapes keeps pointers passed as uintptr alive and unmoved until the call returns.
+//
+//go:uintptrescapes
 func callErr(p *windows.LazyProc, args ...uintptr) error {
 	if err := p.Find(); err != nil {
 		return err
