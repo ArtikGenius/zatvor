@@ -116,5 +116,12 @@ The service part is an argument from the formats' design. Stage 0c did not build
   uninstall again; the output of the failed action is in `%TEMP%\zatvor-uninstall-cleanup.log`. An upgrade also
   quits the daemon, so the user is disconnected until the UI or daemon starts again. Dev MSIs are `0.0.<run>`
   (the 4th version field is ignored by Windows Installer), with `AllowSameVersionUpgrades`.
+- Helper service (stage 3a, Task 9): the MSI (not the portable zip) installs `zatvor-helper.exe` next to `zatvord.exe` and
+  `zatvor.exe` as service `ZatvorHelper` (auto start, LocalSystem; failure actions restart after 5 s for the first three
+  failures via `util:ServiceConfig`, so the build needs `WixToolset.Util.wixext` at the WiX version: `wix extension add -g`).
+  `ServiceControl` starts it on install and stops and removes it on uninstall; an upgrade stops it with the old product and
+  the new one starts it. On uninstall only (not on upgrade), after the stop and before the files go, a deferred elevated
+  action runs `zatvor-helper.exe --cleanup` (`Return="check"`, skipped when the component is not installed). The MSI does
+  not create `%ProgramData%\Zatvor`: the helper creates and secures it itself.
 - macOS/Linux: `install.sh` needs OpenSSL 3 or newer. Stock macOS (LibreSSL) is refused with brew
   instructions, by design. There is no macOS/Linux package yet; `install.sh` stops after verification.

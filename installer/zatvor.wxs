@@ -1,14 +1,15 @@
 <!--
   Zatvor installer, WiX Toolset 5.0.2 (stage 1c, task 10). Built by
   installer/build.ps1:
-    wix build installer/zatvor.wxs -arch x64 -d Version=<x.y.z[.w]> -d SrcDir=<staged payload> -o zatvor-<ver>.msi
+    wix build installer/zatvor.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=<x.y.z[.w]> -d SrcDir=<staged payload> -o zatvor-<ver>.msi
 
   Per-machine, into [ProgramFiles64Folder]Zatvor. The UpgradeCode never
   changes. The user's data (%LOCALAPPDATA%\Zatvor) is never touched.
   Nothing here is installed on a developer PC: test-msi.ps1 runs only on
   GitHub's disposable windows-latest runners.
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Zatvor"
            Manufacturer="Zatvor project"
            Version="$(var.Version)"
@@ -33,6 +34,26 @@
         </Component>
         <Component Id="CliExe" Bitness="always64">
           <File Id="CliExeFile" Source="$(var.SrcDir)\zatvor.exe" KeyPath="yes" />
+        </Component>
+        <!-- The privileged helper service (stage 3a). It sits next to zatvord.exe
+             and zatvor.exe: it serves only those two, from its own directory.
+             %ProgramData%\Zatvor is NOT created here: the helper creates and
+             secures it itself (a pre-existing directory with an untrusted DACL
+             is moved aside at every start, losing state).
+             ServiceControl: started on install, stopped (and removed) on
+             uninstall, and stopped before the files are replaced on upgrade
+             (MajorUpgrade removes the old product first), started again by
+             the new one. Failure actions: restart after 5 s, the first three
+             failures. -->
+        <Component Id="HelperExe" Bitness="always64">
+          <File Id="HelperExeFile" Source="$(var.SrcDir)\zatvor-helper.exe" KeyPath="yes" />
+          <ServiceInstall Id="ZatvorHelperService" Name="ZatvorHelper" DisplayName="Служба Затвора"
+                          Description="Привилегированная служба Затвора: блокировка сети программ (WFP)."
+                          Type="ownProcess" Start="auto" Account="LocalSystem" ErrorControl="normal" Vital="yes">
+            <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="restart"
+                                RestartServiceDelayInSeconds="5" ResetPeriodInDays="1" />
+          </ServiceInstall>
+          <ServiceControl Id="ZatvorHelperControl" Name="ZatvorHelper" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
         <!-- Xray and the geo files sit next to zatvord.exe: it looks for
              xray.exe and geo\ in its own directory. -->
@@ -103,14 +124,26 @@
     <CustomAction Id="ZatvorUninstallCleanup" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]zatvor.exe&quot; uninstall-cleanup --log &quot;[TempFolder]zatvor-uninstall-cleanup.log&quot;"
                   Execute="immediate" Return="check" />
+    <!-- Uninstall (not upgrade): after ServiceControl stopped the helper and
+         before the files go, "zatvor-helper.exe" with its cleanup flag removes our WFP
+         provider, sublayer and filters, state.json and the volatile boot key
+         (it tries every step; exit 1 if one failed). Deferred and elevated
+         (Impersonate=no: SYSTEM). Run only when the HelperExe component is
+         installed, so a damaged install without the exe does not block the
+         removal. -->
+    <CustomAction Id="ZatvorHelperCleanup" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]zatvor-helper.exe&quot; --cleanup"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="ZatvorUninstallCleanup" Before="InstallValidate" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="ZatvorHelperCleanup" After="StopServices" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND ?HelperExe=3" />
     </InstallExecuteSequence>
 
     <Feature Id="Main">
       <ComponentRef Id="UiExe" />
       <ComponentRef Id="DaemonExe" />
       <ComponentRef Id="CliExe" />
+      <ComponentRef Id="HelperExe" />
       <ComponentRef Id="XrayExe" />
       <ComponentRef Id="XrayPin" />
       <ComponentRef Id="Notice" />

@@ -156,7 +156,7 @@ function Show-Logs {
         Write-Host "::group::$($f.Name)"
         if ($f.Name -like '*.log' -and (Get-Content -LiteralPath $f.FullName -TotalCount 1) -match 'Verbose logging') {
             # An msiexec log is long: keep the lines about our actions.
-            Select-String -LiteralPath $f.FullName -Pattern 'Zatvor(Uninstall|Cleanup)|uninstall-cleanup|Action start|Return value [^1]|CustomAction|error|1603|1722' |
+            Select-String -LiteralPath $f.FullName -Pattern 'Zatvor(Uninstall|Cleanup|Helper)|uninstall-cleanup|Action start|Return value [^1]|CustomAction|error|1603|1722' |
                 Select-Object -First 80 | ForEach-Object { $_.Line }
         } else {
             Get-Content -LiteralPath $f.FullName -Tail 60 -ErrorAction SilentlyContinue
@@ -199,8 +199,94 @@ function Connect-ThroughTestServer($ts) {
     $snap.ProxyServer
 }
 
+# ---- helpers of scenario D (the helper service and its WFP blocks) ----
+# Our WFP provider (internal/helper/wfp/ids.go ProviderID).
+$OurProvider = '{5a7a7f0e-2ef6-40af-9059-38fa45889436}'
+
+# Filters of our provider, counted in the dump of `netsh wfp show filters`.
+function Get-OurFilterCount {
+    $f = Join-Path $LogDir 'wfp-filters.xml'
+    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    & netsh.exe wfp show filters file="$f" *> $null
+    if (-not (Test-Path -LiteralPath $f)) { return -1 }
+    $xml = [IO.File]::ReadAllText($f)
+    [regex]::Matches($xml, '<providerKey>' + [regex]::Escape($OurProvider) + '</providerKey>', 'IgnoreCase').Count
+}
+
+function Get-HelperService { Get-Service -Name ZatvorHelper -ErrorAction SilentlyContinue }
+
+function Get-LocalAddress {
+    $u = New-Object Net.Sockets.UdpClient
+    try { $u.Connect('192.0.2.1', 9); $u.Client.LocalEndPoint.Address.ToString() } finally { $u.Close() }
+}
+
+# A listener on addr:0 that answers every connection with a short HTTP "ok".
+# Runs in its own runspace; returns the port and what is needed to stop it.
+function Start-LanListener([string]$Addr) {
+    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Parse($Addr)), 0
+    $l.Start()
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        param($l)
+        $resp = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`nok")
+        while ($true) {
+            try { $c = $l.AcceptTcpClient() } catch { break }
+            try {
+                $c.ReceiveTimeout = 2000
+                $st = $c.GetStream()
+                $buf = New-Object byte[] 4096
+                [void]$st.Read($buf, 0, $buf.Length)
+                $st.Write($resp, 0, $resp.Length)
+                $st.Flush()
+            } catch {} finally { $c.Close() }
+        }
+    }).AddArgument($l)
+    [void]$ps.BeginInvoke()
+    [pscustomobject]@{ Port = $l.LocalEndpoint.Port; Listener = $l; Ps = $ps; Runspace = $rs }
+}
+function Stop-LanListener($x) {
+    if (-not $x) { return }
+    try { $x.Listener.Stop() } catch {}
+    try { $x.Ps.Dispose(); $x.Runspace.Dispose() } catch {}
+}
+
+# 0 means the connection worked; 7 (cannot connect) and 28 (timeout) are blocks.
+function Invoke-CurlCopy([string]$Exe, [string]$Url, [string]$Proxy) {
+    $a = @('-s', '-o', 'NUL', '--max-time', '5')
+    if ($Proxy) { $a += @('-x', "http://$Proxy") } else { $a += @('--noproxy', '*') }
+    & $Exe @a $Url *> $null
+    $LASTEXITCODE
+}
+
+function Invoke-DaemonApi([string]$Method, [string]$Path, $Body) {
+    $d = Get-Content -Raw -LiteralPath (Join-Path $UserData 'run\api.json') | ConvertFrom-Json
+    $tok = (Get-Content -Raw -LiteralPath (Join-Path $UserData 'run\token')).Trim()
+    $args2 = @{ Method = $Method; Uri = "http://127.0.0.1:$($d.port)$Path"; Headers = @{ Authorization = "Bearer $tok" }; NoProxy = $true; TimeoutSec = 20 }
+    if ($null -ne $Body) { $args2.Body = ($Body | ConvertTo-Json -Depth 10); $args2.ContentType = 'application/json' }
+    Invoke-RestMethod @args2
+}
+
+function Show-DDiag([string]$Where) {
+    Write-Host "::group::scenario D diagnostics ($Where)"
+    $svc = Get-HelperService
+    Write-Host "service ZatvorHelper: $(if ($svc) { $svc.Status } else { 'absent' })"
+    & sc.exe query ZatvorHelper 2>&1 | Out-Host
+    & sc.exe qfailure ZatvorHelper 2>&1 | Out-Host
+    $cli = Join-Path $InstallDir 'zatvor.exe'
+    if (Test-Path -LiteralPath $cli) { Write-Host '--- zatvor status'; & $cli status 2>&1 | Out-Host }
+    Write-Host "filters of our provider: $(Get-OurFilterCount)"
+    try { Write-Host '--- protection'; (Invoke-DaemonApi 'GET' '/v1/protection' $null | ConvertTo-Json -Depth 8) | Out-Host } catch { Write-Host "protection: $($_.Exception.Message)" }
+    Get-ChildItem (Join-Path $env:ProgramData 'Zatvor\helper') -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "helper dir: $($_.Name)" }
+    Write-Host '::endgroup::'
+}
+
 $ts = $null
 $ui = $null
+$lan = $null
+$dCopyDir = $null
 try {
     Set-RunnerLiveGate $true
     $before = Get-ProxySnapshot
@@ -224,7 +310,7 @@ try {
     Check (@(Get-Arp).Count -eq 1) 'still one ARP entry after the refused downgrade'
 
     # ---- what the install put on the machine ----
-    foreach ($f in 'zatvor-ui.exe', 'zatvord.exe', 'zatvor.exe', 'xray.exe', 'xray-pin.json', 'NOTICE', 'LICENSE',
+    foreach ($f in 'zatvor-ui.exe', 'zatvord.exe', 'zatvor.exe', 'zatvor-helper.exe', 'xray.exe', 'xray-pin.json', 'NOTICE', 'LICENSE',
                    'geo\roscomvpn-geoip.dat', 'geo\roscomvpn-geosite.dat', 'geo\v2fly-geoip.dat', 'geo\v2fly-geosite.dat', 'geo\sources.json') {
         Check (Test-Path -LiteralPath (Join-Path $InstallDir $f)) "installed file $f"
     }
@@ -303,6 +389,86 @@ try {
     $after = Get-ProxySnapshot
     Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "C: system proxy equals the one before install ($(Format-Snapshot $after))"
 
+    # ---- scenario D: the helper service, WFP blocks, end to end ----
+    # The MSI installs and starts ZatvorHelper; with protection on in tunnel
+    # (system proxy) mode a copy of curl.exe, protected by exact path, reaches
+    # only loopback (our proxy); the block outlives the daemon (killed) and
+    # goes away with the uninstall.
+    $failuresBeforeD = $failures.Count
+    Check ((Install-Msi $Msi 'install-d') -eq 0) 'D: fresh install of the release MSI'
+    try {
+        Check (Test-Path -LiteralPath (Join-Path $InstallDir 'zatvor-helper.exe')) 'D: zatvor-helper.exe is installed next to zatvord.exe'
+        $svc = Get-HelperService
+        Check ($null -ne $svc) 'D: service ZatvorHelper is installed'
+        if ($svc) { try { $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30)) } catch {} ; $svc.Refresh() }
+        Check ($svc -and $svc.Status -eq 'Running') "D: service ZatvorHelper is running ($(if ($svc) { $svc.Status } else { 'absent' }))"
+        $cfg = (& sc.exe qc ZatvorHelper 2>&1 | Out-String)
+        Check ($cfg -match 'AUTO_START' -and $cfg -match 'LocalSystem') 'D: the service starts automatically as LocalSystem'
+        $fail = (& sc.exe qfailure ZatvorHelper 2>&1 | Out-String)
+        Check (([regex]::Matches($fail, 'RESTART -- Delay = 5000 milliseconds')).Count -ge 3) 'D: failure actions restart after 5 s three times'
+        Check ((Get-OurFilterCount) -eq 0) 'D: no filters of our provider right after the install'
+
+        Remove-Item -LiteralPath (Join-Path $UserData 'run\api.json') -Force -ErrorAction SilentlyContinue
+        $daemon = Start-Daemon 'daemon-d'
+        $server = Connect-ThroughTestServer $ts
+        $cli = Join-Path $InstallDir 'zatvor.exe'
+        $helperOk = Wait-For { ((& $cli status 2>&1 | Out-String) -match '(?m)^helper:\s+ok\b') } 40 'zatvor status: helper ok'
+        Check $helperOk 'D: zatvor status shows "helper: ok"'
+
+        # a copy of curl.exe under a unique name: the only program ever blocked
+        $dCopyDir = Join-Path $env:RUNNER_TEMP ('zatvor-d-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force -Path $dCopyDir | Out-Null
+        $copy = Join-Path $dCopyDir ('c' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.exe')
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\curl.exe') -Destination $copy
+        $addr = Get-LocalAddress
+        $lan = Start-LanListener $addr
+        $url = "http://${addr}:$($lan.Port)/"
+        "D: listener $url, curl copy $copy, proxy $server"
+        Check ((Invoke-CurlCopy $copy $url $null) -eq 0) 'D: before protection the copy reaches the listener directly'
+
+        # protection on, mode tunnel (system proxy), group by exact path
+        $cur = (Invoke-DaemonApi 'GET' '/v1/settings' $null).protection
+        $cur.enabled = $true
+        $cur.mode = 'tunnel'
+        $cur.groups = @(@{ id = 'dtest'; name = 'dtest'; apps = @(@{ path = $copy }); rule = @{ tunnelOnly = $true; countries = @(); cidrs = @('0.0.0.0/0', '::/0') } })
+        [void](Invoke-DaemonApi 'PUT' '/v1/protection' $cur)
+        $held = Wait-For { try { $v = Invoke-DaemonApi 'GET' '/v1/protection' $null; @($v.groups | Where-Object { $_.id -eq 'dtest' -and $_.level -eq 'proxy-only' }).Count -eq 1 } catch { $false } } 40 'the helper to confirm proxy-only for the group'
+        Check $held 'D: the helper confirmed the proxy-only block for the group'
+        Check ((Get-OurFilterCount) -gt 0) "D: filters of our provider exist ($(Get-OurFilterCount))"
+        Check ((Invoke-CurlCopy $copy $url $null) -in 7, 28) 'D: the protected copy cannot reach the primary-IPv4 listener directly'
+        Check ((Invoke-CurlCopy $copy $url $server) -eq 0) 'D: the protected copy reaches the listener through the proxy'
+
+        # the block outlives the daemon
+        & taskkill.exe /F /T /PID $daemon.Id | Out-Host
+        Start-Sleep -Seconds 2
+        Check ((Get-HelperService).Status -eq 'Running') 'D: the helper service still runs after the daemon was killed'
+        Check ((Invoke-CurlCopy $copy $url $null) -in 7, 28) 'D: still blocked after the daemon was killed'
+        Check ((Get-OurFilterCount) -gt 0) 'D: our filters are still there after the daemon was killed'
+
+        # uninstall: service gone, zero filters, direct access again
+        Check ((Uninstall-Zatvor 'uninstall-d') -eq 0) 'D: uninstall succeeds'
+        Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-d.txt') -ErrorAction SilentlyContinue
+        $gone = Wait-For { $null -eq (Get-HelperService) } 20 'the service to be removed'
+        Check $gone 'D: service ZatvorHelper is gone after the uninstall'
+        Check ((Get-OurFilterCount) -eq 0) "D: zero filters of our provider after the uninstall ($(Get-OurFilterCount))"
+        Check ((Invoke-CurlCopy $copy $url $null) -eq 0) 'D: after the uninstall the copy reaches the listener directly'
+        Assert-Gone 'D'
+        $after = Get-ProxySnapshot
+        Check ((Format-Snapshot $after) -eq (Format-Snapshot $before)) "D: system proxy equals the one before install ($(Format-Snapshot $after))"
+    } catch {
+        $failures.Add("D exception: $($_.Exception.Message)")
+        Write-Host "D exception: $($_.Exception.Message)"
+        Write-Host $_.ScriptStackTrace
+    }
+    if ($failures.Count -gt $failuresBeforeD) { Show-DDiag 'after scenario D' }
+    Stop-LanListener $lan
+    $lan = $null
+    if ($dCopyDir) { Remove-Item -LiteralPath $dCopyDir -Recurse -Force -ErrorAction SilentlyContinue }
+    # leave nothing behind for the portable test, even when D failed half way
+    if (@(Get-Arp).Count -gt 0) { [void](Uninstall-Zatvor 'uninstall-d-cleanup') }
+    if ($null -ne (Get-HelperService)) { & sc.exe stop ZatvorHelper *> $null; & sc.exe delete ZatvorHelper *> $null }
+    [void](Get-OurFilterCount)
+
     # ---- the portable zip: safe-only, changes nothing ----
     if ($Zip) {
         $dir = Join-Path $env:RUNNER_TEMP 'zatvor-portable'
@@ -311,6 +477,7 @@ try {
         foreach ($f in 'zatvor-ui.exe', 'zatvord.exe', 'zatvor.exe', 'xray.exe', 'README-ru.txt', 'geo\roscomvpn-geoip.dat') {
             Check (Test-Path -LiteralPath (Join-Path $dir $f)) "portable file $f"
         }
+        Check (-not (Test-Path -LiteralPath (Join-Path $dir 'zatvor-helper.exe'))) 'portable zip has no zatvor-helper.exe'
         $mode = (& (Join-Path $dir 'zatvord.exe') --print-mode | Out-String).Trim()
         Check ($mode -eq 'safe (build default)') "portable build is safe (got '$mode')"
         $out = & (Join-Path $dir 'zatvord.exe') --live --print-mode 2>&1 | Out-String
@@ -325,6 +492,7 @@ try {
 } finally {
     try { Set-RunnerLiveGate $false } catch { Write-Host "could not remove the machine-level ZATVOR_ALLOW_LIVE: $($_.Exception.Message)" }
     if ($ui -and -not $ui.HasExited) { Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue }
+    Stop-LanListener $lan
     if ($ts) { Stop-Process -Id $ts.Process.Id -Force -ErrorAction SilentlyContinue }
     if ($failures.Count -gt 0) { Show-Logs }
 }

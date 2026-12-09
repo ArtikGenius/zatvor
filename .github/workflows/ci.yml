@@ -143,6 +143,8 @@ jobs:
           dotnet tool install --global wix --version $env:WIX_VERSION
           "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           & "$env:USERPROFILE\.dotnet\tools\wix.exe" --version
+          # util:ServiceConfig (the helper service's failure actions)
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
       - name: build the MSI and the portable zip
         shell: pwsh
         run: installer\build.ps1 -Version $env:ZATVOR_VERSION -TestMsiVersions 0.0.1,0.0.2
@@ -217,6 +219,7 @@ jobs:
         run: |
           dotnet tool install --global wix --version $env:WIX_VERSION
           "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
       - name: build the selftest MSI (cargo feature selftest)
         shell: pwsh
         run: installer\build.ps1 -Version $env:ZATVOR_VERSION -SelfTest

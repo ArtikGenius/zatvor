@@ -86,6 +86,8 @@ function New-Payload([string]$Name, [string]$BuildDefault) {
     $ldCli = '-s -w'
     if ($BuildDefault -eq 'live') { $ldCli += ' -X github.com/ArtikGenius/zatvor/internal/safemode.liveBuild=1' }
     Invoke-Native "go build zatvord ($BuildDefault)" { go build -trimpath -ldflags $ld -o (Join-Path $dir 'zatvord.exe') ./cmd/zatvord }
+    # The helper service is MSI-only (the portable zip has none): the live payload alone carries it.
+    if ($BuildDefault -eq 'live') { Invoke-Native 'go build zatvor-helper' { go build -trimpath -ldflags $ldCli -o (Join-Path $dir 'zatvor-helper.exe') ./cmd/zatvor-helper } }
     Invoke-Native 'go build zatvor' { go build -trimpath -ldflags $ldCli -o (Join-Path $dir 'zatvor.exe') ./cmd/zatvor }
     Copy-Item -LiteralPath $uiExe -Destination (Join-Path $dir 'zatvor-ui.exe')
     Copy-Item -LiteralPath $xray -Destination (Join-Path $dir 'xray.exe')
@@ -102,7 +104,7 @@ $safe = New-Payload 'payload-safe' 'safe-only'
 # 3. The MSI (and the test MSIs of other versions from the same payload).
 function New-Msi([string]$MsiVer, [string]$Path) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
-    Invoke-Native "wix build $MsiVer" { wix build installer/zatvor.wxs -arch x64 -d "Version=$MsiVer" -d "SrcDir=$live" -o $Path }
+    Invoke-Native "wix build $MsiVer" { wix build installer/zatvor.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$MsiVer" -d "SrcDir=$live" -o $Path }
 }
 $msi = Join-Path $Out "zatvor-$Version.msi"
 New-Msi $msiVersion $msi

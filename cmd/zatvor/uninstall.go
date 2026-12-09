@@ -66,6 +66,10 @@ const exitDaemonRunning = 3
 //     the daemon is still leaving, and it refuses while one runs;
 //  4. a UI that was running is waited for (it removes the marker).
 //
+// The helper service is not this command's business: the MSI stops it
+// (ServiceControl) and runs "zatvor-helper.exe --cleanup" after this
+// action, so the daemon's blocks are lifted by the removal of the service.
+//
 // Exit 0: nothing running and nothing left to restore. Exit 1: the daemon
 // did not stop or the revert failed. The installer then fails the uninstall
 // and Zatvor stays installed, so the user can run "zatvord --revert-only"
