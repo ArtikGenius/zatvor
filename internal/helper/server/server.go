@@ -95,7 +95,11 @@ type Deps struct {
 	// pids it could not fully reset (connreset.ResetWithLog).
 	Reset func([]int) ([]int, error)
 	Proc  ProcOps
-	State StateStore
+	// OwnDir is the trusted install directory (the helper's own, where
+	// zatvord.exe must live). A block naming a path in it or below is
+	// refused (rules.ValidateOutside): Zatvor never blocks itself.
+	OwnDir string
+	State  StateStore
 	// Sessions returns the logon session LUIDs (LogonKey form) that exist
 	// now; nil means unknown, and then every owner is kept.
 	Sessions func() map[string]bool
@@ -395,6 +399,9 @@ func (s *Server) handle(c Client, hello *bool, req proto.Request) (res any, perr
 			return nil, errorf(proto.BadRequest, "blocks.set: %v", err), true
 		}
 		if err := a.Validate(); err != nil {
+			return nil, errorf(proto.BadRequest, "blocks.set: %v", err), true
+		}
+		if err := rules.ValidateOutside(a.Blocks, s.deps.OwnDir); err != nil {
 			return nil, errorf(proto.BadRequest, "blocks.set: %v", err), true
 		}
 		if perr := s.setBlocks(c, a.Blocks); perr != nil {

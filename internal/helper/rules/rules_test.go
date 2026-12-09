@@ -164,3 +164,56 @@ func TestCompileCarriesSID(t *testing.T) {
 		}
 	}
 }
+
+// TestInDir: a path is in dir when, after the forms Windows treats as the
+// same file are undone, it lies in dir or below it.
+func TestInDir(t *testing.T) {
+	const dir = `C:\Program Files\Zatvor`
+	for p, want := range map[string]bool{
+		`C:\Program Files\Zatvor\zatvord.exe`: true,
+		`c:\program files\zatvor\XRAY.EXE`:    true,
+		`C:\Program Files\Zatvor\bin\x.exe`:   true,
+		`C:\Program Files\Zatvor/bin/x.exe`:   true,
+		`C:\Program Files\\Zatvor\x.exe`:      true,
+		`C:\Program Files\.\Zatvor\x.exe`:     true,
+		`C:\Program Files\Zatvor.\x.exe`:      true,
+		`C:\Program Files\Zatvor \x.exe`:      true,
+		`\\?\C:\Program Files\Zatvor\x.exe`:   true,
+		`\\.\C:\Program Files\Zatvor\x.exe`:   true,
+		`\\?\UNC\srv\share\x.exe`:             false,
+		`C:\Program Files\Zatvor2\x.exe`:      false,
+		`C:\Program Files\Zatvo\x.exe`:        false,
+		`C:\Program Files\Claude\claude.exe`:  false,
+		`D:\Program Files\Zatvor\x.exe`:       false,
+		`C:\Program Files\Zatvor`:             false, // the directory itself is no app
+	} {
+		if got := InDir(p, dir); got != want {
+			t.Errorf("InDir(%q) = %v, want %v", p, got, want)
+		}
+	}
+	if InDir(`C:\a.exe`, "") {
+		t.Error("an empty dir contains nothing")
+	}
+	if !InDir(`C:\Program Files\Zatvor\x.exe`, `C:\Program Files\Zatvor\`) {
+		t.Error("a trailing separator on dir")
+	}
+	if !InDir(`\\srv\share\zatvor\x.exe`, `\\?\UNC\srv\share\Zatvor`) {
+		t.Error("UNC forms")
+	}
+}
+
+// TestValidateOutside: a block naming a path in our install dir is refused.
+func TestValidateOutside(t *testing.T) {
+	const dir = `C:\Program Files\Zatvor`
+	ok := []GroupBlock{{Group: "g", Paths: []string{exe}, Level: LevelCut}}
+	if err := ValidateOutside(ok, dir); err != nil {
+		t.Fatalf("ok: %v", err)
+	}
+	bad := []GroupBlock{{Group: "g", Paths: []string{exe, `C:\Program Files\Zatvor\xray.exe`}, Level: LevelNone}}
+	if ValidateOutside(bad, dir) == nil {
+		t.Fatal("a path in our install dir was accepted")
+	}
+	if ValidateOutside(bad, "") != nil {
+		t.Fatal("no dir: nothing to refuse")
+	}
+}

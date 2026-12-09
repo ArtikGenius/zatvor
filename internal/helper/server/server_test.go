@@ -121,6 +121,7 @@ func (f *fakes) deps(statePath string) Deps {
 			return append([]int(nil), f.unreset...), f.resetErr
 		},
 		Proc:     f.proc,
+		OwnDir:   testOwnDir,
 		State:    FileStore{Path: statePath},
 		Sessions: func() map[string]bool { f.mu.Lock(); defer f.mu.Unlock(); return f.sessions },
 		Clock:    bootClock{f.boot, f.bootErr},
@@ -336,6 +337,26 @@ func TestBadRequestBeforeApply(t *testing.T) {
 	if f.applyCount() != n || len(f.resets) != 0 || len(f.proc.calls) != 0 {
 		t.Fatal("a bad request reached a dependency")
 	}
+}
+
+// testOwnDir is the trusted install directory of the fake helper.
+const testOwnDir = `C:\Program Files\Zatvor`
+
+// TestOwnDirPathsRefused: a block naming anything in the helper's own
+// install directory is refused before Apply; other paths pass.
+func TestOwnDirPathsRefused(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	n := f.applyCount()
+	c := dial(t, s, "A")
+	c.hello()
+	for _, p := range []string{`C:\Program Files\Zatvor\zatvord.exe`, `c:\program files\zatvor\xray\xray.exe`, `\\?\C:\Program Files\Zatvor\zatvor-helper.exe`} {
+		wantCode(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\a.exe`, p)}}), proto.BadRequest)
+	}
+	if f.applyCount() != n {
+		t.Fatal("a path in our install dir reached Apply")
+	}
+	wantOK(t, c.call(proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: []rules.GroupBlock{cut("g", `C:\Program Files\Zatvor2\a.exe`)}}))
 }
 
 func TestHelloRequiredFirst(t *testing.T) {

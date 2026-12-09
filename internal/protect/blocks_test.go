@@ -1262,3 +1262,31 @@ func TestProxyOnlyResetsExisting(t *testing.T) {
 		}
 	})
 }
+
+// I3: nothing in Zatvor's own install directory is ever sent to the helper,
+// neither from the configuration nor from the processes seen.
+func TestOwnInstallDirNeverBlocked(t *testing.T) {
+	const ownDir = `C:\Program Files\Zatvor`
+	const ownSub = ownDir + `\tools\tool.exe`
+	blk := &fakeBlocker{}
+	grp := settings.Group{ID: "claude", Name: "claude", Rule: nlRule(),
+		Apps: []settings.AppRef{{Path: claudeExe}, {Path: ownDir + `\zatvord.exe`}, {Path: ownSub}}}
+	h := newHarness(t, tunnelMode(grp), withBlocker(blk), func(h *harness, _ *Deps) { h.own.InstallDir = ownDir })
+	h.tbl.set(proc(100, claudeExe), proc(200, ownSub))
+	cutByTunnelLoss(t, h)
+	sets := blk.allSets()
+	if len(sets) == 0 {
+		t.Fatal("setup: nothing sent")
+	}
+	for _, c := range sets {
+		r := ruleOf(c.bs, "claude")
+		for _, p := range r.Paths {
+			if strings.HasPrefix(strings.ToLower(p), strings.ToLower(ownDir)+`\`) {
+				t.Fatalf("own path sent to the helper: %+v", r)
+			}
+		}
+	}
+	if bs, _ := blk.last(); !slices.Equal(ruleOf(bs, "claude").Paths, []string{claudeExe}) {
+		t.Fatalf("set %+v", bs)
+	}
+}

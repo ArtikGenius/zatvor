@@ -365,13 +365,19 @@ func samePath(a, b string) bool {
 	return a != "" && strings.EqualFold(strings.ReplaceAll(a, "/", `\`), strings.ReplaceAll(b, "/", `\`))
 }
 
+// desiredSet is the set for the helper now. Paths in Zatvor's own install
+// directory (zatvord, zatvor, xray, the helper) are left out, whether they
+// come from the configuration or from a process seen: Zatvor never blocks
+// itself (the helper refuses them too).
 func (m *Manager) desiredSet() []sysapi.BlockRule {
+	ownDir := m.d.Own().InstallDir
 	var gs []blockGroup
 	for _, g := range m.groups {
 		if g.run != nil {
 			continue
 		}
-		gs = append(gs, blockGroup{ID: g.cfg.ID, Level: m.wantLevel(g), Paths: g.blockPathsOf()})
+		paths := slices.DeleteFunc(g.blockPathsOf(), func(p string) bool { return hrules.InDir(p, ownDir) })
+		gs = append(gs, blockGroup{ID: g.cfg.ID, Level: m.wantLevel(g), Paths: paths})
 	}
 	var deny []uint16
 	for _, p := range []int{m.eng.Ports.Mixed, m.eng.Ports.DevTools} {

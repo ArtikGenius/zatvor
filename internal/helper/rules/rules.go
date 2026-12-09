@@ -157,6 +157,53 @@ func Validate(bs []GroupBlock) error {
 	return nil
 }
 
+// canon is p in one form for comparing Windows paths: lower-case,
+// backslashes, without the \\?\ and \\.\ prefixes, empty and "."
+// elements, and with the trailing dots and spaces Windows ignores removed
+// from each element. It does not resolve short (8.3) names or links.
+func canon(p string) string {
+	p = strings.ToLower(strings.ReplaceAll(p, "/", `\`))
+	prefix := ""
+	switch {
+	case strings.HasPrefix(p, `\\?\unc\`):
+		p, prefix = p[len(`\\?\unc\`):], `\\`
+	case strings.HasPrefix(p, `\\?\`), strings.HasPrefix(p, `\\.\`), strings.HasPrefix(p, `\??\`):
+		p = p[4:]
+	case strings.HasPrefix(p, `\\`):
+		prefix = `\\`
+	}
+	var parts []string
+	for _, e := range strings.Split(p, `\`) {
+		e = strings.TrimRight(e, ". ")
+		if e != "" {
+			parts = append(parts, e)
+		}
+	}
+	return prefix + strings.Join(parts, `\`)
+}
+
+// InDir reports whether path p lies in directory dir or below it (not dir
+// itself), comparing the forms Windows treats as the same path (canon).
+// An empty dir contains nothing.
+func InDir(p, dir string) bool {
+	d := canon(dir)
+	return d != "" && d != `\\` && strings.HasPrefix(canon(p), d+`\`)
+}
+
+// ValidateOutside refuses blocks that name a path in dir or below it: the
+// helper's own install directory (zatvord, zatvor, xray, the helper) is
+// never blocked. An empty dir refuses nothing.
+func ValidateOutside(bs []GroupBlock, dir string) error {
+	for _, g := range bs {
+		for _, p := range g.Paths {
+			if InDir(p, dir) {
+				return fmt.Errorf("group %q: path is in Zatvor's own install directory", g.Group)
+			}
+		}
+	}
+	return nil
+}
+
 type pathState struct {
 	path  string
 	group string
