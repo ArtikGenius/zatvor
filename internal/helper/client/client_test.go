@@ -32,6 +32,7 @@ type fakeServer struct {
 	dialErr   error
 	held      []sysapi.BlockRule // what status reports as this owner's blocks
 	failSets  int                // the next failSets blocks.set calls fail with a proto error
+	unreset   []int              // what conns.reset reports as not reset
 }
 
 func newFake(t *testing.T) *fakeServer { return &fakeServer{t: t, protoVer: proto.Version} }
@@ -90,6 +91,10 @@ func (f *fakeServer) serve(idx int, c net.Conn) {
 				f.sets = append(f.sets, a.Blocks)
 				f.setOnConn = append(f.setOnConn, idx)
 			}
+			f.mu.Unlock()
+		case proto.OpConnsReset:
+			f.mu.Lock()
+			resp.Result = mustJSON(proto.ConnsResetResult{Unreset: f.unreset})
 			f.mu.Unlock()
 		case proto.OpProcSuspend, proto.OpProcResume, proto.OpProcTerminate:
 			if procErr != "" {
@@ -206,7 +211,7 @@ func TestClientSerializes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := c.ResetConns(ctx, []int{i + 1}); err != nil {
+			if _, err := c.ResetConns(ctx, []int{i + 1}); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -370,5 +375,21 @@ func TestClientRecoversFromReplayFailure(t *testing.T) {
 	_, sets, on := f.snapshot()
 	if sets[1][0].Group != "a" || on[1] != f.nconns()-1 {
 		t.Fatalf("sets %+v on %v", sets, on)
+	}
+}
+
+// TestResetConnsReturnsUnreset: the pids the helper could not fully reset
+// reach the caller.
+func TestResetConnsReturnsUnreset(t *testing.T) {
+	f := newFake(t)
+	c := started(t, fast(f))
+	if left, err := c.ResetConns(ctx, []int{1, 2}); err != nil || len(left) != 0 {
+		t.Fatalf("all reset: %v %v", left, err)
+	}
+	f.mu.Lock()
+	f.unreset = []int{2}
+	f.mu.Unlock()
+	if left, err := c.ResetConns(ctx, []int{1, 2}); err != nil || len(left) != 1 || left[0] != 2 {
+		t.Fatalf("unreset: %v %v", left, err)
 	}
 }

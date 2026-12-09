@@ -189,8 +189,8 @@ func (b *recBlocker) SetBlocks(_ context.Context, bs []sysapi.BlockRule) error {
 	b.sets = append(b.sets, slices.Clone(bs))
 	return nil
 }
-func (b *recBlocker) ResetConns(context.Context, []int) error { return nil }
-func (b *recBlocker) Elevated() sysapi.ProcessControl         { return nil }
+func (b *recBlocker) ResetConns(context.Context, []int) ([]int, error) { return nil, nil }
+func (b *recBlocker) Elevated() sysapi.ProcessControl                  { return nil }
 func (b *recBlocker) Status() sysapi.HelperStatus {
 	return sysapi.HelperStatus{State: sysapi.StatusOK}
 }

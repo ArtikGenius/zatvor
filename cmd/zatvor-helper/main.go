@@ -120,8 +120,9 @@ func run(args []string, env func(string) string, stdout, stderr io.Writer) int {
 type netBackend interface {
 	// Apply makes our provider's filters exactly rs, in one transaction.
 	Apply(rs []rules.Rule) error
-	// Reset resets the TCP connections of pids.
-	Reset(pids []int) error
+	// Reset resets the TCP connections of pids and returns the pids it
+	// could not fully reset (IPv6 connections).
+	Reset(pids []int) ([]int, error)
 	// Cleanup deletes every filter of our provider, then the sublayer and
 	// the provider.
 	Cleanup() error

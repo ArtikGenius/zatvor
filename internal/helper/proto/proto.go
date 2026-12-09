@@ -117,6 +117,13 @@ type BlocksSetArgs struct {
 // Validate checks the blocks with rules.Validate.
 func (a BlocksSetArgs) Validate() error { return rules.Validate(a.Blocks) }
 
+// ConnsResetResult: Unreset are the pids (among those asked for) that keep
+// a connection the helper cannot reset (IPv6, or the table could not be
+// read); a block does not cover them yet.
+type ConnsResetResult struct {
+	Unreset []int `json:"unreset,omitempty"`
+}
+
 type ConnsResetArgs struct {
 	PIDs []int `json:"pids"`
 }

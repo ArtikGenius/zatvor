@@ -27,3 +27,23 @@ func TestSelect(t *testing.T) {
 		t.Fatal("empty pid set selected rows")
 	}
 }
+
+// TestUnresetPIDs: the pids that keep a connection Reset cannot end (an
+// IPv6 row that Select picks), each once, sorted.
+func TestUnresetPIDs(t *testing.T) {
+	a := netip.MustParseAddr
+	rows6 := []Row{
+		{PID: 20, State: StateEstablished, Remote: a("2001:db8::1")},
+		{PID: 10, State: StateEstablished, Remote: a("2001:db8::2")},
+		{PID: 20, State: StateEstablished, Remote: a("2001:db8::3")},
+		{PID: 30, State: StateEstablished, Remote: a("::1")},         // loopback
+		{PID: 40, State: StateEstablished, Remote: a("2001:db8::1")}, // not asked
+	}
+	got := UnresetPIDs(rows6, pidSet([]int{10, 20, 30}))
+	if len(got) != 2 || got[0] != 10 || got[1] != 20 {
+		t.Fatalf("UnresetPIDs = %v, want [10 20]", got)
+	}
+	if got := UnresetPIDs(nil, pidSet([]int{10})); len(got) != 0 {
+		t.Fatalf("no rows: %v", got)
+	}
+}

@@ -126,10 +126,10 @@ func (r *Recorder) SetBlocks(_ context.Context, bs []BlockRule) error {
 }
 
 // ResetConns records the call; no connection is touched.
-func (r *Recorder) ResetConns(_ context.Context, pids []int) error {
+func (r *Recorder) ResetConns(_ context.Context, pids []int) ([]int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.record("conns.reset", map[string]any{"pids": pids})
+	return nil, r.record("conns.reset", map[string]any{"pids": pids})
 }
 
 // Elevated is the Recorder itself: the process calls are only recorded.

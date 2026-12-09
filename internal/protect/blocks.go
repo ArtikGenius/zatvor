@@ -245,23 +245,22 @@ func (m *Manager) setLast(bs []sysapi.BlockRule) {
 // coveredAt: the kernel holds p at level lv for g now. That is the only
 // thing that spares a process the freeze (and bypass detection): the
 // helper is up and confirmed g's rule at lv with p's image among its
-// paths, p was not matched through its command line only, and for a cut
-// p holds no connection from before its path was cut (cutCovers). Any
-// doubt is "not covered" (fail closed).
+// paths, p was not matched through its command line only, and p holds no
+// connection from before its path was blocked (cutCovers). Any doubt is
+// "not covered" (fail closed).
 func (m *Manager) coveredAt(g *group, p ptable.Proc, lv hrules.Level) bool {
-	if p.Image == "" || g.argsOnly[p.ID] || m.levelOf(g) != lv {
+	if p.Image == "" || g.argsOnly[p.ID] || m.levelOf(g) != lv || lv == hrules.LevelNone {
 		return false
 	}
-	if lv == hrules.LevelCut {
-		return m.cutCovers(g, p)
-	}
-	return m.blk.paths[g.cfg.ID][strings.ToLower(p.Image)]
+	return m.cutCovers(g, p)
 }
 
-// cutCovers: p's image is in g's confirmed cut and p can hold no
-// connection opened before: this very process (PID and creation time) was
-// reset since its path joined the cut, or it started after the set that
-// added its path was confirmed. An unknown creation time proves nothing.
+// cutCovers: p's image is in g's confirmed block (cut or proxy-only) and p
+// can hold no connection opened before: this very process (PID and
+// creation time) had all of its connections reset since its path joined
+// the block, or it started after the set that added its path was
+// confirmed. An unknown creation time proves nothing; a reset that left a
+// connection in place (IPv6) proves nothing either.
 func (m *Manager) cutCovers(g *group, p ptable.Proc) bool {
 	if p.Image == "" {
 		return false
@@ -277,7 +276,7 @@ func (m *Manager) cutCovers(g *group, p ptable.Proc) bool {
 	return !p.ID.Created.IsZero() && p.ID.Created.After(g.cutTime[k])
 }
 
-// needsReset: p's image is in g's cut, but p is not covered by it yet.
+// needsReset: p's image is in g's block, but p is not covered by it yet.
 func (m *Manager) needsReset(g *group, p ptable.Proc) bool {
 	return p.Image != "" && m.blk.paths[g.cfg.ID][strings.ToLower(p.Image)] && !m.cutCovers(g, p)
 }
@@ -470,20 +469,24 @@ func (m *Manager) pushSet(now time.Time) error {
 	return m.resetConns(now)
 }
 
-// markResets records, for each cut group, when each path of its cut
-// joined: a path that is new to the cut (all of them for a new cut, or
-// when fresh) joins with the set just confirmed, at the time it was
-// confirmed; a process of that path is covered only after its own
-// connections are reset, unless it started later (D1 step 1, cutCovers).
+// markResets records, for each blocked group (cut or proxy-only), when
+// each path of its block joined: a path that is new to the block (all of
+// them for a new level, or when fresh) joins with the set just confirmed,
+// at the time it was confirmed; a process of that path is covered only
+// after its own connections are reset, unless it started later (D1 step 1,
+// cutCovers). Proxy-only resets too: a direct connection opened before it
+// would otherwise outlive it.
 func (m *Manager) markResets(prev []sysapi.BlockRule, fresh bool) {
 	at := m.d.Clock.Now() // after the helper confirmed the set
 	for _, g := range m.groups {
-		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut {
-			g.cutSeq, g.cutTime, g.resetSeq = nil, nil, nil
+		lv := ruleOf(m.blk.last, g.cfg.ID).Level
+		if g.run != nil || lv == hrules.LevelNone {
+			g.cutSeq, g.cutTime, g.resetSeq, g.unresetAt = nil, nil, nil, nil
 			continue
 		}
-		if fresh || ruleOf(prev, g.cfg.ID).Level != hrules.LevelCut || g.cutSeq == nil {
+		if fresh || ruleOf(prev, g.cfg.ID).Level != lv || g.cutSeq == nil {
 			g.cutSeq, g.cutTime, g.resetSeq = map[string]uint64{}, map[string]time.Time{}, map[sysapi.ProcID]uint64{}
+			g.unresetAt = map[sysapi.ProcID]time.Time{}
 		}
 		cur := m.blk.paths[g.cfg.ID]
 		for k := range g.cutSeq {
@@ -503,18 +506,32 @@ func (m *Manager) markResets(prev []sysapi.BlockRule, fresh bool) {
 // maxResetPIDs is the most PIDs one ResetConns call takes.
 const maxResetPIDs = 4096
 
-// resetConns resets the TCP connections of every process of a cut group
-// that its cut does not cover yet, when one of them has its image in the
-// cut (needsReset); each process counts as reset only after the call
-// returned (cutCovers).
+// unresetRetry is the pause before a process whose last reset left a
+// connection in place (IPv6) is reset again; meanwhile it stays not
+// covered (frozen on a cut, bypass-checked under proxy-only).
+const unresetRetry = 5 * time.Second
+
+// resetConns resets the TCP connections of every process of a blocked
+// group (cut or proxy-only) that its block does not cover yet, when one of
+// them has its image in the block (needsReset); each process counts as
+// reset only after the call returned and only if the helper reset all of
+// its connections (cutCovers).
 func (m *Manager) resetConns(now time.Time) error {
 	for _, g := range m.groups {
-		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut {
+		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level == hrules.LevelNone {
 			continue
 		}
+		gone := func(id sysapi.ProcID) bool {
+			return !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id })
+		}
 		for id := range g.resetSeq {
-			if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id }) {
+			if gone(id) {
 				delete(g.resetSeq, id)
+			}
+		}
+		for id := range g.unresetAt {
+			if gone(id) {
+				delete(g.unresetAt, id)
 			}
 		}
 		if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return m.needsReset(g, p) }) {
@@ -525,6 +542,9 @@ func (m *Manager) resetConns(now time.Time) error {
 		for _, p := range g.procs {
 			if p.ID.PID <= 0 || m.cutCovers(g, p) {
 				continue
+			}
+			if at, ok := g.unresetAt[p.ID]; ok && now.Before(at.Add(unresetRetry)) {
+				continue // its IPv6 connection was there a moment ago
 			}
 			if !slices.Contains(pids, p.ID.PID) {
 				if len(pids) == maxResetPIDs {
@@ -538,7 +558,7 @@ func (m *Manager) resetConns(now time.Time) error {
 			continue
 		}
 		ctx, cancel := helperCtx()
-		err := m.d.Blocker.ResetConns(ctx, pids)
+		unreset, err := m.d.Blocker.ResetConns(ctx, pids)
 		cancel()
 		if err != nil {
 			m.blk.retryAt = now.Add(helperRetry)
@@ -546,7 +566,15 @@ func (m *Manager) resetConns(now time.Time) error {
 			return err
 		}
 		for _, id := range ids {
+			if slices.Contains(unreset, id.PID) {
+				g.unresetAt[id] = now
+				continue
+			}
+			delete(g.unresetAt, id)
 			g.resetSeq[id] = m.blk.seq
+		}
+		if len(unreset) > 0 {
+			m.d.Logf("protect: group %q: %d processes keep connections that cannot be reset (IPv6); they are not covered yet", g.cfg.ID, len(unreset))
 		}
 	}
 	return nil

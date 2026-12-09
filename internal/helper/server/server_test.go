@@ -28,6 +28,7 @@ type fakes struct {
 	applied   [][]rules.Rule
 	resetErr  error
 	resets    [][]int
+	unreset   []int // what Reset reports as not reset
 	sessions  map[string]bool
 	boot      string
 	bootErr   error
@@ -113,11 +114,11 @@ func (f *fakes) deps(statePath string) Deps {
 			f.applied = append(f.applied, append([]rules.Rule(nil), rs...))
 			return nil
 		},
-		Reset: func(pids []int) error {
+		Reset: func(pids []int) ([]int, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.resets = append(f.resets, append([]int(nil), pids...))
-			return f.resetErr
+			return append([]int(nil), f.unreset...), f.resetErr
 		},
 		Proc:     f.proc,
 		State:    FileStore{Path: statePath},
@@ -642,6 +643,29 @@ func TestConnsResetOwnOnly(t *testing.T) {
 	wantCode(t, c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}}), proto.Internal)
 }
 
+// TestConnsResetReportsUnreset: the pids whose connections could not all
+// be reset (IPv6) come back in the result, limited to the pids reset.
+func TestConnsResetReportsUnreset(t *testing.T) {
+	f, sp := newFakes(t)
+	s := start(t, f, sp)
+	c := dial(t, s, "A")
+	c.hello()
+	r := c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100}})
+	wantOK(t, r)
+	var res proto.ConnsResetResult
+	if err := json.Unmarshal(r.Result, &res); err != nil || len(res.Unreset) != 0 {
+		t.Fatalf("all reset: %s (%v)", r.Result, err)
+	}
+	f.mu.Lock()
+	f.unreset = []int{100, 999} // 999 was never asked for
+	f.mu.Unlock()
+	r = c.call(proto.OpConnsReset, proto.ConnsResetArgs{PIDs: []int{100, 300}})
+	wantOK(t, r)
+	if err := json.Unmarshal(r.Result, &res); err != nil || !reflect.DeepEqual(res.Unreset, []int{100}) {
+		t.Fatalf("result %s (%v), want unreset [100]", r.Result, err)
+	}
+}
+
 func TestProcOpsErrorCodes(t *testing.T) {
 	f, sp := newFakes(t)
 	s := start(t, f, sp)
@@ -688,7 +712,7 @@ func TestPanicInDepClosesOnlyThatConnection(t *testing.T) {
 	f.proc.err = nil
 	c := dial(t, s, "A")
 	c.hello()
-	s.deps.Reset = func([]int) error { panic("boom") }
+	s.deps.Reset = func([]int) ([]int, error) { panic("boom") }
 	if err := proto.WriteMessage(c.c, proto.Request{ID: 9, Op: proto.OpConnsReset, Args: json.RawMessage(`{"pids":[100]}`)}); err != nil {
 		t.Fatal(err)
 	}

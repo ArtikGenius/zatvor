@@ -46,10 +46,10 @@ func (b *wfpBackend) Apply(rs []rules.Rule) error {
 	return e.Apply(rs)
 }
 
-func (b *wfpBackend) Reset(pids []int) error {
-	n, err := connreset.ResetWithLog(pids, b.logf)
-	b.logf("helper: reset %d TCP connections of %d processes", n, len(pids))
-	return err
+func (b *wfpBackend) Reset(pids []int) ([]int, error) {
+	n, unreset, err := connreset.ResetWithLog(pids, b.logf)
+	b.logf("helper: reset %d TCP connections of %d processes (%d not fully)", n, len(pids), len(unreset))
+	return unreset, err
 }
 
 func (b *wfpBackend) Cleanup() error {

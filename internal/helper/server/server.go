@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -90,8 +91,9 @@ type Deps struct {
 	// Apply makes the system's blocks exactly the given rules (the union of
 	// every owner's), atomically.
 	Apply func([]rules.Rule) error
-	// Reset resets the TCP connections of the given pids.
-	Reset func([]int) error
+	// Reset resets the TCP connections of the given pids and returns the
+	// pids it could not fully reset (connreset.ResetWithLog).
+	Reset func([]int) ([]int, error)
 	Proc  ProcOps
 	State StateStore
 	// Sessions returns the logon session LUIDs (LogonKey form) that exist
@@ -407,10 +409,11 @@ func (s *Server) handle(c Client, hello *bool, req proto.Request) (res any, perr
 		if err := a.Validate(); err != nil {
 			return nil, errorf(proto.BadRequest, "conns.reset: %v", err), true
 		}
-		if perr := s.resetConns(c, a.PIDs); perr != nil {
+		unreset, perr := s.resetConns(c, a.PIDs)
+		if perr != nil {
 			return nil, perr, true
 		}
-		return struct{}{}, nil, true
+		return proto.ConnsResetResult{Unreset: unreset}, nil, true
 	default: // proc.*
 		var id proto.ProcArgs
 		if err := proto.DecodeArgs(req.Args, &id); err != nil {
@@ -482,9 +485,10 @@ func (s *Server) setBlocks(c Client, bs []rules.GroupBlock) *proto.Error {
 }
 
 // resetConns resets the connections of the pids that run as the client's
-// user in its session. Pids that are gone are skipped; any pid of another
-// user or session refuses the whole request.
-func (s *Server) resetConns(c Client, pids []int) *proto.Error {
+// user in its session and returns those of them that keep a connection it
+// could not reset. Pids that are gone are skipped; any pid of another user
+// or session refuses the whole request.
+func (s *Server) resetConns(c Client, pids []int) ([]int, *proto.Error) {
 	var own []int
 	for _, pid := range pids {
 		err := s.deps.Proc.Owned(c, pid)
@@ -493,17 +497,24 @@ func (s *Server) resetConns(c Client, pids []int) *proto.Error {
 			own = append(own, pid)
 		case errors.Is(err, sysapi.ErrGone):
 		default:
-			return procError(proto.OpConnsReset, err)
+			return nil, procError(proto.OpConnsReset, err)
 		}
 	}
 	if len(own) == 0 {
-		return nil
+		return nil, nil
 	}
-	if err := s.deps.Reset(own); err != nil {
+	left, err := s.deps.Reset(own)
+	if err != nil {
 		s.deps.Logf("helper: conns.reset of %d pids failed: %v", len(own), err)
-		return errorf(proto.Internal, "conns.reset: %v", err)
+		return nil, errorf(proto.Internal, "conns.reset: %v", err)
 	}
-	return nil
+	var unreset []int
+	for _, pid := range left {
+		if slices.Contains(own, pid) && !slices.Contains(unreset, pid) {
+			unreset = append(unreset, pid)
+		}
+	}
+	return unreset, nil
 }
 
 // union compiles every owner's blocks, in owner order.

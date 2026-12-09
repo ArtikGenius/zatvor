@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"syscall"
 	"unsafe"
 
@@ -27,23 +28,28 @@ const (
 // Reset resets every established IPv4 TCP connection of pids to a
 // non-loopback remote and returns how many it reset. IPv6 connections are
 // not reset (Windows has no API for it); see ResetWithLog.
-func Reset(pids []int) (n int, err error) { return ResetWithLog(pids, nil) }
+func Reset(pids []int) (n int, err error) {
+	n, _, err = ResetWithLog(pids, nil)
+	return n, err
+}
 
-// ResetWithLog is Reset that reports the IPv6 connections it could not
-// reset, and the rows it failed to reset, to logf (if not nil).
-func ResetWithLog(pids []int, logf func(string, ...any)) (n int, err error) {
+// ResetWithLog is Reset that also returns the pids it could not fully
+// reset: those that hold an IPv6 connection to a non-loopback remote, or
+// every pid when the IPv6 table cannot be read. It reports them, and the
+// rows it failed to reset, to logf (if not nil).
+func ResetWithLog(pids []int, logf func(string, ...any)) (n int, unreset []int, err error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	for _, p := range pids {
 		if p <= 0 {
-			return 0, fmt.Errorf("connreset: invalid pid %d", p)
+			return 0, nil, fmt.Errorf("connreset: invalid pid %d", p)
 		}
 	}
 	set := pidSet(pids)
 	rows4, err := table(windows.AF_INET)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	var errs []error
 	for _, r := range Select(rows4, set) {
@@ -62,14 +68,17 @@ func ResetWithLog(pids []int, logf func(string, ...any)) (n int, err error) {
 		n++
 	}
 	if rows6, err := table(windows.AF_INET6); err != nil {
-		logf("connreset: reading the IPv6 table: %v", err)
-	} else if left := Select(rows6, set); len(left) > 0 {
-		logf("connreset: %d IPv6 connections not reset (no API); the block applies to new traffic only", len(left))
+		logf("connreset: reading the IPv6 table: %v; no pid counts as reset", err)
+		unreset = slices.Clone(pids)
+		slices.Sort(unreset)
+		unreset = slices.Compact(unreset)
+	} else if unreset = UnresetPIDs(rows6, set); len(unreset) > 0 {
+		logf("connreset: %d processes keep IPv6 connections that cannot be reset", len(unreset))
 	}
 	if len(errs) > 0 {
-		return n, fmt.Errorf("connreset: %w", errors.Join(errs...))
+		return n, unreset, fmt.Errorf("connreset: %w", errors.Join(errs...))
 	}
-	return n, nil
+	return n, unreset, nil
 }
 
 // uintptrescapes keeps pointers passed as uintptr alive and unmoved until the call returns.

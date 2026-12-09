@@ -155,7 +155,7 @@ func startServerWith(t *testing.T, sddl string, rec *recorder, admit func(server
 			rec.applied = append(rec.applied, rs)
 			return nil
 		},
-		Reset:    func([]int) error { return nil },
+		Reset:    func([]int) ([]int, error) { return nil, nil },
 		Proc:     server.WinProcOps{},
 		State:    server.FileStore{Path: filepath.Join(t.TempDir(), "state.json")},
 		Sessions: server.LogonSessions,

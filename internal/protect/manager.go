@@ -174,17 +174,20 @@ type group struct {
 	run *runState
 
 	// Network blocks (blocks.go). cutSeq and cutTime: for each path
-	// (lower-case) of its confirmed cut, the confirmed set it joined in
-	// (blockState.seq) and the time that set was confirmed; resetSeq: for
-	// each process whose connections were reset, the confirmed set then in
-	// force. A process counts as cut only if it was reset since its path
-	// joined, or it started after that (cutCovers). cutErr: why the last
-	// cut failed or is not complete (what it does not cover is frozen
-	// instead).
-	cutSeq   map[string]uint64
-	cutTime  map[string]time.Time
-	resetSeq map[sysapi.ProcID]uint64
-	cutErr   string
+	// (lower-case) of its confirmed block (cut or proxy-only), the
+	// confirmed set it joined in (blockState.seq) and the time that set was
+	// confirmed; resetSeq: for each process whose connections were all
+	// reset, the confirmed set then in force; unresetAt: when a reset last
+	// left a process's connections (IPv6) in place, so the next try waits
+	// unresetRetry. A process counts as blocked only if it was reset since
+	// its path joined, or it started after that (cutCovers). cutErr: why
+	// the last cut failed or is not complete (what it does not cover is
+	// frozen instead).
+	cutSeq    map[string]uint64
+	cutTime   map[string]time.Time
+	resetSeq  map[sysapi.ProcID]uint64
+	unresetAt map[sysapi.ProcID]time.Time
+	cutErr    string
 	// Polite close (polite.go, D6): closing while one waits for the
 	// processes to exit; closeAgain: a Close came meanwhile and runs after
 	// it; pending: the processes the last one left running (cut, shown as

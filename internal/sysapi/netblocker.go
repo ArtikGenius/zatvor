@@ -47,7 +47,10 @@ type NetBlocker interface {
 	// SetBlocks replaces this user's whole desired set; it returns only
 	// after the helper confirmed it (or with an error).
 	SetBlocks(ctx context.Context, bs []BlockRule) error
-	ResetConns(ctx context.Context, pids []int) error
+	// ResetConns resets the established non-loopback TCP connections of
+	// pids and returns those it could not fully reset (an IPv6 connection
+	// has no reset): a block does not cover them yet.
+	ResetConns(ctx context.Context, pids []int) (unreset []int, err error)
 	// Elevated is the ProcessControl for processes we cannot open
 	// ourselves.
 	Elevated() ProcessControl

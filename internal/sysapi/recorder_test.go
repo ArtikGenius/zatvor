@@ -129,7 +129,7 @@ func TestRecorderRecordsBlocks(t *testing.T) {
 	if err := r.SetBlocks(context.Background(), bs); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.ResetConns(context.Background(), []int{42}); err != nil {
+	if _, err := r.ResetConns(context.Background(), []int{42}); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Elevated().Suspend(ProcID{PID: 7}); err != nil {

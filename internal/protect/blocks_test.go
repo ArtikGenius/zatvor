@@ -80,6 +80,7 @@ type fakeBlocker struct {
 	resets    [][]int
 	failSet   error
 	failReset error
+	unreset   []int // what ResetConns reports as not fully reset (IPv6)
 	held      []sysapi.BlockRule
 	readErr   error
 	reads     int
@@ -98,12 +99,21 @@ func (f *fakeBlocker) SetBlocks(_ context.Context, bs []sysapi.BlockRule) error 
 	return f.failSet
 }
 
-func (f *fakeBlocker) ResetConns(_ context.Context, pids []int) error {
+func (f *fakeBlocker) ResetConns(_ context.Context, pids []int) ([]int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resets = append(f.resets, slices.Clone(pids))
 	f.h.ctl.log("reset")
-	return f.failReset
+	if f.failReset != nil {
+		return nil, f.failReset
+	}
+	var left []int
+	for _, p := range f.unreset {
+		if slices.Contains(pids, p) {
+			left = append(left, p)
+		}
+	}
+	return left, nil
 }
 
 func (f *fakeBlocker) HeldBlocks(context.Context) ([]sysapi.BlockRule, error) {
@@ -198,7 +208,12 @@ func TestBadVerdictCutsBeforeFreeze(t *testing.T) {
 	cutByTunnelLoss(t, h)
 	calls := h.ctl.callLog()
 	set := indexOf(calls, func(c string) bool { return c == "set:claude=cut" })
-	reset := indexOf(calls, func(c string) bool { return c == "reset" })
+	reset := -1 // the first reset after the cut (proxy-only reset earlier)
+	if set >= 0 {
+		if i := indexOf(calls[set:], func(c string) bool { return c == "reset" }); i >= 0 {
+			reset = set + i
+		}
+	}
 	susp := indexOf(calls, func(c string) bool { return c == "suspend" })
 	if set < 0 || reset < 0 || susp < 0 || !(set < reset && reset < susp) {
 		t.Fatalf("calls %v: want set(cut) < reset < suspend", calls)
@@ -562,8 +577,12 @@ func TestFreezeModeDoesNotCut(t *testing.T) {
 			t.Fatalf("cut in freeze mode: %+v", c.bs)
 		}
 	}
-	if h.ctl.get(h.ctl.suspends, 100) != 1 || len(blk.resets) != 0 {
-		t.Fatal("not frozen as in stage 2")
+	// The only reset is proxy-only's, when the group first got it: the
+	// failed check resets nothing.
+	calls := h.ctl.callLog()
+	susp := indexOf(calls, func(c string) bool { return c == "suspend" })
+	if h.ctl.get(h.ctl.suspends, 100) != 1 || len(blk.resets) > 1 || susp < 0 || slices.Contains(calls[susp:], "reset") {
+		t.Fatalf("not frozen as in stage 2: calls %v resets %v", calls, blk.resets)
 	}
 	if g := h.group("claude"); g.CutError != "" || g.Isolation != "frozen" {
 		t.Fatalf("view %+v", g)
@@ -1160,4 +1179,86 @@ func TestQuitCloseSnapshotFailsKeepsCut(t *testing.T) {
 	if levelIn(mustLast(t, blk), "claude") != hrules.LevelCut {
 		t.Fatal("the cut was lifted without a fresh look at the processes")
 	}
+}
+
+// ---- final review ----
+
+func resetCount(blk *fakeBlocker, pid int) int {
+	blk.mu.Lock()
+	defer blk.mu.Unlock()
+	n := 0
+	for _, r := range blk.resets {
+		if slices.Contains(r, pid) {
+			n++
+		}
+	}
+	return n
+}
+
+// I2a: a process that keeps a connection the helper cannot reset (IPv6) is
+// not covered by the cut: in block mode it is frozen, and it is covered
+// (and thawed) only once a later reset reaches all of its connections.
+func TestUnresetIPv6NotCovered(t *testing.T) {
+	blk := &fakeBlocker{unreset: []int{100}}
+	h := blockCut(t, blk)
+	if !resetHas(blk, 100) {
+		t.Fatalf("resets %v: never asked", blk.resets)
+	}
+	if h.ctl.get(h.ctl.suspends, 100) != 1 {
+		t.Fatalf("suspends %d: a process with an IPv6 connection was covered", h.ctl.get(h.ctl.suspends, 100))
+	}
+	if g := h.group("claude"); g.Apps[0].Status == StatusCut || g.Isolation != "cut+frozen" {
+		t.Fatalf("view %+v", g)
+	}
+	n := resetCount(blk, 100)
+	h.run(scanFast)
+	if resetCount(blk, 100) > n+1 {
+		t.Fatalf("reset %d times in one fast scan period: retries are spaced", resetCount(blk, 100)-n)
+	}
+	blk.set(func(f *fakeBlocker) { f.unreset = nil }) // the IPv6 connection ended
+	h.run(2 * unresetRetry)
+	if g := h.group("claude"); g.Apps[0].Status != StatusCut || g.Isolation != "cut" {
+		t.Fatalf("after a full reset: view %+v", g)
+	}
+	if h.ctl.get(h.ctl.resumes, 100) == 0 {
+		t.Fatal("not thawed once covered")
+	}
+}
+
+// I2b: proxy-only, when first confirmed for a group, resets the existing
+// connections of its processes, and covers (spares bypass detection) only
+// a process whose connections were all reset.
+func TestProxyOnlyResetsExisting(t *testing.T) {
+	t.Run("reset", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+		h.tbl.set(proc(100, claudeExe))
+		h.start()
+		h.waitState("claude", fsm.StateOK, 15*time.Second)
+		if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelProxyOnly {
+			t.Fatalf("setup: %+v", bs)
+		}
+		if !resetHas(blk, 100) {
+			t.Fatalf("resets %v: the connections from before proxy-only were kept", blk.resets)
+		}
+		n := resetCount(blk, 100)
+		h.run(10 * time.Second)
+		if resetCount(blk, 100) != n {
+			t.Fatal("a covered process was reset again")
+		}
+		if g := h.group("claude"); g.Apps[0].Status != StatusProxyOnly {
+			t.Fatalf("view %+v", g)
+		}
+	})
+	t.Run("unreset is bypass-checked", func(t *testing.T) {
+		blk := &fakeBlocker{unreset: []int{100}}
+		h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+		h.bypass = map[int]bool{100: true}
+		h.tbl.set(proc(100, claudeExe))
+		h.start()
+		h.run(2 * bypassEvery)
+		if g := h.group("claude"); !g.Apps[0].Bypass || len(h.history("leak")) == 0 {
+			t.Fatalf("an uncovered process escaped bypass detection: %+v leaks %v", g, h.history("leak"))
+		}
+	})
 }

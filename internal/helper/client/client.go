@@ -403,8 +403,14 @@ func (c *Client) HeldBlocks(ctx context.Context) ([]sysapi.BlockRule, error) {
 
 var _ sysapi.BlockReader = (*Client)(nil)
 
-func (c *Client) ResetConns(ctx context.Context, pids []int) error {
-	return c.call(ctx, proto.OpConnsReset, proto.ConnsResetArgs{PIDs: pids}, nil)
+// ResetConns resets the connections of pids and returns those the helper
+// could not fully reset (IPv6).
+func (c *Client) ResetConns(ctx context.Context, pids []int) ([]int, error) {
+	var res proto.ConnsResetResult
+	if err := c.call(ctx, proto.OpConnsReset, proto.ConnsResetArgs{PIDs: pids}, &res); err != nil {
+		return nil, err
+	}
+	return res.Unreset, nil
 }
 
 // Elevated is a ProcessControl through the helper.
