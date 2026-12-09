@@ -53,3 +53,11 @@ type NetBlocker interface {
 	Elevated() ProcessControl
 	Status() HelperStatus
 }
+
+// BlockReader is a NetBlocker that can read back the blocks the helper
+// holds for this user now. Blocks outlive zatvord (D4), so a daemon that
+// starts after a crash reads them before it sends a set of its own: a
+// group the helper still holds cut stays cut until a fresh ok verdict.
+type BlockReader interface {
+	HeldBlocks(ctx context.Context) ([]BlockRule, error)
+}

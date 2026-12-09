@@ -30,6 +30,7 @@ type fakeServer struct {
 	maxFlight int
 	delay     time.Duration
 	dialErr   error
+	held      []sysapi.BlockRule // what status reports as this owner's blocks
 }
 
 func newFake(t *testing.T) *fakeServer { return &fakeServer{t: t, protoVer: proto.Version} }
@@ -71,6 +72,10 @@ func (f *fakeServer) serve(idx int, c net.Conn) {
 			} else {
 				resp.Result = mustJSON(proto.HelloResult{Proto: ver, Version: "9.9"})
 			}
+		case proto.OpStatus:
+			f.mu.Lock()
+			resp.Result = mustJSON(proto.StatusResult{Version: "9.9", Owners: 1, Blocks: f.held})
+			f.mu.Unlock()
 		case proto.OpBlocksSet:
 			var a proto.BlocksSetArgs
 			if err := proto.DecodeArgs(req.Args, &a); err != nil {
@@ -314,5 +319,23 @@ func TestCloseWithoutStart(t *testing.T) {
 	c.Close()
 	if err := c.SetBlocks(ctx, nil); !errors.Is(err, sysapi.ErrHelperUnavailable) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestHeldBlocksReadsStatus: HeldBlocks returns the blocks status reports
+// for this owner, and is unavailable without a connection.
+func TestHeldBlocksReadsStatus(t *testing.T) {
+	f := newFake(t)
+	f.held = []sysapi.BlockRule{rule("ai")}
+	c := started(t, fast(f))
+	got, err := c.HeldBlocks(ctx)
+	if err != nil || len(got) != 1 || got[0].Group != "ai" || got[0].Level != "cut" {
+		t.Fatalf("held %+v %v", got, err)
+	}
+	g := newFake(t)
+	g.dialErr = fs.ErrNotExist
+	c2 := started(t, fast(g))
+	if _, err := c2.HeldBlocks(ctx); !errors.Is(err, sysapi.ErrHelperUnavailable) {
+		t.Fatalf("absent: %v", err)
 	}
 }

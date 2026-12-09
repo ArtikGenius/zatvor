@@ -387,6 +387,17 @@ func (c *Client) SetBlocks(ctx context.Context, bs []sysapi.BlockRule) error {
 	return c.callLocked(ctx, proto.OpBlocksSet, proto.BlocksSetArgs{Blocks: bs}, nil)
 }
 
+// HeldBlocks reads the blocks the helper holds for this owner (status).
+func (c *Client) HeldBlocks(ctx context.Context) ([]sysapi.BlockRule, error) {
+	var res proto.StatusResult
+	if err := c.call(ctx, proto.OpStatus, struct{}{}, &res); err != nil {
+		return nil, err
+	}
+	return res.Blocks, nil
+}
+
+var _ sysapi.BlockReader = (*Client)(nil)
+
 func (c *Client) ResetConns(ctx context.Context, pids []int) error {
 	return c.call(ctx, proto.OpConnsReset, proto.ConnsResetArgs{PIDs: pids}, nil)
 }
