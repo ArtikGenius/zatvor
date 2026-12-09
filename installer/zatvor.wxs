@@ -47,8 +47,8 @@
              failures. -->
         <Component Id="HelperExe" Bitness="always64">
           <File Id="HelperExeFile" Source="$(var.SrcDir)\zatvor-helper.exe" KeyPath="yes" />
-          <ServiceInstall Id="ZatvorHelperService" Name="ZatvorHelper" DisplayName="Служба Затвора"
-                          Description="Привилегированная служба Затвора: блокировка сети программ (WFP)."
+          <ServiceInstall Id="ZatvorHelperService" Name="ZatvorHelper" DisplayName="Zatvor Helper"
+                          Description="Zatvor privileged helper: per-app network blocks (WFP)."
                           Type="ownProcess" Start="auto" Account="LocalSystem" ErrorControl="normal" Vital="yes">
             <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="restart"
                                 RestartServiceDelayInSeconds="5" ResetPeriodInDays="1" />
