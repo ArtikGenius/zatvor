@@ -31,15 +31,18 @@ func TestFixedIDs(t *testing.T) {
 	}
 }
 
-func TestFilterIDIsKeyPrefix(t *testing.T) {
+func TestFilterIDPerRuleAndApp(t *testing.T) {
 	rs := compile(t, "o", rules.GroupBlock{Group: "g", Paths: []string{`C:\a.exe`}, Level: rules.LevelProxyOnly})
-	id := FilterID(rs[0])
-	want := "{" + rs[0].Key[0:8] + "-" + rs[0].Key[8:12] + "-" + rs[0].Key[12:16] + "-" + rs[0].Key[16:20] + "-" + rs[0].Key[20:32] + "}"
-	if strings.ToLower(id.String()) != want {
-		t.Fatalf("FilterID %s, want %s", id, want)
+	const long, short = `\device\harddiskvolume3\users\runneradmin\a.exe`, `\device\harddiskvolume3\users\runner~1\a.exe`
+	id := FilterID(rs[0], long)
+	if FilterID(rs[0], long) != id {
+		t.Fatal("FilterID not deterministic")
 	}
-	if FilterID(rs[0]) != id || FilterID(rs[1]) == id {
-		t.Fatal("filter IDs not deterministic or not distinct")
+	if FilterID(rs[0], short) == id || FilterID(rs[1], long) == id {
+		t.Fatal("FilterID not distinct per app ID and per rule")
+	}
+	if id.Data3>>12 != 4 || id.Data4[0]>>6 != 2 {
+		t.Fatalf("FilterID %s is not a version 4 RFC 4122 GUID", id)
 	}
 }
 
@@ -48,8 +51,8 @@ func TestUserSDDL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(got, "O:SYG:SYD:(A;;CCRC;;;"+sid+")") {
-		t.Fatalf("SDDL %q", got)
+	if want := "O:SYG:SYD:(A;;CCRC;;;" + sid + ")(A;;CCRC;;;AC)(A;;CCRC;;;S-1-15-2-2)"; got != want {
+		t.Fatalf("SDDL %q, want %q", got, want)
 	}
 	for _, bad := range []string{"", "S-1", "S-1-5", "s-1-5-21", "S-1-5-21-1)(A;;CC;;;WD", "S-1-5-21-1 ", "WD", "S-1-5-21-x", "S-1-5--21",
 		"S-1-5-21-" + strings.Repeat("1", 200)} {
@@ -59,36 +62,91 @@ func TestUserSDDL(t *testing.T) {
 	}
 }
 
-func TestPlan(t *testing.T) {
-	a := compile(t, "o", rules.GroupBlock{Group: "g", Paths: []string{`C:\a.exe`}, Level: rules.LevelProxyOnly})
-	b := compile(t, "o", rules.GroupBlock{Group: "g", Paths: []string{`C:\a.exe`}, Level: rules.LevelCut, DenyLoopbackPorts: []uint16{9}})
+func wants(rs []rules.Rule, apps ...string) []wantFilter {
+	var ws []wantFilter
+	for _, r := range rs {
+		for _, a := range apps {
+			ws = append(ws, wantFilter{ID: FilterID(r, a), Rule: r, App: a})
+		}
+	}
+	return ws
+}
 
-	add, del := plan(nil, a)
+func haves(ws []wantFilter) []haveFilter {
+	var hs []haveFilter
+	for _, w := range ws {
+		hs = append(hs, haveFilter{ID: w.ID, RuleKey: w.Rule.Key})
+	}
+	return hs
+}
+
+func TestPlan(t *testing.T) {
+	a := wants(compile(t, "o", rules.GroupBlock{Group: "g", Paths: []string{`C:\a.exe`}, Level: rules.LevelProxyOnly}), "long", "short")
+	b := wants(compile(t, "o", rules.GroupBlock{Group: "g", Paths: []string{`C:\a.exe`}, Level: rules.LevelCut, DenyLoopbackPorts: []uint16{9}}), "long", "short")
+
+	add, del := plan(nil, a, nil)
 	if len(add) != len(a) || len(del) != 0 {
 		t.Fatalf("from empty: add %d del %d", len(add), len(del))
 	}
-	var have []GUID
-	for _, r := range a {
-		have = append(have, FilterID(r))
-	}
-	if add, del := plan(have, a); len(add) != 0 || len(del) != 0 {
+	have := haves(a)
+	if add, del := plan(have, a, nil); len(add) != 0 || len(del) != 0 {
 		t.Fatalf("same set: add %d del %d", len(add), len(del))
 	}
-	add, del = plan(have, b)
+	add, del = plan(have, b, nil)
 	// proxy-only -> cut: permit/block rules keep their keys; only the
-	// deny-port rules are new.
-	if len(add) != 2 || len(del) != 0 {
+	// deny-port rules (2 layers x 2 app IDs) are new.
+	if len(add) != 4 || len(del) != 0 {
 		t.Fatalf("proxy-only -> cut: add %d del %d", len(add), len(del))
 	}
-	if add, del := plan(have, nil); len(add) != 0 || len(del) != len(have) {
+	if add, del := plan(have, nil, nil); len(add) != 0 || len(del) != len(have) {
 		t.Fatalf("to empty: add %d del %d", len(add), len(del))
 	}
 	// duplicates in the wanted set are added once
-	if add, _ := plan(nil, append(append([]rules.Rule{}, a...), a...)); len(add) != len(a) {
+	if add, _ := plan(nil, append(append([]wantFilter{}, a...), a...), nil); len(add) != len(a) {
 		t.Fatalf("duplicates: add %d", len(add))
 	}
 	// duplicates in the existing set are deleted once
-	if _, del := plan(append(append([]GUID{}, have...), have...), nil); len(del) != len(have) {
+	if _, del := plan(append(append([]haveFilter{}, have...), have...), nil, nil); len(del) != len(have) {
 		t.Fatalf("duplicate existing: del %d", len(del))
+	}
+	// The filters of a skipped rule (its key in keep) stay, whatever app ID
+	// they were added under; filters without a rule key are not kept.
+	keep := map[string]bool{a[0].Rule.Key: true}
+	_, del = plan(append(have, haveFilter{ID: GUID{Data1: 1}}), nil, keep)
+	for _, g := range del {
+		if g == a[0].ID || g == a[1].ID {
+			t.Fatalf("deleted %s of a kept rule", g)
+		}
+	}
+	if len(del) != len(have)-2+1 {
+		t.Fatalf("with keep: del %d, want %d", len(del), len(have)-1)
+	}
+}
+
+func TestDriveTailAndDevicePrefix(t *testing.T) {
+	for p, want := range map[string]string{
+		`C:\Users\RUNNER~1\a.exe`: `\Users\RUNNER~1\a.exe`,
+		`c:/x/y.exe`:              `\x\y.exe`,
+		`\\server\share\a.exe`:    "",
+		`C:a.exe`:                 "",
+		`1:\a.exe`:                "",
+	} {
+		got, ok := driveTail(p)
+		if got != want || ok != (want != "") {
+			t.Errorf("driveTail(%q) = %q, %v; want %q", p, got, ok, want)
+		}
+	}
+	dev, lower := devicePrefix(`C:\Users\runneradmin\a.exe`, `\device\harddiskvolume3\users\runneradmin\a.exe`)
+	if dev != `\device\harddiskvolume3` || !lower {
+		t.Fatalf("devicePrefix = %q, %v", dev, lower)
+	}
+	dev, lower = devicePrefix(`C:\Users\a.exe`, `\Device\HarddiskVolume3\Users\a.exe`)
+	if dev != `\Device\HarddiskVolume3` || lower {
+		t.Fatalf("devicePrefix (mixed case) = %q, %v", dev, lower)
+	}
+	for _, id := range []string{`\device\harddiskvolume3\other\a.exe`, `a.exe`, `\??\c:\users\a.exe`, ""} {
+		if dev, _ := devicePrefix(`C:\Users\a.exe`, id); dev != "" {
+			t.Errorf("devicePrefix(%q) = %q, want none", id, dev)
+		}
 	}
 }

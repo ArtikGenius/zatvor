@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,7 @@ type rig struct {
 	e    *Engine
 	sid  string
 	copy string          // the only executable blocked: a fresh curl.exe copy
+	ids  []string        // its app IDs (each rule has one filter per app ID)
 	lan  *nettest.Server // on the runner's primary IPv4
 	lo   *nettest.Server // on 127.0.0.1
 }
@@ -70,6 +72,11 @@ func newRig(t *testing.T) *rig {
 		lan:  nettest.Serve(t, nettest.PrimaryIPv4(t)),
 		lo:   nettest.Serve(t, netipLoopback),
 	}
+	r.ids, err = appIDs(r.copy)
+	if err != nil {
+		t.Fatalf("app IDs of %s: %v", r.copy, err)
+	}
+	t.Logf("copy %s: app IDs %q", r.copy, r.ids)
 	// Before any block, the copy reaches both listeners.
 	for _, s := range []*nettest.Server{r.lan, r.lo} {
 		if c := nettest.Curl(t, r.copy, s.URL); c != 0 {
@@ -116,7 +123,7 @@ func TestProxyOnlyBlocksRemoteAllowsLoopback(t *testing.T) {
 	wantReach(t, r.copy, r.lo.URL)
 	wantReach(t, nettest.SystemCurl(t), r.lan.URL) // another path: not blocked
 
-	want := len(r.compile(rules.LevelProxyOnly, "g"))
+	want := len(r.compile(rules.LevelProxyOnly, "g")) * len(r.ids)
 	if n, err := r.e.Count(); err != nil || n != want {
 		t.Fatalf("Count = %d, %v; want %d (the missing path skipped)", n, err, want)
 	}
@@ -136,13 +143,13 @@ func TestEveryFilterIsOurUsers(t *testing.T) {
 	rs := r.compile(rules.LevelCut, "g", r.lo.Port)
 	r.apply(t, rs)
 	r.e.mu.Lock()
-	fs, err := r.e.ourFilters()
+	fs, err := r.e.ourFilters(true)
 	r.e.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fs) != len(rs) {
-		t.Fatalf("%d filters, want %d", len(fs), len(rs))
+	if len(fs) != len(rs)*len(r.ids) {
+		t.Fatalf("%d filters, want %d (%d rules x %d app IDs)", len(fs), len(rs)*len(r.ids), len(rs), len(r.ids))
 	}
 	want, _ := UserSDDL(r.sid)
 	for _, f := range fs {
@@ -154,6 +161,9 @@ func TestEveryFilterIsOurUsers(t *testing.T) {
 			switch c.Field {
 			case windows.GUID(wf.FieldALEAppID):
 				app++
+				if !slices.Contains(r.ids, c.App) {
+					t.Errorf("filter %s: app ID %q is not one of the copy's %q", f.ID, c.App, r.ids)
+				}
 			case windows.GUID(wf.FieldALEUserID):
 				user++
 				if c.SDDL != want {
@@ -277,8 +287,8 @@ func TestApplyReplaceNoGap(t *testing.T) {
 	if tries.Load() < 5 {
 		t.Fatalf("only %d connection attempts: the test proved nothing", tries.Load())
 	}
-	if n, _ := r.e.Count(); n != len(a) {
-		t.Fatalf("after the loop: %d filters, want %d (set a)", n, len(a))
+	if n, _ := r.e.Count(); n != len(a)*len(r.ids) {
+		t.Fatalf("after the loop: %d filters, want %d (set a)", n, len(a)*len(r.ids))
 	}
 }
 

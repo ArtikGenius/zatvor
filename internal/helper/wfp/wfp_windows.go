@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,10 +46,10 @@ type Engine struct {
 	// Logf, if set, receives what Apply skips. Set it before the first Apply.
 	Logf func(string, ...any)
 
-	mu      sync.Mutex
-	s       *wf.Session
-	h       windows.Handle  // s's engine handle, for transactions and enumeration
-	skipped map[string]bool // what the last Apply skipped (see noteSkipped)
+	mu     sync.Mutex
+	s      *wf.Session
+	h      windows.Handle    // s's engine handle, for transactions and enumeration
+	logged map[string]string // what the last Apply logged per path (see note)
 }
 
 // Open opens a non-dynamic session and adds our provider and sublayer
@@ -168,11 +169,13 @@ func (e *Engine) logf(format string, a ...any) {
 	}
 }
 
-// Apply makes our provider's filters exactly rs, in one transaction: it
-// adds the filter of every rule whose filter is missing and deletes every
-// filter of our provider that no rule of rs has. A rule whose executable has
-// no app ID (the file does not exist) or whose SID is invalid is skipped and
-// logged; it never fails the set, and a filter it already has is kept.
+// Apply makes our provider's filters exactly the filters of rs, in one
+// transaction: it adds every missing filter and deletes every filter of our
+// provider that rs does not want. Each rule has one filter per app ID of its
+// path (appIDs). A rule whose executable does not exist is skipped and
+// logged, never fails the set, and the filters it already has are kept; any
+// other failure to resolve an app ID fails Apply (fail closed: the caller
+// keeps its old state and falls back to freezing).
 //
 // If the session broke (for example the filtering engine restarted), Apply
 // reopens it once and tries again.
@@ -180,8 +183,8 @@ func (e *Engine) Apply(rs []rules.Rule) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	err := e.apply(rs)
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, errResolve) {
+		return err
 	}
 	e.logf("wfp: apply failed, reopening the session: %v", err)
 	e.closeSession()
@@ -191,122 +194,220 @@ func (e *Engine) Apply(rs []rules.Rule) error {
 	return e.apply(rs)
 }
 
+// errResolve marks an Apply that failed before touching WFP (an app ID or
+// path could not be resolved); reopening the session would not help.
+var errResolve = errors.New("wfp: resolve")
+
 func (e *Engine) apply(rs []rules.Rule) error {
 	if e.s == nil {
 		return errors.New("wfp: session closed")
 	}
-	if err := e.ensure(); err != nil {
-		return err
-	}
-	// Resolve the conditions of the filters to add before the transaction
-	// (app IDs touch the file system); the plan made in the transaction is
-	// the one applied, and anything it adds beyond this is resolved there.
-	conds := e.newConds()
-	have, err := e.ourFilterIDs()
+	// Resolve app IDs and user conditions before the transaction: they
+	// touch the file system.
+	res, err := e.resolve(rs)
 	if err != nil {
 		return err
 	}
-	add, _ := plan(have, rs)
-	for _, r := range add {
-		conds.of(r)
+	if err := e.ensure(); err != nil {
+		return err
 	}
 	err = e.txn(func() error {
-		have, err := e.ourFilterIDs()
+		fs, err := e.ourFilters(false)
 		if err != nil {
 			return err
 		}
-		add, del := plan(have, rs)
+		have := make([]haveFilter, len(fs))
+		for i, f := range fs {
+			have[i] = haveFilter{ID: f.ID, RuleKey: f.RuleKey}
+		}
+		add, del := plan(have, res.want, res.keep)
 		for _, id := range del {
 			if err := e.s.DeleteRule(wf.RuleID(id)); err != nil && !errors.Is(err, errFilterNotFound) {
 				return fmt.Errorf("wfp: delete filter %s: %w", id, err)
 			}
 		}
-		for _, r := range add {
-			c := conds.of(r)
-			if c == nil {
-				continue // skipped and logged
-			}
-			if err := e.s.AddRule(toWF(r, c)); err != nil {
-				return fmt.Errorf("wfp: add filter %s: %w", FilterID(r), err)
+		for _, w := range add {
+			if err := e.s.AddRule(toWF(w, res.user[w.Rule.SID])); err != nil {
+				return fmt.Errorf("wfp: add filter %s: %w", w.ID, err)
 			}
 		}
 		return nil
 	})
 	if err == nil {
-		e.noteSkipped(conds)
+		e.note(res)
 	}
 	return err
 }
 
-func (e *Engine) ourFilterIDs() ([]GUID, error) {
-	fs, err := e.ourFilters()
-	if err != nil {
-		return nil, err
+// resolved is what one Apply resolved before its transaction.
+type resolved struct {
+	want []wantFilter
+	keep map[string]bool      // keys of skipped rules: their filters stay
+	user map[string]*wf.Match // SID -> user condition
+	apps map[string][]string  // path as given -> its app IDs (for the log)
+	why  map[string]string    // skipped path or "sid:"+SID -> reason
+}
+
+func (e *Engine) resolve(rs []rules.Rule) (*resolved, error) {
+	res := &resolved{keep: map[string]bool{}, user: map[string]*wf.Match{}, apps: map[string][]string{}, why: map[string]string{}}
+	appsOf := map[string][]string{} // lower-case path -> app IDs; nil if skipped
+	for _, r := range rs {
+		k := strings.ToLower(r.Path)
+		ids, done := appsOf[k]
+		if !done {
+			var err error
+			ids, err = appIDs(r.Path)
+			switch {
+			case errors.Is(err, errNoFile):
+				res.why[r.Path] = err.Error()
+			case err != nil:
+				return nil, fmt.Errorf("%w: app ID of %s: %v", errResolve, r.Path, err)
+			default:
+				res.apps[r.Path] = ids
+			}
+			appsOf[k] = ids
+		}
+		u, done := res.user[r.SID]
+		if !done {
+			m, err := userMatch(r.SID)
+			if err != nil {
+				res.why["sid:"+r.SID] = err.Error()
+			}
+			u = m
+			res.user[r.SID] = u
+		}
+		if ids == nil || u == nil {
+			res.keep[r.Key] = true
+			continue
+		}
+		for _, id := range ids {
+			res.want = append(res.want, wantFilter{ID: FilterID(r, id), Rule: r, App: id})
+		}
 	}
-	ids := make([]GUID, len(fs))
-	for i, f := range fs {
-		ids[i] = f.ID
+	return res, nil
+}
+
+// note logs what this Apply skipped and the app IDs of paths that the
+// previous Apply did not log the same way, so the log says once, not on
+// every Apply, what WFP matches a path by.
+func (e *Engine) note(res *resolved) {
+	logged := map[string]string{}
+	for k, why := range res.why {
+		logged[k] = "skip " + why
+		if e.logged[k] == logged[k] {
+			continue
+		}
+		if strings.HasPrefix(k, "sid:") {
+			e.logf("wfp: skipping the rules of an owner: %s", why)
+		} else {
+			e.logf("wfp: skipping %s: %s", k, why)
+		}
+	}
+	for p, ids := range res.apps {
+		logged[p] = strings.Join(ids, "|")
+		if e.logged[p] != logged[p] {
+			e.logf("wfp: %s matches app IDs %q", p, ids)
+		}
+	}
+	e.logged = logged
+}
+
+// errNoFile is the error of appIDs for an executable that does not exist.
+var errNoFile = errors.New("no such executable")
+
+// appIDs returns the ALE app IDs a process started from path may carry
+// (ruling R4-1). The kernel takes a process's app ID from its image name as
+// the process was started, 8.3 components included, so a path is matched
+// in its long form, in its short form and as given. For each form the
+// app ID is FwpmGetAppIdFromFileName0's, and, because that function may
+// expand 8.3 names, also the form itself put under the volume's device path
+// (read off the app ID of the long form, and spelled in its case).
+// Duplicates are dropped.
+//
+// A missing file or directory gives errNoFile; any other failure is an
+// error (the caller fails closed).
+func appIDs(path string) ([]string, error) {
+	long, err := longPathName(path)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	short, err := shortPathName(long)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	forms := []string{long}
+	for _, f := range []string{short, path} {
+		if !slices.ContainsFunc(forms, func(g string) bool { return strings.EqualFold(f, g) }) {
+			forms = append(forms, f)
+		}
+	}
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	var dev string // the volume's device path, as the app ID of long spells it
+	lower := false // whether app IDs are lower case
+	for i, f := range forms {
+		id, err := wf.AppID(f)
+		if err != nil {
+			return nil, notFound(err)
+		}
+		add(id)
+		if i == 0 {
+			dev, lower = devicePrefix(long, id)
+		}
+	}
+	if dev != "" {
+		for _, f := range forms {
+			if tail, ok := driveTail(f); ok {
+				if lower {
+					tail = strings.ToLower(tail)
+				}
+				add(dev + tail)
+			}
+		}
 	}
 	return ids, nil
 }
 
-// condSet resolves, once per Apply, the conditions shared by the filters of
-// a path and SID: the app ID of the path and the user condition of the SID.
-type condSet struct {
-	app  map[string]*wf.Match // lower-case path -> app ID match; nil if skipped
-	user map[string]*wf.Match // SID -> user match; nil if skipped
-	why  map[string]string    // skipped path or "sid:"+SID -> reason
+// notFound maps a missing file or directory to errNoFile.
+func notFound(err error) error {
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return fmt.Errorf("%w: %v", errNoFile, err)
+	}
+	return err
 }
 
-func (e *Engine) newConds() *condSet {
-	return &condSet{app: map[string]*wf.Match{}, user: map[string]*wf.Match{}, why: map[string]string{}}
+// longPathName is GetLongPathNameW of p.
+func longPathName(p string) (string, error) {
+	return pathCall(p, windows.GetLongPathName)
 }
 
-// of returns the conditions shared by every filter of r, or nil if r is
-// skipped (its executable has no app ID, or its SID is invalid).
-func (c *condSet) of(r rules.Rule) []*wf.Match {
-	k := strings.ToLower(r.Path)
-	a, done := c.app[k]
-	if !done {
-		id, err := wf.AppID(r.Path)
-		if err != nil {
-			c.why[r.Path] = "no app ID: " + err.Error()
-		} else {
-			a = &wf.Match{Field: wf.FieldALEAppID, Op: wf.MatchTypeEqual, Value: id}
-		}
-		c.app[k] = a
-	}
-	u, done := c.user[r.SID]
-	if !done {
-		m, err := userMatch(r.SID)
-		if err != nil {
-			c.why["sid:"+r.SID] = err.Error()
-		}
-		u = m
-		c.user[r.SID] = u
-	}
-	if a == nil || u == nil {
-		return nil
-	}
-	return []*wf.Match{a, u}
+// shortPathName is GetShortPathNameW of p (p itself where 8.3 names are off).
+func shortPathName(p string) (string, error) {
+	return pathCall(p, windows.GetShortPathName)
 }
 
-// noteSkipped logs what this Apply skipped that the previous one did not,
-// so a missing executable is logged once, not on every Apply.
-func (e *Engine) noteSkipped(c *condSet) {
-	for k, why := range c.why {
-		if !e.skipped[k] {
-			if strings.HasPrefix(k, "sid:") {
-				e.logf("wfp: skipping the rules of an owner: %s", why)
-			} else {
-				e.logf("wfp: skipping %s: %s", k, why)
-			}
+func pathCall(p string, fn func(*uint16, *uint16, uint32) (uint32, error)) (string, error) {
+	p16, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return "", err
+	}
+	n := uint32(windows.MAX_PATH)
+	for range 3 {
+		buf := make([]uint16, n)
+		r, err := fn(p16, &buf[0], n)
+		if r == 0 {
+			return "", err
 		}
+		if r < n {
+			return windows.UTF16ToString(buf[:r]), nil
+		}
+		n = r + 1
 	}
-	e.skipped = map[string]bool{}
-	for k := range c.why {
-		e.skipped[k] = true
-	}
+	return "", errors.New("wfp: path keeps growing")
 }
 
 // userMatch is the FWPM_CONDITION_ALE_USER_ID condition for sid.
@@ -322,33 +423,35 @@ func userMatch(sid string) (*wf.Match, error) {
 	return &wf.Match{Field: wf.FieldALEUserID, Op: wf.MatchTypeEqual, Value: sd}, nil
 }
 
-// toWF builds the filter of r. Blocks are hard (FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT):
+// toWF builds the filter w: its rule under its app ID. Blocks are hard (FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT):
 // no lower sublayer can override them. Permits are soft: a block of any
 // other sublayer still applies.
-func toWF(r rules.Rule, shared []*wf.Match) *wf.Rule {
-	ms := append([]*wf.Match{}, shared...)
+func toWF(w wantFilter, user *wf.Match) *wf.Rule {
+	r := w.Rule
+	ms := []*wf.Match{{Field: wf.FieldALEAppID, Op: wf.MatchTypeEqual, Value: w.App}, user}
 	if r.Loopback {
 		ms = append(ms, &wf.Match{Field: wf.FieldIPRemoteAddress, Op: wf.MatchTypeEqual, Value: loopbackOf(r.Layer)})
 	}
 	if r.Port != 0 {
 		ms = append(ms, &wf.Match{Field: wf.FieldIPRemotePort, Op: wf.MatchTypeEqual, Value: r.Port})
 	}
-	w := &wf.Rule{
-		ID:         wf.RuleID(FilterID(r)),
-		Name:       "Zatvor " + ruleName(r),
-		Layer:      layerOf[r.Layer],
-		Sublayer:   wf.SublayerID(SublayerID),
-		Weight:     r.Weight,
-		Conditions: ms,
-		Action:     wf.ActionBlock,
-		HardAction: true,
-		Provider:   wf.ProviderID(ProviderID),
-		Persistent: false, // gone on reboot
+	f := &wf.Rule{
+		ID:           wf.RuleID(w.ID),
+		Name:         "Zatvor " + ruleName(r),
+		ProviderData: []byte(r.Key), // lets Apply keep the filters of a skipped rule
+		Layer:        layerOf[r.Layer],
+		Sublayer:     wf.SublayerID(SublayerID),
+		Weight:       r.Weight,
+		Conditions:   ms,
+		Action:       wf.ActionBlock,
+		HardAction:   true,
+		Provider:     wf.ProviderID(ProviderID),
+		Persistent:   false, // gone on reboot
 	}
 	if r.Action == rules.ActionPermit {
-		w.Action, w.HardAction = wf.ActionPermit, false
+		f.Action, f.HardAction = wf.ActionPermit, false
 	}
-	return w
+	return f
 }
 
 // loopbackOf is the loopback prefix of the address family of layer l.
@@ -505,12 +608,19 @@ type fwpmFilter0Head struct {
 	FilterConditions    *fwpmFilterCondition0
 }
 
-// fwpmFilterCondition0 is FWPM_FILTER_CONDITION0 (64-bit layout).
+// fwpmFilterCondition0 is FWPM_FILTER_CONDITION0 (64-bit layout): the
+// GUID, the match type, 4 bytes of padding, then FWP_CONDITION_VALUE0
+// (type at 24, union at 32); 40 bytes.
 type fwpmFilterCondition0 struct {
 	FieldKey  windows.GUID
 	MatchType uint32
-	ValueType uint32
-	Value     unsafe.Pointer
+	Value     fwpConditionValue0
+}
+
+// fwpConditionValue0 is FWP_CONDITION_VALUE0 (64-bit layout).
+type fwpConditionValue0 struct {
+	Type uint32
+	Ptr  unsafe.Pointer // the union; every type we read is a pointer
 }
 
 type fwpByteBlob struct {
@@ -520,26 +630,34 @@ type fwpByteBlob struct {
 
 const (
 	fwpFilterEnumOverlapping  = 1  // FWP_FILTER_ENUM_OVERLAPPING
+	fwpByteBlobType           = 12 // FWP_BYTE_BLOB_TYPE
 	fwpSecurityDescriptorType = 14 // FWP_SECURITY_DESCRIPTOR_TYPE
 )
 
 // filterInfo is what we read of one filter.
 type filterInfo struct {
 	ID       GUID
-	Provider GUID // zero if none
+	Provider GUID   // zero if none
+	RuleKey  string // our filters' provider data: the key of their rule
 	Layer    windows.GUID
 	Sublayer windows.GUID
-	Conds    []condInfo
+	Conds    []condInfo // read only with withConds (tests)
 }
 
 type condInfo struct {
 	Field windows.GUID
 	Match uint32
+	App   string // for a byte blob value (the app ID)
 	SDDL  string // for a security descriptor value
 }
 
-// ourFilters lists our provider's filters in our layers.
-func (e *Engine) ourFilters() ([]filterInfo, error) {
+// ruleKeyLen bounds the provider data read as a rule key (a hex sha256).
+const ruleKeyLen = 64
+
+// ourFilters lists our provider's filters in our layers. Only identities
+// are read (filter key, provider key, provider data, layer, sublayer);
+// conditions only if withConds, which only tests set.
+func (e *Engine) ourFilters(withConds bool) ([]filterInfo, error) {
 	var out []filterInfo
 	pk := windows.GUID(ProviderID)
 	for _, l := range ourLayers {
@@ -549,7 +667,7 @@ func (e *Engine) ourFilters() ([]filterInfo, error) {
 			EnumType:    fwpFilterEnumOverlapping,
 			ActionMask:  0xFFFFFFFF,
 		}
-		fs, err := e.enumFilters(t)
+		fs, err := e.enumFilters(t, withConds)
 		if err != nil {
 			return nil, err
 		}
@@ -562,10 +680,11 @@ func (e *Engine) ourFilters() ([]filterInfo, error) {
 	return out, nil
 }
 
-// allFilters lists every filter on the system.
-func (e *Engine) allFilters() ([]filterInfo, error) { return e.enumFilters(nil) }
+// allFilters lists every filter on the system: identities only, never
+// conditions (other providers' filters are not ours to parse).
+func (e *Engine) allFilters() ([]filterInfo, error) { return e.enumFilters(nil, false) }
 
-func (e *Engine) enumFilters(t *fwpmFilterEnumTemplate0) ([]filterInfo, error) {
+func (e *Engine) enumFilters(t *fwpmFilterEnumTemplate0, withConds bool) ([]filterInfo, error) {
 	var enum windows.Handle
 	err := fwpCall(procFwpmFilterCreateEnumHandle0, uintptr(e.h), uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(&enum)))
 	runtime.KeepAlive(t)
@@ -581,29 +700,39 @@ func (e *Engine) enumFilters(t *fwpmFilterEnumTemplate0) ([]filterInfo, error) {
 			uintptr(unsafe.Pointer(&entries)), uintptr(unsafe.Pointer(&n))); err != nil {
 			return nil, fmt.Errorf("wfp: enumerate filters: %w", err)
 		}
-		if n == 0 || entries == nil {
+		if entries == nil {
 			return out, nil
 		}
 		for _, f := range unsafe.Slice(entries, n) {
-			out = append(out, readFilter(f))
+			out = append(out, readFilter(f, withConds))
 		}
 		_ = fwpCall(procFwpmFreeMemory0, uintptr(unsafe.Pointer(&entries)))
+		if n == 0 {
+			return out, nil
+		}
 	}
 }
 
 // readFilter copies what we need out of WFP-owned memory.
-func readFilter(f *fwpmFilter0Head) filterInfo {
+func readFilter(f *fwpmFilter0Head, withConds bool) filterInfo {
 	fi := filterInfo{ID: GUID(f.FilterKey), Layer: f.LayerKey, Sublayer: f.SublayerKey}
 	if f.ProviderKey != nil {
 		fi.Provider = GUID(*f.ProviderKey)
 	}
-	if f.FilterConditions == nil {
+	if fi.Provider == ProviderID && f.ProviderData != nil && f.ProviderDataSize > 0 && f.ProviderDataSize <= ruleKeyLen {
+		fi.RuleKey = string(unsafe.Slice(f.ProviderData, f.ProviderDataSize))
+	}
+	if !withConds || f.FilterConditions == nil {
 		return fi
 	}
 	for _, c := range unsafe.Slice(f.FilterConditions, f.NumFilterConditions) {
 		ci := condInfo{Field: c.FieldKey, Match: c.MatchType}
-		if c.ValueType == fwpSecurityDescriptorType && c.Value != nil {
-			bb := (*fwpByteBlob)(c.Value)
+		switch {
+		case c.Value.Ptr == nil:
+		case c.Value.Type == fwpByteBlobType:
+			ci.App = blobString((*fwpByteBlob)(c.Value.Ptr))
+		case c.Value.Type == fwpSecurityDescriptorType:
+			bb := (*fwpByteBlob)(c.Value.Ptr)
 			if bb.Data != nil && bb.Size > 0 {
 				raw := append([]byte(nil), unsafe.Slice(bb.Data, bb.Size)...)
 				sd := (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&raw[0]))
@@ -613,4 +742,13 @@ func readFilter(f *fwpmFilter0Head) filterInfo {
 		fi.Conds = append(fi.Conds, ci)
 	}
 	return fi
+}
+
+// blobString reads a byte blob holding a NUL-terminated UTF-16 string.
+func blobString(bb *fwpByteBlob) string {
+	if bb.Data == nil || bb.Size < 2 {
+		return ""
+	}
+	u := unsafe.Slice((*uint16)(unsafe.Pointer(bb.Data)), bb.Size/2)
+	return windows.UTF16ToString(u)
 }

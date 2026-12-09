@@ -5,17 +5,22 @@
 // fixed GUIDs are below; it never deletes or changes anything else. Filters
 // are added non-persistent in a non-dynamic session, so they outlive the
 // helper process but not a reboot (or a restart of the filtering engine).
-// The GUID of each filter is derived from its rule key (FilterID), so the
-// set on the system is diffed against the wanted set by GUID alone.
+// A rule has one filter per app ID of its executable (8.3 and long forms);
+// the GUID of each filter is derived from the rule key and the app ID
+// (FilterID), so the set on the system is diffed against the wanted set by
+// GUID alone. Each filter carries its rule key as provider data, so the
+// filters of a rule whose executable is gone can be kept.
 //
 // This file is the pure part and builds everywhere.
 package wfp
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/ArtikGenius/zatvor/internal/helper/rules"
 )
@@ -49,10 +54,17 @@ var (
 // SublayerWeight is the highest sublayer weight: ours is evaluated first.
 const SublayerWeight = 0xFFFF
 
-// FilterID is the GUID of the filter of r: the first 16 bytes of its key,
-// read in order, so the GUID's text is the key's hex prefix.
-func FilterID(r rules.Rule) GUID {
-	b := r.GUIDBytes()
+// FilterID is the GUID of the filter of r under the app ID app: the first
+// 16 bytes of sha256(key, NUL, app), stored as a version-4-style random GUID.
+func FilterID(r rules.Rule, app string) GUID {
+	h := sha256.New()
+	h.Write([]byte(r.Key))
+	h.Write([]byte{0})
+	h.Write([]byte(app))
+	var b [16]byte
+	copy(b[:], h.Sum(nil))
+	b[6] = b[6]&0x0f | 0x40 // version 4
+	b[8] = b[8]&0x3f | 0x80 // RFC 4122 variant
 	g := GUID{
 		Data1: binary.BigEndian.Uint32(b[0:4]),
 		Data2: binary.BigEndian.Uint16(b[4:6]),
@@ -82,31 +94,72 @@ func UserSDDL(sid string) (string, error) {
 	return "O:SYG:SYD:(A;;CCRC;;;" + sid + ")(A;;CCRC;;;AC)(A;;CCRC;;;S-1-15-2-2)", nil
 }
 
-// plan returns the rules of want to add (their filter is not in have) and
-// the filters of have to delete (no rule of want has their GUID). Both are
-// free of duplicates.
-func plan(have []GUID, want []rules.Rule) (add []rules.Rule, del []GUID) {
+// wantFilter is one filter Apply wants: rule Rule under app ID App.
+type wantFilter struct {
+	ID   GUID
+	Rule rules.Rule
+	App  string
+}
+
+// haveFilter is one filter of our provider on the system.
+type haveFilter struct {
+	ID      GUID
+	RuleKey string // its provider data
+}
+
+// plan returns the filters of want to add (not in have) and the filters of
+// have to delete (not in want, and not of a rule whose key is in keep). Both
+// are free of duplicates.
+func plan(have []haveFilter, want []wantFilter, keep map[string]bool) (add []wantFilter, del []GUID) {
 	haveSet := make(map[GUID]bool, len(have))
-	for _, g := range have {
-		haveSet[g] = true
+	for _, h := range have {
+		haveSet[h.ID] = true
 	}
 	wantSet := make(map[GUID]bool, len(want))
-	for _, r := range want {
-		g := FilterID(r)
-		if wantSet[g] {
+	for _, w := range want {
+		if wantSet[w.ID] {
 			continue
 		}
-		wantSet[g] = true
-		if !haveSet[g] {
-			add = append(add, r)
+		wantSet[w.ID] = true
+		if !haveSet[w.ID] {
+			add = append(add, w)
 		}
 	}
 	deleted := map[GUID]bool{}
-	for _, g := range have {
-		if !wantSet[g] && !deleted[g] {
-			deleted[g] = true
-			del = append(del, g)
+	for _, h := range have {
+		if !wantSet[h.ID] && !deleted[h.ID] && !(h.RuleKey != "" && keep[h.RuleKey]) {
+			deleted[h.ID] = true
+			del = append(del, h.ID)
 		}
 	}
 	return add, del
+}
+
+// driveTail is p without its drive ("C:"), if p is a plain drive path.
+func driveTail(p string) (string, bool) {
+	if len(p) < 3 || p[1] != ':' || (p[2] != '\\' && p[2] != '/') {
+		return "", false
+	}
+	c := p[0] | 0x20
+	if c < 'a' || c > 'z' {
+		return "", false
+	}
+	return strings.ReplaceAll(p[2:], "/", `\`), true
+}
+
+// devicePrefix is the device path of the volume of long, read off id (the
+// app ID of long): id minus the tail of long, compared without case; lower
+// reports whether id is all lower case (then constructed app IDs are too).
+// It is "" if id does not end with that tail (a junction, a subst drive, a
+// case mapping we do not know); then no app ID is constructed.
+func devicePrefix(long, id string) (dev string, lower bool) {
+	tail, ok := driveTail(long)
+	if !ok || len(id) <= len(tail) {
+		return "", false
+	}
+	cut := len(id) - len(tail)
+	if !strings.EqualFold(id[cut:], tail) || !strings.HasPrefix(strings.ToLower(id), `\device\`) {
+		return "", false
+	}
+	return id[:cut], id == strings.ToLower(id)
 }
