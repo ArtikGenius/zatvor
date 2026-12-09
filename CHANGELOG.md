@@ -4,6 +4,16 @@ All notable changes to Zatvor are recorded here.
 
 ## Unreleased
 
+### Stage 3a (helper service and per-app network blocks, Windows)
+
+- `zatvor-helper`: a LocalSystem service (`ZatvorHelper`) with a narrow, versioned named-pipe API (hello, status, blocks.set, conns.reset, proc.suspend/resume/terminate). It serves only `zatvord.exe` from its own directory (8.3 names expanded), keeps each user's state separate (SID plus logon), and acts on processes only of the caller's own user and session.
+- WFP per-app network blocks under Zatvor's own provider: non-persistent filters (they survive the helper and zatvord, not a reboot), one user condition per owner, loopback by remote address, app IDs in every path spelling (the kernel keeps the 8.3 form). Levels: `proxy-only` (loopback only) and `cut` (everything, our inbound ports too); established connections are reset on a cut.
+- Settings v4 `Protection.OnProblem`: `block` (default with the service: cut, apps stay open), `block+freeze`, `freeze`. Without a working helper everything acts as `freeze`. The default waits for the owner's answer (D1).
+- Polite close under a cut: `WM_CLOSE`, 30 s, never terminated after asking; «Не закрылась: ждёт ответа в окне программы». Elevated apps are frozen through the helper.
+- UI: «Сеть отключена» status, «Служба Затвора» row in «Проверка», the «Когда что-то не так» setting (disabled with the reason in the portable build). The MSI installs and removes the service.
+- `liveGate` fixed: the MSI build needs no `ZATVOR_ALLOW_LIVE`.
+- Limits: CLI apps and UWP frames get no `WM_CLOSE`; args-only apps freeze; blocks do not survive a reboot; a quit can take up to 30 s. Record: [ADR 0017](docs/decisions/0017-helper-and-network-blocks.md), checklist: [docs/checklists/stage-3a.md](docs/checklists/stage-3a.md).
+
 ### Fixes after stage 2 acceptance
 
 - Панели Программы, Разрешённые адреса и Сети были пустыми на свежей установке: the daemon sent empty lists of the protection settings and state as JSON `null` (Go nil slices), and the panel read them as arrays and failed to render. The daemon now always sends `[]`; the UI also turns `null` lists into arrays where the data arrives, and a section that fails to render shows an error instead of an empty pane, and no longer blanks the next section.

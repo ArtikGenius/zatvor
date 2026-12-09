@@ -25,7 +25,7 @@ Stage 2 (2026-12-06): each of K1 to K29 names its test in the last column, or th
 | K8 | Stuck forever in "waiting for a fresh route check" after VPN off/on (K 1.5.2). | Every waiting state has an exit trigger and a timeout; property test on the automaton: no reachable state without an outgoing transition on a fresh probe. Tests: `fsm.TestEveryStateHasExit` (property test), `protect.TestUnknownInOKGroupRetriesFast`, `protect.TestUnknownProbesKeepTroubleCadence`. |
 | K9 | One service's route check kept other apps paused (K 1.5.2). | Per-group state; a group only waits on checks relevant to its own services; closed apps' checks don't block others. Tests: `protect.TestGroupsIndependent`. Evidence comes only from the apps of a group that run (final review C1): `protect.TestNotRunningEnvAppIsNoEvidence`, `protect.TestAppStartingInOKGroupProbedAtOnce`. |
 | K10 | Closing apps after grace was removed (1.5.0) then restored (1.5.2) because unfreezing let them hit the network with the wrong IP. | Default: close while still frozen. Polite close only when that app's network is blocked (TUN/WFP). Tests: `freezer.TestCloseWhileFrozenNeverResumes`, `fsm.TestCloseAfter60s`, `protect.TestCloseAfterTimeoutAndKeep`; live: `protect.TestLiveTunnelDownClosesAfterCloseAfterSec`; polite close: stage 3. |
-| K11 | Apps resumed early after sleep, a Kordon crash, settings change, or a second IPv6 address (K 1.5.0). | Pause before sleep; no resume without a probe from the current network generation; config reload never resumes by itself. Tests: `fsm.TestWakeNeedsFreshProbe`, `fsm.TestConfigureKeepsState`, `protect.TestSleepFreezesWakeWaits`, `protect.TestRestartAdoptsAndWaits`, `protect.TestConfigureKeepsDNSConfigVerdict`. |
+| K11 | Apps resumed early after sleep, a Kordon crash, settings change, or a second IPv6 address (K 1.5.0). | Pause before sleep; no resume without a probe from the current network generation; config reload never resumes by itself. Tests: `fsm.TestWakeNeedsFreshProbe`, `fsm.TestConfigureKeepsState`, `protect.TestSleepFreezesWakeWaits`, `protect.TestRestartAdoptsAndWaits`, `protect.TestConfigureKeepsDNSConfigVerdict`. Stage 3a (ruling R6-5): in block mode, K11 means no un-isolated resume: a process covered by a confirmed network cut may be resumed before a fresh ok verdict, because the kernel cut holds; an uncovered process is still frozen and waits for the probe. |
 | K12 | A leak found while a check service was unreachable got forgotten (K 1.5.0). | Unknown ≠ OK. A pending leak stays until a positive check clears it. Tests: `fsm.TestUnknownTwiceFreezes`, `fsm.TestIdleSingleUnknownFreezesOnStart`, `protect.TestIPv6UnknownIsNotOK`. |
 | K13 | Status showed green when the check could not run (K 1.5.0). | Tri-state results everywhere: ok / bad / unknown; UI never maps unknown to green. Tests: `probe.TestIPNeverBad`, `probe.TestIPStatuses`, `rules.TestEmptyRuleNeverOK`; UI: `checks.test.ts` (unknown is grey, never green), `checks.spec.ts` checks-unknown-grey. |
 | K14 | Answer from the previous network released the pause after reconnect (K 1.4.3). | Network generation counter stamped on every probe; stale results dropped. Tests: `fsm.TestStaleVerdictIgnored`, `protect.TestOlderRoundNeverUndoesNewerVerdict`, `engine.TestStaleCheckDropped`, `engine.TestNetEventBumpsGenAndRechecks`. |
@@ -461,6 +461,15 @@ Each entry gives the failure, its cause, the evidence, and a **Zatvor rule or te
 
 98. **Heavy disk I/O in TUN mode (about 60 MB/s), from a leftover ETW trace or verbose logging.** Evidence: [THR#694](https://github.com/throneproj/Throne/issues/694).
     **Zatvor rule:** log at warning level by default and never leave ETW or debug tracing enabled in release builds.
+
+---
+
+## Stage 3a notes (not from the Kordon list)
+
+- WFP matches by image path, and the kernel keeps the path as launched, which may be the 8.3 short form (`PROGRA~1`); a filter for the long form alone blocks nothing. Add both forms (found on a CI runner, run 48213720768).
+- A path block is per user and per exe, machine-wide for that user: never put a shared tool (`git.exe`, `node.exe`, `powershell.exe`) into an app's set; only the root app's own install directory tree, and never a broad folder (R6-1, R6-4).
+- Never terminate a process after asking it to close (polite close); leave it running with the network cut.
+- A pipe client can be impersonated only after the server has read from it; check the caller after the first frame. Compare the client's image path in its final, long form, never by resolving the client's own path through reparse points.
 
 ---
 

@@ -1,8 +1,12 @@
 # Status
 
-Stage 2 (app protection on Windows) is done on branch `stage-2` and waits for Artur's check. Stage 1c (UI and delivery) was accepted on 2026-12-03 and is merged; stages 1b, 1a and 0c are complete.
+Stage 3a (privileged helper service and per-app network blocks, Windows) is built on branch `claude/project-thread-57unbw` and waits for review and Artur's check. Stage 2 (app protection on Windows) was accepted.
+Stage 3a plan: [docs/superpowers/plans/2026-12-08-stage-3a-helper-and-blocks.md](superpowers/plans/2026-12-08-stage-3a-helper-and-blocks.md); decision record [0017](decisions/0017-helper-and-network-blocks.md).
+What to check: [docs/checklists/stage-3a.md](checklists/stage-3a.md) (Russian: the portable safe build only; the helper row shows "not installed" and the new setting is disabled; nothing is installed on his PC).
+
+Stage 2 (app protection on Windows) was done on branch `stage-2`. Stage 1c (UI and delivery) was accepted on 2026-12-03 and is merged; stages 1b, 1a and 0c are complete.
 Plan of 2: [docs/superpowers/plans/2026-12-03-stage-2-app-protection.md](superpowers/plans/2026-12-03-stage-2-app-protection.md).
-What to check: [docs/checklists/stage-2.md](checklists/stage-2.md) (Russian: the portable safe build on his Windows PC, protection-only mode against his own VPN; nothing is frozen or closed there).
+Earlier check: [docs/checklists/stage-2.md](checklists/stage-2.md) (Russian: the portable safe build on his Windows PC, protection-only mode against his own VPN; nothing is frozen or closed there).
 Plan of 1c: [docs/superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md](superpowers/plans/2026-12-02-stage-1c-ui-and-delivery.md).
 What to check: [docs/checklists/stage-1c.md](checklists/stage-1c.md) (Russian: the portable safe build on his Windows PC, then home internet on his Mac).
 
@@ -96,6 +100,7 @@ See [docs/decisions/README.md](decisions/README.md).
 - [0014](decisions/0014-ui-process-model.md) UI process model
 - [0015](decisions/0015-protection-engine.md) Protection engine: automaton, cadences, close policy, leak windows
 - [0016](decisions/0016-process-identity.md) Process identity, own processes, freeze journal
+- [0017](decisions/0017-helper-and-network-blocks.md) Helper service, WFP network blocks, polite close
 
 ## Open follow-ups
 
@@ -210,17 +215,54 @@ Windows app protection, in the order of the plan (Tasks 1 to 16):
 - An engine event triggers an immediate protection scan (spec §7: tunnel loss needs no polling).
 - Budgets met on the runner: idle CPU 0.326 % and 0.328 % (below 0.5 %), peak private working set 39.4 and 39.2 MB (60 MB).
 
+## Done in stage 3a
+
+Privileged helper and per-app network blocks, in the order of the plan (Tasks 1 to 11). Decision record: [0017](decisions/0017-helper-and-network-blocks.md).
+
+- `liveGate` fix (D8): `safemode.LiveBuild()` replaces `ZATVOR_ALLOW_LIVE` on Windows.
+- `zatvor-helper`: LocalSystem service `ZatvorHelper` ("Zatvor Helper"), pipe `\\.\pipe\zatvor-helper`, versioned protocol (`proto: 1`), seven ops (`hello`, `status`, `blocks.set`, `conns.reset`, `proc.suspend`, `proc.resume`, `proc.terminate`), caller check by image path in its own directory (8.3 names expanded), owner = SID plus logon LUID, state in `%ProgramData%\Zatvor\helper\state.json`, boot identity in a volatile HKLM key, connection caps and a first-frame deadline, process ops limited to the caller's own user and session and integrity up to High. `zatvor-helper --cleanup` removes filters, state and the boot key.
+- `helper/wfp`, `helper/rules`, `helper/connreset`: own provider and sublayer, non-persistent filters in a non-dynamic session (survive the helper and zatvord, not a reboot), `ALE_USER_ID` condition per owner SID, loopback by remote address, app IDs in every spelling (the kernel keeps the as-launched 8.3 path; found on the CI runner), established connections reset on a cut.
+- `helper/client`, `sysapi.NetBlocker`: the zatvord client with reconnect and replay, a LocalSystem check on the server, `GET /v1/helper` and the `helper` event, `zatvor status` helper line.
+- Settings v4: `Protection.OnProblem` (`block` default, `block+freeze`, `freeze`).
+- `protect`: block levels `none`, `proxy-only`, `cut`; per-process coverage by the confirmed set; R6-1 children only inside the root app's install directory; R6-4 broad directories admit only the root exe; block mode resumes covered processes without a fresh ok (R6-5, K11 meaning); args-only processes freeze; adopt reads the helper's held blocks first.
+- Polite close (`proc/politeclose`): `WM_CLOSE` to visible top-level windows, 30 s, never terminate after asking, `close_pending` status; elevated processes frozen through the helper (`via: helper` in the journal).
+- UI: network cut status, helper row in «Проверка», the «Когда что-то не так» setting (disabled with the reason when there is no service).
+- MSI installs and removes the service; the portable zip has none.
+- CI: helper, WFP and polite-close system tests on Windows runners. Evidence: run 48213720768 (WFP blocks), 48225206691 (polite close, elevated), `<MSI run id>` (latest MSI run). Checklist: [docs/checklists/stage-3a.md](checklists/stage-3a.md).
+
+## Rulings in stage 3a
+
+- D1 (open): what happens on a problem with the service installed. Artur has not answered the decision card; the default `block` is implemented (cut, apps stay open, no freeze, no automatic close). Without a working helper every value acts as `freeze`.
+- R3-1 every filter carries the owner's SID; R3-2 the client checks that the pipe server is LocalSystem; R3-3 `--cleanup` is real; R3-4 boot identity in a volatile HKLM key; R3-5 integrity check on process targets.
+- R4-1 app IDs in both the long and the short path form.
+- R6-1 to R6-5: see [0017](decisions/0017-helper-and-network-blocks.md); R6-2 args-only processes may stay frozen in block mode; R6-3 `zatvor run` groups stay freeze-only.
+- R9-1 service name and description in ASCII (MSI code page 1252).
+
+## Known limitations in 3a
+
+- Command-line apps and UWP frames get no `WM_CLOSE`: they show `close_pending`.
+- Apps matched only by arguments (and children outside their root's install directory) cannot be path-blocked; they freeze, and may stay frozen during a long outage.
+- Blocks do not survive a reboot or logoff.
+- A quit with `OnQuit` = `close` can take up to 30 s with a polite close.
+- Real blocking was verified only on GitHub Windows runners; nothing of 3a is installed on Artur's PC.
+- Deferred minor findings: see "Consequences" in [0017](decisions/0017-helper-and-network-blocks.md).
+
+## What is next
+
+- **3b:** TUN mode (Xray `tun` inbound started by the helper), per-app routing rules in TUN, per-app TUN-only blocks so protected apps stay fail-closed across an Xray crash (ADR 0003), the opt-in system-wide kill switch (R3.11), other-VPN and TUN detection with a warning, DNS cache flush, local-port-only mode, Wintun licence check, TUN checks in Windows Sandbox.
+- **3c:** updater (signed `SHA256SUMS`, Ed25519, helper verifies and installs), release workflow, full uninstaller (Active Setup per-user cleanup, B8), `zatvor://` deep link, QR from screen, signed release.
+
 ## Not in stage 2
 
 - «Сообщить о проблеме» (report a problem from the window): a later stage.
 - TTY job control after resume (K4): stage 4, macOS and Linux (no terminal job control on Windows).
-- Polite close and a per-app network block: stage 3.
+- Polite close and a per-app network block: stage 3a (below).
 - A real live check of the MSI build and of freezing on a real system with a real tunnel: blocked by the `liveGate` below; stage 2 freezing was verified on the CI runners only, on processes the tests spawned.
 
 ## Build modes and what is verified
 
 - MSI and macOS CLI: `live` builds; the portable zip: `safe-only` ([0004](decisions/0004-safe-mode-and-test-guard.md)). Off Windows `live` resolves to safe, so the Mac check changes nothing system-wide.
-- **Release blocker (still open at the end of stage 2):** the `liveGate` fix in `internal/daemon/daemon.go` is not done; the owner deferred it to before the first public release. The live MSI build still requires `ZATVOR_ALLOW_LIVE=1` (daemon `liveGate`), although ADR 0004 says it needs none. The owner approved the fix on 2026-12-03 (`safemode.LiveBuild()`, `Options.LiveBuild`, Windows only) and deferred it to before the first public release. Until then an MSI-installed daemon refuses live without the variable; the CI test sets it on the runner only. The live MSI is not yet verified on a real system. Consequence for uninstall: without the variable `zatvord --revert-only --live` exits 4, so `uninstall-cleanup` falls back to `--revert-only --safe` (test-msi.ps1 scenario C runs this with the machine-level variable removed); a live journal left by an earlier run with the variable set is not reverted by the uninstall until the gate fix lands (recovery: set `ZATVOR_ALLOW_LIVE=1` for one command and run `zatvord.exe --revert-only --live`).
+- `liveGate` is fixed (stage 3a, D8, approved 2026-12-03): the MSI build sets `safemode.LiveBuild()` at link time and needs no `ZATVOR_ALLOW_LIVE`; the variable still works for CI and dev builds. It is no longer a release blocker. The live MSI is still not checked by hand on a real system.
 - Data: `%LOCALAPPDATA%\Zatvor` is kept on uninstall; the web view's data is in `%LOCALAPPDATA%\dev.zatvor.ui`.
 - Artur's main PC runs only the portable safe build; nothing of this stage is installed there. In stage 2 the safe build freezes and closes nothing: the recorder logs what it would have done, and his other VPN, system proxy, routes, DNS and adapters are not touched.
 
