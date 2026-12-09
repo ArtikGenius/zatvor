@@ -8,14 +8,21 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
 
-// settleFrozenOnQuit applies Protection.OnQuit to the apps that are frozen
-// when the user quits Zatvor (POST /v1/quit, the tray's Quit). It acts only
-// on what the freeze journal holds, through the freezer, which acts on a
-// verified handle (PID plus creation time) and never on anything else:
+// settleFrozenOnQuit applies Protection.OnQuit to the apps that are still
+// frozen when the user quits Zatvor (POST /v1/quit, the tray's Quit). It
+// runs after protect's QuitBlocks, which already settled the cut groups:
+// with "close", a group whose cut covers all of its processes was closed
+// politely there (D6: resumed, asked through its windows, never
+// terminated), and what that left running stays cut. It acts only on what
+// the freeze journal holds, through the freezer, which acts on a verified
+// handle (PID plus creation time) and never on anything else:
 //
 //   - close (the default, also for an unknown value): like a give-up, the
-//     verified frozen apps are terminated while frozen, unless KeepFrozen is
-//     on, in which case they stay frozen and journaled for the next Adopt;
+//     verified frozen apps are terminated while frozen, except an entry
+//     marked pending (a polite close asked it to close, D6), which is never
+//     terminated and stays frozen and journaled for the next Adopt; with
+//     KeepFrozen on nothing is touched and everything stays for the next
+//     Adopt;
 //   - keep: nothing is touched, the journal stays for the next Adopt;
 //   - resume: each is resumed once; the resumed entries leave the journal.
 //

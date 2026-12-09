@@ -206,7 +206,8 @@ func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
 	}
 	defer release()
 	// Zatvor is being removed: no later start will adopt frozen apps, so
-	// they are closed now, before the change journal is reverted.
+	// they are closed now (one a polite close asked is resumed instead),
+	// before the change journal is reverted.
 	closed, ferr := settleFreezesForRemoval(opts.Dirs, opts.Mode, rv.Procs)
 	if ferr != nil {
 		fmt.Fprintf(stderr, "zatvord: frozen apps: %v\n", ferr)
@@ -234,10 +235,13 @@ func runRevertOnly(opts daemon.Options, stdout, stderr io.Writer) int {
 }
 
 // settleFreezesForRemoval settles the freeze journals for the uninstaller,
-// under the instance lock the caller holds. Live: every verified entry of
-// the live journal is terminated while frozen (never resumed), whatever
-// KeepFrozen says; gone or reused entries are dropped; the journal and the
-// live give-up marker are removed. In either mode the safe journal and
+// under the instance lock the caller holds. Live (freezer.CloseAll): every
+// verified entry of the live journal is terminated while frozen (never
+// resumed first), whatever KeepFrozen says, except an entry marked pending
+// (a polite close asked it to close, D6): that one is never terminated but
+// resumed, since nothing would resume it once the journal is gone; gone or
+// reused entries are dropped; the journal and the live give-up marker are
+// removed. In either mode the safe journal and
 // marker, records only, are just removed. In safe mode the live files are
 // left alone: a live install may still own them. A close that fails is
 // reported but does not fail the revert: the journal is cleared anyway,
@@ -313,8 +317,10 @@ func runSupervisor(ctx context.Context, opts daemon.Options, exe string, stdout,
 		return rel, true
 	}
 	// A give-up (*supervisor.GaveUpError) has already settled the frozen
-	// apps (closed, or kept frozen with the marker), reverted the journal
-	// and emptied the dev-tool state file.
+	// apps (terminated while frozen, or kept frozen with the marker; one a
+	// polite close asked, marked pending, is never terminated), reverted
+	// the journal and emptied the dev-tool state file. It does not talk to
+	// the helper: the network cuts it holds stay in place (D4).
 	freezes := supervisor.Freezes{Journal: rv.FreezeJournal, Marker: rv.GiveUpMarker,
 		Control: rv.Procs, KeepFrozen: rv.KeepFrozen}
 	if err := supervisor.Run(ctx, child, rv.Journal, rv.Reverters, nil, supervisor.WithRevertLock(lock),
