@@ -288,6 +288,10 @@ function Invoke-DaemonApi([string]$Method, [string]$Path, $Body) {
 function Show-ProtectionView([string]$Where) {
     Write-Host "::group::protection view ($Where)"
     try { (Invoke-DaemonApi 'GET' '/v1/protection' $null | ConvertTo-Json -Depth 8) | Out-Host } catch { Write-Host "protection: $($_.Exception.Message)" }
+    $dl = Join-Path $UserData 'logs\zatvord.log'
+    if (Test-Path -LiteralPath $dl) { Write-Host '--- zatvord.log (last 150 lines)'; Get-Content -LiteralPath $dl -Tail 150 | Out-Host }
+    $hl = Join-Path $env:ProgramData 'Zatvor\helper\helper.log'
+    if (Test-Path -LiteralPath $hl) { Write-Host '--- helper.log (last 80 lines)'; Get-Content -LiteralPath $hl -Tail 80 | Out-Host }
     Write-Host '::endgroup::'
 }
 
@@ -461,7 +465,10 @@ try {
         $holder = Join-Path $dCopyDir ('p' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.exe')
         Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination $holder
         $holderName = Split-Path -Leaf $holder
-        $dHold = Start-Process -FilePath $holder -ArgumentList @('-n', '3600', '127.0.0.1') -PassThru -WindowStyle Hidden
+        # -NoNewWindow: no console of its own, so no conhost.exe child (a
+        # child outside the app's folder is never in the block, and the app
+        # would not read proxy_only)
+        $dHold = Start-Process -FilePath $holder -ArgumentList @('-n', '3600', '127.0.0.1') -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $dCopyDir 'ping.out')
 
         # protection on, mode tunnel (system proxy), group by exact path. The
         # rule allows every exit address, so the group is ok while connected
