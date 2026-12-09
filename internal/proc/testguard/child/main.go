@@ -28,7 +28,7 @@ func main() {
 	gcounter := flag.String("grandchild-counter", "", "the grandchild's -counter")
 	dial := flag.String("dial", "", "keep a TCP connection to this host:port open (dialled again when it closes)")
 	life := flag.Duration("life", 10*time.Minute, "exit after this long (a backstop in case the parent cannot kill us)")
-	window := flag.Bool("window", false, "open a visible top-level window (Windows) and exit when it gets WM_CLOSE")
+	window := flag.Bool("window", false, "open a visible top-level window (Windows) and exit when it gets WM_CLOSE; -counter starts once it is up")
 	ignoreClose := flag.Bool("window-ignore-close", false, "like -window, but ignore WM_CLOSE (an app waiting on a prompt)")
 	flag.Parse()
 
@@ -59,11 +59,15 @@ func main() {
 	}
 
 	if *window || *ignoreClose {
-		go func() {
-			count(*counter, *life)
-			os.Exit(0)
-		}()
-		if err := runWindow(*ignoreClose); err != nil {
+		// The counter starts once the window is up, so a test that sees it
+		// advance knows the window is there.
+		ready := func() {
+			go func() {
+				count(*counter, *life)
+				os.Exit(0)
+			}()
+		}
+		if err := runWindow(*ignoreClose, ready); err != nil {
 			fmt.Fprintln(os.Stderr, "child: window:", err)
 			os.Exit(1)
 		}

@@ -96,7 +96,7 @@ func TestSettleOnQuit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &recControl{}
 			path := frozenJournal(t, c)
-			settleFrozenOnQuit(c, path, tc.p, logf)
+			settleFrozenOnQuit(c, nil, path, tc.p, logf)
 			if got := c.got(); !slices.Equal(got, tc.calls) {
 				t.Fatalf("calls %v, want %v", got, tc.calls)
 			}
@@ -111,7 +111,7 @@ func TestSettleOnQuit(t *testing.T) {
 func TestSettleOnQuitEmptyJournal(t *testing.T) {
 	c := &recControl{}
 	for _, v := range []string{"close", "keep", "resume"} {
-		settleFrozenOnQuit(c, filepath.Join(t.TempDir(), "none.json"), settings.Protection{OnQuit: v}, func(string, ...any) {})
+		settleFrozenOnQuit(c, nil, filepath.Join(t.TempDir(), "none.json"), settings.Protection{OnQuit: v}, func(string, ...any) {})
 	}
 	if got := c.got(); len(got) != 0 {
 		t.Fatalf("calls %v", got)

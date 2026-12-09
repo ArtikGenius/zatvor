@@ -3,6 +3,7 @@
 package freezer_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/ArtikGenius/zatvor/internal/helper/server"
 	"github.com/ArtikGenius/zatvor/internal/proc/freeze"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/proc/testguard"
@@ -160,5 +162,129 @@ func waitAdvance(t *testing.T, path string, last int, wait time.Duration) {
 			t.Fatalf("counter in %s did not pass %d within %s", path, last, wait)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// deniedControl is our own handle as a non-elevated zatvord sees an
+// elevated process: every op is refused with access denied.
+type deniedControl struct{}
+
+func (deniedControl) Suspend(id sysapi.ProcID) error   { return deny(id) }
+func (deniedControl) Resume(id sysapi.ProcID) error    { return deny(id) }
+func (deniedControl) Terminate(id sysapi.ProcID) error { return deny(id) }
+
+func deny(id sysapi.ProcID) error {
+	return fmt.Errorf("pid %d: %w", id.PID, sysapi.ErrAccessDenied)
+}
+
+// inProcessHelper is the helper's real process ops (server.WinProcOps,
+// with its token user, session and integrity checks) called in-process
+// for this test's own identity, behind testguard.
+type inProcessHelper struct{ me server.Client }
+
+func (h inProcessHelper) Status() sysapi.HelperStatus {
+	return sysapi.HelperStatus{State: sysapi.StatusOK}
+}
+func (h inProcessHelper) Elevated() sysapi.ProcessControl { return h }
+
+func (h inProcessHelper) Suspend(id sysapi.ProcID) error {
+	if err := testguard.Check(id); err != nil {
+		return err
+	}
+	return server.WinProcOps{}.Suspend(h.me, id)
+}
+
+func (h inProcessHelper) Resume(id sysapi.ProcID) error {
+	if err := testguard.Check(id); err != nil {
+		return err
+	}
+	return server.WinProcOps{}.Resume(h.me, id)
+}
+
+func (h inProcessHelper) Terminate(id sysapi.ProcID) error {
+	if err := testguard.Check(id); err != nil {
+		return err
+	}
+	return server.WinProcOps{}.Terminate(h.me, id)
+}
+
+// R3.8: a process our own handle may not touch is frozen, resumed and
+// frozen again through the helper's process ops, journaled via "helper".
+// A medium-integrity zatvord cannot be simulated on the elevated runner, so
+// our own handle is a control that refuses everything; the helper side is
+// the real WinProcOps with this test's own SID and session (Task 3 tests
+// the refusals of other users and sessions).
+func TestHelperSuspendsElevatedChild(t *testing.T) {
+	systest.Require(t)
+	counter := filepath.Join(t.TempDir(), "c")
+	id := testguard.Spawn(t, "child", "-counter", counter)
+	waitAdvance(t, counter, 0, 5*time.Second)
+
+	tok := windows.GetCurrentProcessToken()
+	u, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session uint32
+	if err := windows.ProcessIdToSessionId(uint32(os.Getpid()), &session); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), freezer.JournalFile)
+	f, err := freezer.New(deniedControl{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetHelper(inProcessHelper{me: server.Client{SID: u.User.Sid.String(), Session: session, Full: true}})
+	t.Cleanup(func() { _ = f.Resume("g") })
+
+	frozen, np := f.Freeze("g", []ptable.Proc{{ID: id, PPID: os.Getpid()}})
+	if len(frozen) != 1 || len(np) != 0 {
+		t.Fatalf("Freeze = %v, %+v; want frozen through the helper", frozen, np)
+	}
+	es, err := freezer.Load(path)
+	if err != nil || len(es) != 1 || es[0].Via != freezer.ViaHelper {
+		t.Fatalf("journal = %+v, %v; want one entry via helper", es, err)
+	}
+	before := readRaw(t, counter)
+	time.Sleep(time.Second)
+	if after := readRaw(t, counter); after != before {
+		t.Fatalf("counter changed while frozen through the helper: %q -> %q", before, after)
+	}
+	if err := f.Resume("g"); err != nil {
+		t.Fatalf("Resume through the helper: %v", err)
+	}
+	last, _ := strconv.Atoi(strings.TrimSpace(before))
+	waitAdvance(t, counter, last, 5*time.Second)
+	if es, _ := freezer.Load(path); len(es) != 0 {
+		t.Fatalf("journal after Resume = %+v", es)
+	}
+}
+
+// D6: ClosePolitely resumes a frozen child with a window, asks it to close
+// with WM_CLOSE, and it exits by itself (nothing is terminated).
+func TestClosePolitelyFrozenWindow(t *testing.T) {
+	systest.Require(t)
+	counter := filepath.Join(t.TempDir(), "c")
+	id := testguard.Spawn(t, "child", "-window", "-counter", counter)
+	waitAdvance(t, counter, 0, 10*time.Second) // counts once its window is up
+	path := filepath.Join(t.TempDir(), freezer.JournalFile)
+	f, err := freezer.New(guarded{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Resume("g") })
+	if frozen, np := f.Freeze("g", []ptable.Proc{{ID: id, PPID: os.Getpid()}}); len(frozen) != 1 || len(np) != 0 {
+		t.Fatalf("Freeze = %v, %+v", frozen, np)
+	}
+	start := time.Now()
+	closed, remaining, err := f.ClosePolitely("g", nil)
+	if err != nil || len(closed) != 1 || len(remaining) != 0 {
+		t.Fatalf("ClosePolitely = %v, %v, %v", closed, remaining, err)
+	}
+	if waited := time.Since(start); waited > 10*time.Second {
+		t.Fatalf("closing took %s", waited)
+	}
+	if es, _ := freezer.Load(path); len(es) != 0 {
+		t.Fatalf("journal after the polite close = %+v", es)
 	}
 }

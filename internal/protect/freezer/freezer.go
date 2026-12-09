@@ -14,6 +14,17 @@
 // removed only after its Resume or Terminate succeeded or the process is
 // gone. At start-up Adopt drops the entries whose process is gone and keeps
 // the rest frozen; it resumes nothing.
+//
+// Elevated processes (R3.8): when our own handle is refused (access denied)
+// and the privileged helper is ok (SetHelper), the freezer acts through the
+// helper's ProcessControl instead. Such an entry records via "helper"
+// before the helper acts, so its Resume and Close go through the helper as
+// well, also in a later run. Without a working helper nothing changes: the
+// process is reported elevated (not protected).
+//
+// ClosePolitely is the close of a group whose network is cut (D6): it
+// resumes what the group has frozen, then asks every process to close
+// through its windows (proc/politeclose) and terminates nothing.
 package freezer
 
 import (
@@ -27,6 +38,7 @@ import (
 	"time"
 
 	"github.com/ArtikGenius/zatvor/internal/atomicfile"
+	"github.com/ArtikGenius/zatvor/internal/proc/politeclose"
 	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/sysapi"
 )
@@ -48,6 +60,9 @@ const (
 	WhyError    = "error"    // any other failure
 )
 
+// ViaHelper is Entry.Via of a process frozen through the privileged helper.
+const ViaHelper = "helper"
+
 // Entry is one frozen process in the journal.
 type Entry struct {
 	Group string        `json:"group"`
@@ -55,7 +70,20 @@ type Entry struct {
 	// Suspends is how many suspends the freezer applied: always 1.
 	Suspends int       `json:"suspends"`
 	At       time.Time `json:"at"`
+	// Via is ViaHelper when the helper suspended it (our own handle was
+	// refused); "" for our own handle.
+	Via string `json:"via,omitempty"`
 }
+
+// Helper is the privileged helper as the freezer uses it (a
+// sysapi.NetBlocker is one).
+type Helper interface {
+	Status() sysapi.HelperStatus
+	Elevated() sysapi.ProcessControl
+}
+
+// PoliteCloseFunc is politeclose.Close (replaced in tests).
+type PoliteCloseFunc func(ids []sysapi.ProcID, grace time.Duration) (closed, remaining []sysapi.ProcID)
 
 // NotProtected is a process Freeze could not freeze.
 type NotProtected struct {
@@ -78,6 +106,8 @@ type Freezer struct {
 	held    []sysapi.ProcID
 	now     func() time.Time
 	logf    func(format string, args ...any)
+	helper  Helper          // nil: none
+	polite  PoliteCloseFunc // politeclose.Close
 }
 
 // New returns a freezer that acts through pc and keeps its journal at path.
@@ -89,7 +119,31 @@ func New(pc sysapi.ProcessControl, path string) (*Freezer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Freezer{pc: pc, path: path, entries: es, now: time.Now, logf: func(string, ...any) {}}, nil
+	return &Freezer{pc: pc, path: path, entries: es, now: time.Now, logf: func(string, ...any) {}, polite: politeclose.Close}, nil
+}
+
+// SetHelper sets the privileged helper that acts on the processes our own
+// handle may not touch (nil: none).
+func (f *Freezer) SetHelper(h Helper) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.helper = h
+}
+
+// SetPoliteClose replaces politeclose.Close (tests).
+func (f *Freezer) SetPoliteClose(fn PoliteCloseFunc) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.polite = fn
+}
+
+// elevated is the helper's ProcessControl when the helper is ok now, else
+// nil; f.mu must be held.
+func (f *Freezer) elevated() sysapi.ProcessControl {
+	if f.helper == nil || f.helper.Status().State != sysapi.StatusOK {
+		return nil
+	}
+	return f.helper.Elevated()
 }
 
 // SetLogf sets the logger for failures that have no caller to return to (a
@@ -152,19 +206,29 @@ func sameProc(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equa
 // written to the journal just before its own Suspend call (never earlier,
 // for a process later in the batch); a failed Suspend removes it again and
 // reports the process in notProtected. A process the table
-// marks Elevated is reported without an attempt.
+// marks Elevated is reported without an attempt, unless the helper is ok:
+// then the helper suspends it. A Suspend our own handle may not do (access
+// denied) is done again through the helper when it is ok; the entry says
+// via "helper" before the helper acts.
 func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.ProcID, notProtected []NotProtected) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	var todo []sysapi.ProcID
+	type job struct {
+		id  sysapi.ProcID
+		via string
+	}
+	var todo []job
+	helperOK := f.elevated() != nil
 	for _, p := range rootFirst(procs) {
 		switch {
-		case f.has(p.ID) || slices.ContainsFunc(todo, func(id sysapi.ProcID) bool { return sameProc(id, p.ID) }):
+		case f.has(p.ID) || slices.ContainsFunc(todo, func(j job) bool { return sameProc(j.id, p.ID) }):
+		case p.Elevated && helperOK:
+			todo = append(todo, job{p.ID, ViaHelper})
 		case p.Elevated:
 			notProtected = append(notProtected, NotProtected{ID: p.ID, Why: WhyElevated})
 		default:
-			todo = append(todo, p.ID)
+			todo = append(todo, job{p.ID, ""})
 		}
 	}
 	if len(todo) == 0 {
@@ -177,17 +241,18 @@ func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.Pro
 	// entries a later Resume acts on; final review M3). If a write fails,
 	// that process and the rest of the batch are not suspended.
 	at := f.now().UTC()
-	for i, id := range todo {
-		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at})
+	for i, j := range todo {
+		id := j.id
+		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at, Via: j.via})
 		if err := f.save(); err != nil {
 			f.logf("freezer: group %q: not frozen: %v", group, err)
 			f.entries = f.entries[:len(f.entries)-1]
 			for _, rest := range todo[i:] {
-				notProtected = append(notProtected, NotProtected{ID: rest, Why: WhyError})
+				notProtected = append(notProtected, NotProtected{ID: rest.id, Why: WhyError})
 			}
 			break
 		}
-		if err := f.pc.Suspend(id); err != nil {
+		if err := f.suspend(group, id, j.via); err != nil {
 			notProtected = append(notProtected, NotProtected{ID: id, Why: why(err)})
 			f.entries = slices.DeleteFunc(f.entries, func(e Entry) bool { return e.Group == group && sameProc(e.ID, id) })
 			// If this write fails, the entry stays on disk only until the
@@ -200,6 +265,32 @@ func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.Pro
 		frozen = append(frozen, id)
 	}
 	return frozen, notProtected
+}
+
+// suspend suspends id, whose entry (last in f.entries) is on disk: through
+// the helper for via "helper", else through our own handle, and once more
+// through the helper when that is refused and the helper is ok (the entry
+// is marked via "helper" on disk first). f.mu must be held.
+func (f *Freezer) suspend(group string, id sysapi.ProcID, via string) error {
+	if via == ViaHelper {
+		el := f.elevated()
+		if el == nil {
+			return fmt.Errorf("freezer: suspend pid %d: %w", id.PID, sysapi.ErrHelperUnavailable)
+		}
+		return el.Suspend(id)
+	}
+	err := f.pc.Suspend(id)
+	el := f.elevated()
+	if err == nil || !errors.Is(err, sysapi.ErrAccessDenied) || el == nil {
+		return err
+	}
+	e := &f.entries[len(f.entries)-1]
+	e.Via = ViaHelper
+	if serr := f.save(); serr != nil {
+		f.logf("freezer: group %q: not frozen through the helper: %v", group, serr)
+		return err // still the access denial: the process is reported elevated
+	}
+	return el.Suspend(id)
 }
 
 func why(err error) string {
@@ -250,7 +341,7 @@ func rootFirst(procs []ptable.Proc) []ptable.Proc {
 // An entry whose Resume failed otherwise stays, and the error is returned.
 // A group with no entries is a no-op.
 func (f *Freezer) Resume(group string) error {
-	_, err := f.act(group, "resume", nil, f.pc.Resume)
+	_, err := f.act(group, "resume", nil, sysapi.ProcessControl.Resume)
 	return err
 }
 
@@ -263,7 +354,7 @@ func (f *Freezer) ResumeOnly(group string, ids ...sysapi.ProcID) error {
 	only := func(id sysapi.ProcID) bool {
 		return slices.ContainsFunc(ids, func(x sysapi.ProcID) bool { return sameProc(x, id) })
 	}
-	_, err := f.act(group, "resume", only, f.pc.Resume)
+	_, err := f.act(group, "resume", only, sysapi.ProcessControl.Resume)
 	return err
 }
 
@@ -271,12 +362,35 @@ func (f *Freezer) ResumeOnly(group string, ids ...sysapi.ProcID) error {
 // still frozen: never Resume first. It returns how many it terminated.
 // Entries are removed like in Resume.
 func (f *Freezer) Close(group string) (closed int, err error) {
-	return f.act(group, "terminate", nil, f.pc.Terminate)
+	return f.act(group, "terminate", nil, sysapi.ProcessControl.Terminate)
+}
+
+// ClosePolitely closes group the polite way (D6), for a group whose
+// network is cut: it resumes every process the journal holds for the group
+// (entries removed like in Resume), then asks those and ids to close
+// through their windows (politeclose.Close) and waits up to
+// politeclose.Grace. It never terminates. closed are the processes that
+// exited (or were gone), remaining those that still run; err is a failed
+// resume (that process stays frozen and journaled). The freezer's lock is
+// not held during the wait. Held entries are left alone.
+func (f *Freezer) ClosePolitely(group string, ids []sysapi.ProcID) (closed, remaining []sysapi.ProcID, err error) {
+	f.mu.Lock()
+	all := slices.DeleteFunc(slices.Clone(ids), f.isHeld)
+	for _, e := range f.entries {
+		if e.Group == group && !f.isHeld(e.ID) && !slices.ContainsFunc(all, func(id sysapi.ProcID) bool { return sameProc(id, e.ID) }) {
+			all = append(all, e.ID)
+		}
+	}
+	polite := f.polite
+	f.mu.Unlock()
+	_, err = f.act(group, "resume", nil, sysapi.ProcessControl.Resume)
+	closed, remaining = polite(all, politeclose.Grace)
+	return closed, remaining, err
 }
 
 // act does do to the entries of group (only those only accepts, when not
-// nil).
-func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func(sysapi.ProcID) error) (done int, err error) {
+// nil), through the ProcessControl of each entry (doOn).
+func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func(sysapi.ProcessControl, sysapi.ProcID) error) (done int, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var errs []error
@@ -287,7 +401,7 @@ func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func
 			kept = append(kept, e)
 			continue
 		}
-		switch aerr := do(e.ID); {
+		switch aerr := f.doOn(e, do); {
 		case aerr == nil:
 			done++
 			changed = true
@@ -308,6 +422,21 @@ func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func
 		return done, fmt.Errorf("freezer: %s group %q: %w", what, group, errors.Join(errs...))
 	}
 	return done, nil
+}
+
+// doOn does do to e: through the helper for an entry via "helper" while the
+// helper is ok, otherwise through our own handle, and through the helper
+// once more when that is refused and the helper is ok. f.mu must be held.
+func (f *Freezer) doOn(e Entry, do func(sysapi.ProcessControl, sysapi.ProcID) error) error {
+	el := f.elevated()
+	if e.Via == ViaHelper && el != nil {
+		return do(el, e.ID)
+	}
+	err := do(f.pc, e.ID)
+	if err != nil && errors.Is(err, sysapi.ErrAccessDenied) && el != nil {
+		return do(el, e.ID)
+	}
+	return err
 }
 
 // Adopt takes over the journal of a previous run: entries whose process

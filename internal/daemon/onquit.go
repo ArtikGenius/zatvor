@@ -19,8 +19,11 @@ import (
 //   - keep: nothing is touched, the journal stays for the next Adopt;
 //   - resume: each is resumed once; the resumed entries leave the journal.
 //
+// A process frozen through the privileged helper (an elevated app) is
+// resumed or closed through the helper when it is not nil and ok (R3.8).
+//
 // A crash, a supervisor give-up or an uninstall never come here.
-func settleFrozenOnQuit(pc sysapi.ProcessControl, journalPath string, p settings.Protection, logf func(string, ...any)) {
+func settleFrozenOnQuit(pc sysapi.ProcessControl, helper sysapi.NetBlocker, journalPath string, p settings.Protection, logf func(string, ...any)) {
 	policy := settings.NormalizeOnQuit(p.OnQuit)
 	if policy == settings.OnQuitKeep || (policy != settings.OnQuitResume && p.KeepFrozen) {
 		return
@@ -29,6 +32,9 @@ func settleFrozenOnQuit(pc sysapi.ProcessControl, journalPath string, p settings
 	if err != nil {
 		logf("quit: the freeze journal cannot be read, the frozen apps stay as they are")
 		return
+	}
+	if helper != nil {
+		fz.SetHelper(helper)
 	}
 	groups := fz.Frozen()
 	names := make([]string, 0, len(groups))

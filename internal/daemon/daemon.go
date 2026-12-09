@@ -445,6 +445,9 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 		return err
 	}
 	fz.SetLogf(d.logf)
+	if sys.net != nil {
+		fz.SetHelper(sys.net) // R3.8: elevated apps through the helper
+	}
 	exe, _ := os.Executable()
 	self := sysapi.ProcID{PID: os.Getpid()}
 	self.Created, _ = ptable.Created(self.PID)
@@ -657,7 +660,7 @@ func (d *daemon) shutdown(b *backend, srv *api.Server, stopSvc context.CancelFun
 		d.stopProtection()
 	}
 	if d.userQuit {
-		settleFrozenOnQuit(sys.procs, FreezeJournal(d.opts.Dirs, d.opts.Mode), b.settings().Protection, d.logf)
+		settleFrozenOnQuit(sys.procs, sys.net, FreezeJournal(d.opts.Dirs, d.opts.Mode), b.settings().Protection, d.logf)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

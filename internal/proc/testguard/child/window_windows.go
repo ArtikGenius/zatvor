@@ -55,8 +55,9 @@ type msg struct {
 // runWindow opens one visible top-level window and runs its message loop.
 // WM_CLOSE destroys the window and the loop returns, unless ignoreClose:
 // then WM_CLOSE is swallowed (an app waiting on a "save?" answer) and the
-// loop runs until the process is ended.
-func runWindow(ignoreClose bool) error {
+// loop runs until the process is ended. ready is called once the window
+// exists.
+func runWindow(ignoreClose bool, ready func()) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	name, _ := windows.UTF16PtrFromString("ZatvorTestguardChild")
@@ -90,6 +91,7 @@ func runWindow(ignoreClose bool) error {
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", err)
 	}
+	ready()
 	var m msg
 	for {
 		r, _, err := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
