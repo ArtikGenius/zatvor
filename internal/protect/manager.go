@@ -347,6 +347,7 @@ func normalize(p settings.Protection) settings.Protection {
 		p.CloseAfterSec = settings.DefaultCloseAfterSec
 	}
 	p.OnQuit = settings.NormalizeOnQuit(p.OnQuit)
+	p.OnProblem = settings.NormalizeOnProblem(p.OnProblem)
 	return p
 }
 

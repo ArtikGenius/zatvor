@@ -14,7 +14,7 @@ import (
 
 func full() Settings {
 	return Settings{
-		Version:       3,
+		Version:       4,
 		Ports:         gen.Ports{Mixed: 10801, Probe: 10802, DevTools: 10803, API: 10804},
 		ActiveProfile: "profile-7",
 		DevTools:      true,
@@ -24,7 +24,7 @@ func full() Settings {
 		StartAtLogin:  true,
 		UI:            UIPrefs{Lang: "ru", Theme: "dark", HideIP: true},
 		Protection: Protection{
-			Enabled: true, Mode: ModeProtectionOnly, KeepFrozen: true, OnQuit: OnQuitResume, CloseAfterSec: 90,
+			Enabled: true, Mode: ModeProtectionOnly, KeepFrozen: true, OnQuit: OnQuitResume, OnProblem: OnProblemBlockFreeze, CloseAfterSec: 90,
 			Groups: []Group{{ID: "g1", Name: "Browsers",
 				Apps: []AppRef{{Catalog: "firefox"}, {Path: `C:\x\a.exe`, Args: "-p"}, {Exe: "b.exe"}},
 				Rule: Rule{TunnelOnly: true, Countries: []string{"NL"}, CIDRs: []string{"185.12.40.0/24"}}}},
@@ -69,7 +69,7 @@ func TestLoadWithoutLocalAPIPort(t *testing.T) {
 	want := full()
 	want.LocalAPIPort = 0 // none persisted
 	want.UI = UIPrefs{Theme: "system"}
-	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60, OnQuit: "close"}
+	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60, OnQuit: "close", OnProblem: "block"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
@@ -101,7 +101,7 @@ func TestLoadAbsentGivesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, Defaults()) || got.Version != 3 || got.LogLevel == "" {
+	if !reflect.DeepEqual(got, Defaults()) || got.Version != 4 || got.LogLevel == "" {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -248,26 +248,26 @@ func TestLoadV1Migrates(t *testing.T) {
 	}
 	want := full()
 	want.UI = UIPrefs{Lang: "", Theme: "system"}
-	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60, OnQuit: "close"}
+	want.Protection = Protection{Mode: "tunnel", CloseAfterSec: 60, OnQuit: "close", OnProblem: "block"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	d := Defaults()
-	if d.Version != 3 || !d.StartAtLogin || d.UI.Theme != "system" || d.UI.Lang != "" {
+	if d.Version != 4 || !d.StartAtLogin || d.UI.Theme != "system" || d.UI.Lang != "" {
 		t.Fatalf("Defaults = %+v", d)
 	}
 	if err := Save(p, got); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(p)
-	if !json.Valid(raw) || !contains(raw, `"version": 3`) {
-		t.Fatalf("saved file is not version 3: %s", raw)
+	if !json.Valid(raw) || !contains(raw, `"version": 4`) {
+		t.Fatalf("saved file is not version 4: %s", raw)
 	}
 }
 
 func contains(b []byte, sub string) bool { return strings.Contains(string(b), sub) }
 
-func TestSaveOldVersionWritesV3(t *testing.T) {
+func TestSaveOldVersionWritesCurrent(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "settings.json")
 	in := full()
 	in.Version = 1
@@ -280,7 +280,7 @@ func TestSaveOldVersionWritesV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Version != 3 || got.StartAtLogin || got.UI.Theme != "dark" {
+	if got.Version != 4 || got.StartAtLogin || got.UI.Theme != "dark" {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -295,7 +295,7 @@ func TestMigrateV2ToV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Version != 3 || got.Protection.Enabled || got.Protection.Mode != "tunnel" ||
+	if got.Version != 4 || got.Protection.Enabled || got.Protection.Mode != "tunnel" || got.Protection.OnProblem != OnProblemBlock ||
 		got.Protection.CloseAfterSec != 60 || len(got.Protection.Groups) != 0 ||
 		got.UI.HideIP || got.UI.Lang != "ru" || got.UI.Theme != "dark" || got.StartAtLogin ||
 		got.ActiveProfile != "profile-7" || got.LocalAPIPort != 10805 {
@@ -328,7 +328,7 @@ func TestOnQuitMissingReadsClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Version != 3 || got.Protection.OnQuit != OnQuitClose || !got.Protection.KeepFrozen || !got.Protection.Enabled {
+	if got.Version != 4 || got.Protection.OnQuit != OnQuitClose || !got.Protection.KeepFrozen || !got.Protection.Enabled {
 		t.Fatalf("got %+v", got)
 	}
 	for _, v := range []string{OnQuitClose, OnQuitKeep, OnQuitResume} {
@@ -344,5 +344,42 @@ func TestOnQuitMissingReadsClose(t *testing.T) {
 	}
 	if d := Defaults(); d.Protection.OnQuit != OnQuitClose {
 		t.Fatalf("default %q", d.Protection.OnQuit)
+	}
+}
+
+// TestMigrateV3ToV4: a v3 file has no onProblem; it reads "block" (the
+// default) and every other protection field stays; known values round-trip.
+func TestMigrateV3ToV4(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "settings.json")
+	old := `{"version":3,"ports":{"Mixed":10801,"Probe":10802,"DevTools":10803,"API":10804},"protection":{"enabled":true,"mode":"protection-only","keepFrozen":true,"onQuit":"keep","closeAfterSec":90}}`
+	if err := os.WriteFile(p, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := got.Protection
+	if got.Version != 4 || pr.OnProblem != OnProblemBlock || !pr.Enabled || pr.Mode != ModeProtectionOnly ||
+		!pr.KeepFrozen || pr.OnQuit != OnQuitKeep || pr.CloseAfterSec != 90 {
+		t.Fatalf("got %+v", got)
+	}
+	for _, v := range []string{OnProblemBlock, OnProblemBlockFreeze, OnProblemFreeze} {
+		s := got
+		s.Protection.OnProblem = v
+		if err := Save(p, s); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(p)
+		if !contains(raw, `"onProblem": "`+v+`"`) {
+			t.Fatalf("%s: file %s", v, raw)
+		}
+		back, err := Load(p)
+		if err != nil || back.Protection.OnProblem != v {
+			t.Fatalf("%s: %+v %v", v, back.Protection, err)
+		}
+	}
+	if d := Defaults(); d.Protection.OnProblem != OnProblemBlock {
+		t.Fatalf("default %q", d.Protection.OnProblem)
 	}
 }

@@ -618,7 +618,7 @@ func TestPutSettingsValidates(t *testing.T) {
 	base := cur()
 	for name, edit := range map[string]func(*settings.Settings){
 		"version 0":       func(s *settings.Settings) { s.Version = 0 },
-		"version 4":       func(s *settings.Settings) { s.Version = 4 },
+		"newer version":   func(s *settings.Settings) { s.Version = settings.CurrentVersion + 1 },
 		"bad theme":       func(s *settings.Settings) { s.UI.Theme = "neon" },
 		"bad lang":        func(s *settings.Settings) { s.UI.Lang = "de" },
 		"duplicate ports": func(s *settings.Settings) { s.Ports.Probe = s.Ports.Mixed },
@@ -654,7 +654,7 @@ func TestPutSettingsValidates(t *testing.T) {
 	if st, body := run.call("PUT", "/v1/settings", s); st != 200 {
 		t.Fatalf("PUT: %d %s", st, body)
 	}
-	if got := cur(); got.Version != 3 || got.StartAtLogin || got.UI.Theme != "dark" {
+	if got := cur(); got.Version != settings.CurrentVersion || got.StartAtLogin || got.UI.Theme != "dark" {
 		t.Fatalf("reloaded %+v", got)
 	}
 	s.Version = 1

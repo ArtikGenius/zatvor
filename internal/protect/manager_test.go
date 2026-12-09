@@ -436,6 +436,22 @@ func TestValidateOnQuit(t *testing.T) {
 	}
 }
 
+func TestValidateOnProblem(t *testing.T) {
+	for _, v := range []string{"", "block", "block+freeze", "freeze"} {
+		p := protOnly()
+		p.OnProblem = v
+		if err := Validate(p); err != nil {
+			t.Errorf("onProblem %q: %v", v, err)
+		}
+	}
+	p := protOnly()
+	p.OnProblem = "cut"
+	var pe *Error
+	if err := Validate(p); !errors.As(err, &pe) || pe.Code != codeBadRequest {
+		t.Fatalf("onProblem cut: %v", err)
+	}
+}
+
 func TestPauseResumesAndEnds(t *testing.T) {
 	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)))
 	h.eng.set(func(s *engine.State) { *s = engine.State{Phase: engine.Degraded} })

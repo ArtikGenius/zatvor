@@ -19,7 +19,7 @@ import (
 )
 
 // CurrentVersion is the file format version this build reads and writes.
-const CurrentVersion = 3
+const CurrentVersion = 4
 
 // Settings are the persisted daemon settings.
 type Settings struct {
@@ -69,6 +69,29 @@ func NormalizeOnQuit(v string) string {
 	return v
 }
 
+// Values of Protection.OnProblem: what happens to a group whose check fails
+// while the privileged helper works (stage 3a, D1). Without a working
+// helper every value acts as OnProblemFreeze.
+const (
+	// OnProblemBlock cuts the group's network; its apps stay open, nothing
+	// is frozen or closed automatically (default; empty reads as it).
+	OnProblemBlock = "block"
+	// OnProblemBlockFreeze cuts the network, then freezes, and closes after
+	// CloseAfterSec as in stage 2.
+	OnProblemBlockFreeze = "block+freeze"
+	// OnProblemFreeze is the stage 2 behaviour: freeze, close after the timer.
+	OnProblemFreeze = "freeze"
+)
+
+// NormalizeOnProblem returns v, or OnProblemBlock for an empty value (a file
+// or request written before the field existed).
+func NormalizeOnProblem(v string) string {
+	if v == "" {
+		return OnProblemBlock
+	}
+	return v
+}
+
 // DefaultCloseAfterSec is how long apps stay frozen before they are closed.
 const DefaultCloseAfterSec = 60
 
@@ -82,7 +105,11 @@ type Protection struct {
 	// at that moment: OnQuitClose (default; a missing or empty value reads as
 	// it), OnQuitKeep or OnQuitResume. It never applies to a crash, a
 	// supervisor give-up or an uninstall.
-	OnQuit        string       `json:"onQuit"`
+	OnQuit string `json:"onQuit"`
+	// OnProblem says what a failed check does while the helper works:
+	// OnProblemBlock (default; empty reads as it), OnProblemBlockFreeze or
+	// OnProblemFreeze (v4).
+	OnProblem     string       `json:"onProblem"`
 	CloseAfterSec int          `json:"closeAfterSec"`
 	Groups        []Group      `json:"groups"`
 	Trusted       []TrustedNet `json:"trusted"`
@@ -153,7 +180,7 @@ func Defaults() Settings {
 }
 
 func defaultProtection() Protection {
-	return Protection{Mode: ModeTunnel, CloseAfterSec: DefaultCloseAfterSec, OnQuit: OnQuitClose}
+	return Protection{Mode: ModeTunnel, CloseAfterSec: DefaultCloseAfterSec, OnQuit: OnQuitClose, OnProblem: OnProblemBlock}
 }
 
 // afterTemp is a test hook run after the temp file is written, before the
@@ -196,6 +223,8 @@ func parse(data []byte) (Settings, error) {
 	// A v3 file written before onQuit existed: the field joined v3 while it
 	// was in development, so no version bump; a missing value reads "close".
 	s.Protection.OnQuit = NormalizeOnQuit(s.Protection.OnQuit)
+	// v3 -> v4: onProblem is new; a missing value reads "block".
+	s.Protection.OnProblem = NormalizeOnProblem(s.Protection.OnProblem)
 	s.Version = CurrentVersion
 	return s, nil
 }
@@ -225,6 +254,7 @@ func Save(path string, s Settings) error {
 	// older version is not reloaded as a migrated v1 file.
 	s.Version = CurrentVersion
 	s.Protection.OnQuit = NormalizeOnQuit(s.Protection.OnQuit)
+	s.Protection.OnProblem = NormalizeOnProblem(s.Protection.OnProblem)
 	if s.Protection.Mode == "" { // a value that never had protection set
 		s.Protection.Mode = ModeTunnel
 		if s.Protection.CloseAfterSec == 0 {

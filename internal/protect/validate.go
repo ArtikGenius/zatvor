@@ -26,7 +26,8 @@ const minArgsLen = 3
 //     must exist; anything else is bad_app;
 //   - every CIDR parses and every country is a two-letter ISO code
 //     (bad_rule);
-//   - mode, group ids, close timer and trusted MACs are well formed
+//   - mode, onQuit, onProblem, group ids, close timer and trusted MACs are
+//     well formed
 //     (bad_request).
 func Validate(p settings.Protection) error {
 	return validate(p, catalog.Load())
@@ -44,6 +45,11 @@ func validate(p settings.Protection, cat []catalog.App) error {
 	case settings.OnQuitClose, settings.OnQuitKeep, settings.OnQuitResume:
 	default:
 		return bad(codeBadRequest, "onQuit must be %q, %q or %q", settings.OnQuitClose, settings.OnQuitKeep, settings.OnQuitResume)
+	}
+	switch settings.NormalizeOnProblem(p.OnProblem) {
+	case settings.OnProblemBlock, settings.OnProblemBlockFreeze, settings.OnProblemFreeze:
+	default:
+		return bad(codeBadRequest, "onProblem must be %q, %q or %q", settings.OnProblemBlock, settings.OnProblemBlockFreeze, settings.OnProblemFreeze)
 	}
 	ids := map[string]bool{}
 	for _, c := range cat {
