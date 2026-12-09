@@ -622,8 +622,9 @@ func (m *Manager) isolation(g *group) string {
 // QuitBlocks applies Protection.OnQuit to the groups that are cut when the
 // user quits (D4): "keep" leaves their cut until Zatvor starts again,
 // "resume" lifts it, and "close" closes them (while frozen, as in stage 2;
-// with KeepFrozen they stay cut, like frozen apps stay frozen). Every other
-// block is lifted. Only the user's quit calls it; nothing is sent after it.
+// with KeepFrozen they stay cut, like frozen apps stay frozen; a group with
+// a process that survived the close stays cut too). Every other block is
+// lifted. Only the user's quit calls it; nothing is sent after it.
 func (m *Manager) QuitBlocks() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -640,8 +641,17 @@ func (m *Manager) QuitBlocks() {
 				keep = true
 			} else {
 				m.freeze(g, g.targets(now), now)
+				frozen := m.d.Freezer.Frozen()[g.cfg.ID]
+				// A process that is not frozen is not terminated: it would
+				// run on with its network back.
+				survivor := slices.ContainsFunc(g.procs, func(p ptable.Proc) bool {
+					return !slices.ContainsFunc(frozen, func(id sysapi.ProcID) bool { return sameID(id, p.ID) })
+				})
 				if _, err := m.d.Freezer.Close(g.cfg.ID); err != nil {
 					m.d.Logf("protect: quit: close group: %v", err)
+					survivor = true
+				}
+				if survivor || len(m.d.Freezer.Frozen()[g.cfg.ID]) > 0 {
 					keep = true // what did not close stays cut
 				}
 			}

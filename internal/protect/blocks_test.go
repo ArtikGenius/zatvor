@@ -793,3 +793,19 @@ func TestNoPushBeforeBegin(t *testing.T) {
 	h.setGate(nil)
 	close(gate)
 }
+
+// M2: OnQuit "close" keeps the cut of a group a process of which survives
+// the close (its freeze failed, so it was never terminated).
+func TestQuitCloseKeepsCutForSurvivor(t *testing.T) {
+	blk := &fakeBlocker{}
+	p := tunnelMode(pathGroup("claude", claudeExe))
+	p.OnQuit = settings.OnQuitClose
+	h := newHarness(t, p, withBlocker(blk))
+	h.ctl.failSuspend = map[int]error{100: errors.New("access denied")}
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	h.m.QuitBlocks()
+	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelCut {
+		t.Fatalf("the cut was lifted over a running process: %+v", bs)
+	}
+}
