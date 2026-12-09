@@ -35,6 +35,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/store"
 	"github.com/ArtikGenius/zatvor/internal/subfetch"
 	"github.com/ArtikGenius/zatvor/internal/subsvc"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
 	"github.com/ArtikGenius/zatvor/internal/xrayrun"
 )
 
@@ -81,6 +82,8 @@ type backend struct {
 	// safe: the daemon runs in safe mode, so the freezer only records;
 	// its frozen/resumed/closed events are marked Safe in the history.
 	safe bool
+	// net is the helper client (live) or the Recorder (safe mode).
+	net sysapi.NetBlocker
 
 	setMu sync.Mutex // guards st and the settings file
 	st    settings.Settings
@@ -119,7 +122,7 @@ func newBackend(d *daemon, settingsPath string, st settings.Settings, stateFile 
 		fan: newFanout(), onShow: d.opts.hooks.onShow, onQuit: d.requestQuit, st: st, netwatch: d.netwatchState,
 		xrayPath: d.opts.XrayPath, geoDir: d.opts.BundledGeo, latency: latency,
 		rnd: mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:])))),
-		ops: ops, stopOps: stop, safe: d.opts.Mode != safemode.Live,
+		ops: ops, stopOps: stop, safe: d.opts.Mode != safemode.Live, net: sys.net,
 	}
 }
 
@@ -618,6 +621,31 @@ func (b *backend) updateOnStart(ctx context.Context) {
 				code = se.Code
 			}
 			b.logf("subscriptions: start update failed (%s)", code)
+		}
+	}
+}
+
+// ---- the helper ----
+
+// NetBlocker is the privileged helper's client, for the protection manager
+// (the Recorder in safe mode).
+func (b *backend) NetBlocker() sysapi.NetBlocker { return b.net }
+
+func (b *backend) Helper() sysapi.HelperStatus {
+	if b.net == nil {
+		return sysapi.HelperStatus{State: sysapi.StatusAbsent}
+	}
+	return b.net.Status()
+}
+
+// pumpHelper fans the helper's status changes out to the event streams.
+func (b *backend) pumpHelper(ctx context.Context, ch <-chan sysapi.HelperStatus) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case st := <-ch:
+			b.fan.publish(api.HelperEvent(st))
 		}
 	}
 }

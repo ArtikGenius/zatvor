@@ -44,6 +44,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	"github.com/ArtikGenius/zatvor/internal/geo/assets"
 	"github.com/ArtikGenius/zatvor/internal/geo/ipcountry"
+	"github.com/ArtikGenius/zatvor/internal/helper/client"
 	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/hwid"
 	"github.com/ArtikGenius/zatvor/internal/instance"
@@ -137,6 +138,8 @@ type hooks struct {
 	// procs replaces the mode's process control (systemtests: a
 	// testguard-checked live control).
 	procs sysapi.ProcessControl
+	// netBlocker replaces the mode's NetBlocker.
+	netBlocker sysapi.NetBlocker
 	// netwatchStart replaces netwatch.Start.
 	netwatchStart func(context.Context) (<-chan netwatch.Event, error)
 	// protect adjusts the protection manager's dependencies.
@@ -373,9 +376,15 @@ func (d *daemon) run(ctx context.Context) error {
 		clock: o.Clock, subs: b.fan.count, wake: b.fan.wake, state: b.eng.State, tags: b.eng.ProxyTags,
 		query: queryXray, publish: b.fan.publish, logf: d.logf,
 	}
+	if sys.helper != nil {
+		sys.helper.Start()
+	}
 	go func() {
 		defer close(pumpDone)
 		var wg sync.WaitGroup
+		if sys.helper != nil {
+			wg.Go(func() { b.pumpHelper(pumpCtx, sys.helper.Updates()) })
+		}
 		wg.Go(func() { b.pump(pumpCtx) })
 		wg.Go(func() { smp.run(pumpCtx) })
 		wg.Wait()
@@ -656,6 +665,10 @@ func (d *daemon) shutdown(b *backend, srv *api.Server, stopSvc context.CancelFun
 	b.devToolsExit()
 	stopPump()
 	<-pumpDone
+	// The helper's blocks outlive us (D4); only the connection ends.
+	if sys.helper != nil {
+		sys.helper.Close()
+	}
 	if err := writeState(b.stateFile, ""); err != nil {
 		d.logf("devtools: cannot empty the state file")
 	}
@@ -739,6 +752,12 @@ type system struct {
 	// procs freezes, resumes and closes processes: freeze.Control live,
 	// the safe-mode Recorder otherwise.
 	procs sysapi.ProcessControl
+	// net blocks apps' network through the privileged helper: the helper
+	// client live (helper is the same value), the safe-mode Recorder
+	// otherwise. Nothing uses it yet (the protection manager takes it
+	// later); the daemon only owns its life and publishes its status.
+	net    sysapi.NetBlocker
+	helper *client.Client // nil in safe mode and with a hook
 }
 
 // openSystem opens the journal of the mode (R16: Journal/safe or
@@ -753,6 +772,8 @@ func openSystem(o Options) (*system, error) {
 		sp    sysapi.SystemProxy
 		fsys  devtools.FS
 		procs sysapi.ProcessControl
+		nb    sysapi.NetBlocker
+		h     *client.Client
 	)
 	if o.Mode == safemode.Live {
 		p, err := liveSystemProxy()
@@ -760,6 +781,8 @@ func openSystem(o Options) (*system, error) {
 			return nil, err
 		}
 		sp, fsys, procs = p, devtools.OSFS(), freeze.Control{}
+		h = client.New(client.Options{})
+		nb = h
 	} else {
 		// It rotates like zatvord.log (R44); the supervisor writes it too.
 		w := rotlog.New(filepath.Join(o.Dirs.Logs, SafeModeLog), rotlog.Max)
@@ -767,7 +790,7 @@ func openSystem(o Options) (*system, error) {
 			return nil, fmt.Errorf("daemon: open the safe-mode log: %w", err)
 		}
 		rec := sysapi.NewRecorder(w)
-		sp, fsys, procs = rec, devtools.NewRecorder(w), rec
+		sp, fsys, procs, nb = rec, devtools.NewRecorder(w), rec, rec
 	}
 	if o.hooks != nil && o.hooks.sysProxy != nil {
 		sp = o.hooks.sysProxy
@@ -775,11 +798,14 @@ func openSystem(o Options) (*system, error) {
 	if o.hooks != nil && o.hooks.procs != nil {
 		procs = o.hooks.procs
 	}
+	if o.hooks != nil && o.hooks.netBlocker != nil {
+		nb, h = o.hooks.netBlocker, nil
+	}
 	j, err := journal.Open(filepath.Join(o.Dirs.Journal, o.Mode.String()))
 	if err != nil {
 		return nil, fmt.Errorf("daemon: open the journal: %w", err)
 	}
-	return &system{journal: j, proxy: sysproxy.New(sp, j), dev: devtools.New(devToolRoots(o), j, fsys), procs: procs}, nil
+	return &system{journal: j, proxy: sysproxy.New(sp, j), dev: devtools.New(devToolRoots(o), j, fsys), procs: procs, net: nb, helper: h}, nil
 }
 
 func (s *system) reverters() map[string]journal.Reverter {

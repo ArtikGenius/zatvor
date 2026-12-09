@@ -1527,3 +1527,37 @@ func TestLiveGatePortableRefuses(t *testing.T) {
 		t.Fatalf("safe mode = %v, want nil", err)
 	}
 }
+
+// Safe mode has no helper: GET /v1/helper says absent/safe_mode, and the
+// NetBlocker is the Recorder.
+func TestHelperStatusInSafeMode(t *testing.T) {
+	r := newRig(t)
+	run := r.start()
+	st, body := run.call("GET", "/v1/helper", nil)
+	var h sysapi.HelperStatus
+	if st != 200 || json.Unmarshal(body, &h) != nil || h.State != sysapi.StatusAbsent || h.Reason != sysapi.ReasonSafeMode {
+		t.Fatalf("GET /v1/helper = %d %s", st, body)
+	}
+	if err := run.stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A live helper client's status changes reach the event streams.
+func TestHelperUpdatesReachFanout(t *testing.T) {
+	b := &backend{fan: newFanout()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub := b.fan.subscribe(ctx)
+	ch := make(chan sysapi.HelperStatus, 1)
+	go b.pumpHelper(ctx, ch)
+	ch <- sysapi.HelperStatus{State: sysapi.StatusOK, Version: "1"}
+	select {
+	case ev := <-sub:
+		if ev.Kind != api.EventHelper || ev.Helper.State != sysapi.StatusOK {
+			t.Fatalf("event %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no helper event")
+	}
+}
