@@ -450,6 +450,8 @@ try {
         $url = "http://${addr}:$($lan.Port)/"
         "D: listener $url, curl copy $copy, proxy $server"
         Check ((Invoke-CurlCopy $copy $url $null) -eq 0) 'D: before protection the copy reaches the listener directly'
+        $preProxy = Invoke-CurlCopy $copy $url $server
+        Check ($preProxy -eq 0) "D: before protection the copy reaches the listener through the proxy (curl exit $preProxy)"
 
         # A second protected copy that keeps running (ping.exe on loopback,
         # one echo a second): a group with a running process is checked and
