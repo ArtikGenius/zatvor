@@ -10,7 +10,10 @@
 // Dev builds are safe by default; live mode needs --live (or ZATVOR_SAFE=0)
 // together with ZATVOR_ALLOW_LIVE=1, and Windows. Release builds set the
 // default at link time: live (MSI, macOS CLI), safe-only (portable zip)
-// (ADR 0004). The child gets the mode the parent resolved as --safe/--live.
+// (ADR 0004). The MSI build is also linked as a live build
+// (safemode.LiveBuild, D8): it passes the live gate without
+// ZATVOR_ALLOW_LIVE, which only CI and dev builds use. The child gets the
+// mode the parent resolved as --safe/--live.
 package main
 
 import (

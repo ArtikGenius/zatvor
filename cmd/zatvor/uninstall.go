@@ -14,11 +14,14 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/api"
 	"github.com/ArtikGenius/zatvor/internal/appdir"
+	"github.com/ArtikGenius/zatvor/internal/proc/politeclose"
 )
 
 // quitWait is how long uninstall-cleanup waits for a stopping daemon to
-// remove its discovery file. A variable for tests.
-var quitWait = 30 * time.Second
+// remove its discovery file: longer than a polite close on quit may wait
+// (politeclose.Grace, D6), plus a margin for the rest of the shutdown. A
+// variable for tests.
+var quitWait = politeclose.Grace + 10*time.Second
 
 func zatvordName() string {
 	if runtime.GOOS == "windows" {
@@ -59,8 +62,8 @@ const exitDaemonRunning = 3
 //  1. a UI marker is written, so a running zatvor-ui exits when the daemon
 //     is gone;
 //  2. a running daemon is asked to quit (it disconnects, restores the system
-//     proxy and removes api.json on its way out) and waited for, 30 s at
-//     most;
+//     proxy and removes api.json on its way out) and waited for, quitWait
+//     (40 s) at most;
 //  3. always, "zatvord --revert-only" next to this executable reverts what
 //     is still in the journal (a no-op when nothing is); it is retried while
 //     the daemon is still leaving, and it refuses while one runs;
@@ -112,7 +115,7 @@ func cmdUninstallCleanup(args []string, env func(string) string, stdout, stderr 
 		failed = true
 	}
 	if code := revertOnly(dirs, stdout, stderr); code != exitOK {
-		fmt.Fprintf(stderr, "zatvor: the system proxy and dev-tool settings could not be restored; run \"zatvord.exe --revert-only --safe\" from the install directory (if live mode ran here with ZATVOR_ALLOW_LIVE=1 set, set it for one command and use --live instead of --safe), then uninstall again\n")
+		fmt.Fprintf(stderr, "zatvor: the system proxy and dev-tool settings could not be restored; run \"zatvord.exe --revert-only --live\" from the install directory as the same user (a portable or dev build: \"zatvord.exe --revert-only --safe\"), then uninstall again\n")
 		failed = true
 	}
 	if failed {
@@ -155,11 +158,13 @@ const exitLiveRefused = 4
 // code (exitOK when it reverted or had nothing to revert). It asks for live
 // with --live, which beats ZATVOR_SAFE in the user's environment, so the
 // live journal is reverted whatever that variable says. While a daemon that
-// was asked to quit still holds the instance lock it tries again. If the
-// live gate refuses live (a build that needs ZATVOR_ALLOW_LIVE, see ADR
-// 0006), live never ran, so no live journal can be pending: the revert runs
-// again with --safe, for the safe journal, and its result counts. The flag
-// is needed: in a live build no flag means live, which the gate refuses again.
+// was asked to quit still holds the instance lock it tries again. The MSI
+// build is a live build (safemode.LiveBuild, D8) and passes the live gate
+// by itself. If the gate refuses live anyway (a dev build run without
+// ZATVOR_ALLOW_LIVE, see ADR 0006), live never ran, so no live journal can
+// be pending: the revert runs again with --safe, for the safe journal, and
+// its result counts. The flag is needed: in a build whose default is live,
+// no flag means live, which the gate would refuse again.
 func revertOnly(dirs appdir.Dirs, stdout, stderr io.Writer) int {
 	code := revertOnlyRun(dirs, stdout, stderr, true)
 	if code == exitLiveRefused {

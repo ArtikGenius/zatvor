@@ -16,6 +16,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/appdir"
 	"github.com/ArtikGenius/zatvor/internal/journal"
+	"github.com/ArtikGenius/zatvor/internal/proc/politeclose"
 )
 
 // buildZatvord builds the daemon of this tree (a dev build: safe by
@@ -271,5 +272,24 @@ func TestUninstallCleanupFailedLiveRevertFailsWithoutFallback(t *testing.T) {
 	code, _, _ := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
 	if code != 1 || len(calls(t, rec)) != 1 {
 		t.Fatalf("exit %d, calls %q; want 1 and no fallback for a failed revert", code, calls(t, rec))
+	}
+}
+
+// The daemon's quit may run a polite close (D6) that waits up to
+// politeclose.Grace: uninstall-cleanup waits longer than that.
+func TestQuitWaitCoversPoliteClose(t *testing.T) {
+	if quitWait < politeclose.Grace+10*time.Second {
+		t.Fatalf("quitWait %s, want at least the polite close grace %s plus a margin", quitWait, politeclose.Grace)
+	}
+}
+
+// The recovery hint names the live revert (the MSI build passes the live
+// gate by itself, D8) and no environment variable.
+func TestUninstallCleanupHintNoAllowLive(t *testing.T) {
+	base, _ := setup(t)
+	useZatvord(t, func() (string, error) { return filepath.Join(t.TempDir(), "no-such-zatvord"), nil })
+	_, _, errOut := zatvor(t, "", "uninstall-cleanup", "--data-dir", base)
+	if !strings.Contains(errOut, "zatvord.exe --revert-only --live") || strings.Contains(errOut, "ZATVOR_ALLOW_LIVE") {
+		t.Fatalf("stderr %q", errOut)
 	}
 }

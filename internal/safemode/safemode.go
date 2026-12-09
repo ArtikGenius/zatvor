@@ -4,9 +4,9 @@
 // recorder in package sysapi instead. The build default (ADR 0004, "Release
 // builds") is "safe" for dev builds and tests, "live" for the MSI and the
 // macOS CLI build, "safe-only" for the portable zip. A safe build refuses
-// live mode unless ZATVOR_ALLOW_LIVE=1 is also set (only CI jobs set it:
-// systemtest-windows, proto-tun). Any doubt resolves to safe, and an
-// unknown build default never resolves to live.
+// live mode unless ZATVOR_ALLOW_LIVE=1 is also set (only CI jobs and dev
+// runs set it); the MSI build needs no variable (LiveBuild, D8). Any doubt
+// resolves to safe, and an unknown build default never resolves to live.
 package safemode
 
 import (
@@ -106,8 +106,9 @@ func (s Source) String() string {
 // default. --safe together with --live is safe; a flag value that is not a
 // bool is safe; --safe=false and --live=false request nothing and fall
 // through to env/default. Args after "--" are not flags. A live result
-// needs env ZATVOR_ALLOW_LIVE=1 exactly (all builds for now); otherwise the
-// result is (Safe, SourceLiveRefused).
+// in a build whose default is "safe" (dev builds) needs env
+// ZATVOR_ALLOW_LIVE=1 exactly; otherwise the result is (Safe,
+// SourceLiveRefused).
 //
 // Build defaults: "safe" is all of the above. "live" (MSI, macOS CLI) is
 // live unless --safe or ZATVOR_SAFE=1 (any other non-empty ZATVOR_SAFE value
