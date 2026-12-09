@@ -31,6 +31,7 @@ type fakeServer struct {
 	delay     time.Duration
 	dialErr   error
 	held      []sysapi.BlockRule // what status reports as this owner's blocks
+	failSets  int                // the next failSets blocks.set calls fail with a proto error
 }
 
 func newFake(t *testing.T) *fakeServer { return &fakeServer{t: t, protoVer: proto.Version} }
@@ -82,8 +83,13 @@ func (f *fakeServer) serve(idx int, c net.Conn) {
 				f.t.Errorf("blocks.set args: %v", err)
 			}
 			f.mu.Lock()
-			f.sets = append(f.sets, a.Blocks)
-			f.setOnConn = append(f.setOnConn, idx)
+			if f.failSets > 0 {
+				f.failSets--
+				resp = proto.Response{ID: req.ID, Error: &proto.Error{Code: proto.Internal, Message: "wfp"}}
+			} else {
+				f.sets = append(f.sets, a.Blocks)
+				f.setOnConn = append(f.setOnConn, idx)
+			}
 			f.mu.Unlock()
 		case proto.OpProcSuspend, proto.OpProcResume, proto.OpProcTerminate:
 			if procErr != "" {
@@ -337,5 +343,32 @@ func TestHeldBlocksReadsStatus(t *testing.T) {
 	c2 := started(t, fast(g))
 	if _, err := c2.HeldBlocks(ctx); !errors.Is(err, sysapi.ErrHelperUnavailable) {
 		t.Fatalf("absent: %v", err)
+	}
+}
+
+// TestClientRecoversFromReplayFailure: a refused replay after a reconnect
+// is handled like a lost connection: the connection is dropped and the
+// client retries with backoff until the replay succeeds.
+func TestClientRecoversFromReplayFailure(t *testing.T) {
+	f := newFake(t)
+	c := started(t, fast(f))
+	if err := c.SetBlocks(ctx, []sysapi.BlockRule{rule("a")}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.failSets = 2 // the replays on the next two connections fail
+	f.mu.Unlock()
+	f.drop(0)
+	waitFor(t, "replay accepted on a later connection", func() bool {
+		_, sets, _ := f.snapshot()
+		return len(sets) == 2
+	})
+	waitFor(t, "ok", func() bool { return c.Status().State == sysapi.StatusOK })
+	if n := f.nconns(); n < 4 {
+		t.Fatalf("connections = %d, want a new connection after each failed replay", n)
+	}
+	_, sets, on := f.snapshot()
+	if sets[1][0].Group != "a" || on[1] != f.nconns()-1 {
+		t.Fatalf("sets %+v on %v", sets, on)
 	}
 }

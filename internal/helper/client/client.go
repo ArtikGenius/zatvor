@@ -257,8 +257,13 @@ func (c *Client) connect() bool {
 		switch {
 		case err == nil:
 		case errors.As(err, &pe):
+			// Handled like a lost connection: drop it and retry with
+			// backoff, so the set is replayed again without waiting for
+			// the next SetBlocks.
+			conn.Close()
+			c.conn = nil
 			c.setStatus(sysapi.StatusError, sysapi.ReasonReplay, hr.Version)
-			return true // connected; the next SetBlocks may succeed
+			return false
 		default:
 			conn.Close()
 			c.conn = nil
