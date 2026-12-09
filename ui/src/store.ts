@@ -11,6 +11,7 @@ import type {
   DevTarget,
   Diff,
   EngineState,
+  HelperStatus,
   HistoryEvent,
   Info,
   ImportResult,
@@ -64,6 +65,8 @@ export interface Snapshot {
   routingPending: string[];
   /** App protection as the daemon last said (GET protection and its events); undefined until it answers. */
   protection?: ProtectionView;
+  /** The privileged service as the daemon last said (GET helper and its events); undefined until it answers (an older daemon never does). */
+  helper?: HelperStatus;
   /** The catalog with what is installed and running (GET apps); undefined until asked. */
   apps?: CatalogApp[];
   /** The current network (GET networks); undefined until asked. */
@@ -153,12 +156,13 @@ export class Store {
     this.applyPrefs(undefined);
     await Promise.all([
       bridge.on("daemon:up", () => void this.refresh()),
-      bridge.on("daemon:down", () => this.set({ daemon: "down", state: undefined, traffic: undefined, protection: undefined })),
+      bridge.on("daemon:down", () => this.set({ daemon: "down", state: undefined, traffic: undefined, protection: undefined, helper: undefined })),
       bridge.on("daemon:state", (d) => this.onState(d as EngineState)),
       bridge.on("daemon:traffic", (d) => this.set({ traffic: d as Traffic })),
       bridge.on("daemon:subscription", () => void this.refreshLists()),
       bridge.on("daemon:warning", () => void this.refreshStatus()),
       bridge.on("daemon:protection", (d) => this.set({ protection: d as ProtectionView })),
+      bridge.on("daemon:helper", (d) => this.set({ helper: d as HelperStatus })),
       bridge.on("daemon:notify", (d) => this.onNotify(d as DaemonNotice)),
       // A settings change made in either window: the core announces it to both.
       bridge.on("ui:settings", (d) => this.onSettings(d as Settings)),
@@ -217,7 +221,7 @@ export class Store {
 
   async refresh(): Promise<void> {
     try {
-      const [state, p, s, settings, info, protection] = await Promise.all([
+      const [state, p, s, settings, info, protection, helper] = await Promise.all([
         this.bridge.get<EngineState>("status"),
         this.bridge.get<{ profiles: ProfileInfo[] }>("profiles"),
         this.bridge.get<{ subscriptions: SubscriptionInfo[] }>("subscriptions"),
@@ -225,8 +229,10 @@ export class Store {
         this.bridge.get<Info>("info"),
         // A daemon without protection (or a failure here) leaves the popup as it was.
         this.bridge.get<ProtectionView>("protection").catch((): undefined => undefined),
+        // Same for the service status: an older daemon has no such route.
+        this.bridge.get<HelperStatus>("helper").catch((): undefined => undefined),
       ]);
-      this.set({ daemon: "up", state, profiles: p.profiles, subscriptions: s.subscriptions, settings, info, protection });
+      this.set({ daemon: "up", state, profiles: p.profiles, subscriptions: s.subscriptions, settings, info, protection, helper });
       this.applyPrefs(settings);
     } catch (e) {
       this.fail(e);

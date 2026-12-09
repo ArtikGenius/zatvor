@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Bridge } from "./bridge";
 import { Store } from "./store";
-import type { Settings } from "./types";
+import type { HelperStatus, Settings } from "./types";
 
 // The store runs in node here: the little of the DOM it touches is a stub.
 beforeEach(() => {
@@ -25,7 +25,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
 
 /** A bridge whose daemon holds `current` settings and whose events the test fires. */
 function rig() {
-  const daemon = { current: settings() };
+  const daemon: { current: Settings; helper?: HelperStatus } = { current: settings() };
   const handlers = new Map<string, (d: unknown) => void>();
   const puts: Settings[] = [];
   const bridge = {
@@ -41,6 +41,9 @@ function rig() {
           return { ...daemon.current };
         case "info":
           return {};
+        case "helper":
+          if (daemon.helper) return daemon.helper;
+          break;
       }
       throw new Error(path);
     },
@@ -85,5 +88,27 @@ describe("settings changed in the other window", () => {
     expect(r.puts[0].ui.theme).toBe("dark");
     expect(r.puts[0].devTools).toBe(true);
     expect(store.snap.settings?.ui.theme).toBe("dark");
+  });
+});
+
+describe("the helper status", () => {
+  it("is read at the start, and replaced by the daemon:helper event", async () => {
+    const r = rig();
+    r.daemon.helper = { state: "ok", version: "0.1.0" };
+    const store = new Store();
+    await store.init(r.bridge);
+    expect(store.snap.helper).toEqual({ state: "ok", version: "0.1.0" });
+    r.handlers.get("daemon:helper")!({ state: "stopped" });
+    expect(store.snap.helper?.state).toBe("stopped");
+    r.handlers.get("daemon:down")!({});
+    expect(store.snap.helper).toBeUndefined();
+  });
+
+  it("an older daemon without GET helper leaves it unknown", async () => {
+    const r = rig();
+    const store = new Store();
+    await store.init(r.bridge);
+    expect(store.snap.daemon).toBe("up");
+    expect(store.snap.helper).toBeUndefined();
   });
 });

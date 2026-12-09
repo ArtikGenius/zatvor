@@ -1,4 +1,4 @@
-import { buildChecks, type CheckItem } from "../checks";
+import { buildChecks, helperItem, type CheckItem } from "../checks";
 import { formatWhen } from "../format";
 import { getLang, t } from "../i18n";
 import { protectionOnly } from "../protection";
@@ -51,7 +51,7 @@ export function snapChecks(snap: Snapshot): CheckItem[] {
 /** Проверка: every check with its last result and time, and "Проверить сейчас". */
 export function Checks({ snap }: { snap: Snapshot }) {
   const now = useNow();
-  const items = snapChecks(snap);
+  const items = [...snapChecks(snap), helperItem(snap.helper)];
   return (
     <>
       <div class="page-head">

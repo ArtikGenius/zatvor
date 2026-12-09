@@ -345,7 +345,8 @@ pub fn show_panel(app: &AppHandle) {
     }
 }
 
-/// Whether any group of a protection view is frozen (state "suspect").
+/// Whether any group of a protection view is held (state "suspect"): frozen, or
+/// with its network cut (isolation "cut"), which also needs the user's eye.
 fn any_frozen(view: &Value) -> bool {
     view["groups"].as_array().is_some_and(|gs| gs.iter().any(|g| g["state"] == "suspect"))
 }
@@ -612,6 +613,9 @@ mod tests {
         let v = |states: &[&str]| serde_json::json!({"groups": states.iter().map(|s| serde_json::json!({"state": s})).collect::<Vec<_>>()});
         assert!(any_frozen(&v(&["ok", "suspect"])));
         assert!(!any_frozen(&v(&["ok", "paused", "closed", "checking"])));
+        // A group whose network is cut and nothing frozen is still "suspect".
+        let cut = serde_json::json!({"groups": [{"state": "suspect", "isolation": "cut", "level": "cut"}]});
+        assert!(any_frozen(&cut));
         assert!(!any_frozen(&v(&[])));
         assert!(!any_frozen(&serde_json::json!({})));
         assert!(!any_frozen(&Value::Null));

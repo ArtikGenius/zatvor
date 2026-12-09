@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { buildChecks } from "./checks";
+import { buildChecks, helperItem } from "./checks";
 import { setLang } from "./i18n";
 import type { CheckView, ProtectionView } from "./types";
 
@@ -107,5 +107,21 @@ describe("checks", () => {
     expect(byId(only(ck("ok", { value: "1.2.3.4", country: "NL" }))).dns).toMatchObject({ tone: "ok", text: "DNS-сервер Windows: 1.2.3.4, Нидерланды" });
     expect(byId(only(ck("unknown"))).dns).toMatchObject({ tone: "unknown" });
     expect(byId(only(ck("ok", { value: "95.1.1.1", country: "RU" })), true).dns.text).not.toContain("95.1.1.1");
+  });
+});
+
+describe("the service row", () => {
+  it("says what the service does, in Russian", () => {
+    setLang("ru");
+    expect(helperItem({ state: "ok", version: "0.4.0" })).toMatchObject({ id: "helper", title: "Служба Затвора", tone: "ok", text: "Работает, версия 0.4.0" });
+    expect(helperItem({ state: "ok" }).text).toBe("Работает");
+    expect(helperItem({ state: "absent", reason: "safe_mode" })).toMatchObject({ tone: "info", text: "Не установлена (портативная версия)" });
+    expect(helperItem({ state: "stopped" })).toMatchObject({ tone: "warn", text: "Остановлена" });
+    expect(helperItem({ state: "version" }).text).toBe("Другой версии — переустановите Затвор");
+    expect(helperItem({ state: "error" }).text).toBe("Не отвечает");
+  });
+  it("an unknown status reads as not installed, never as running", () => {
+    setLang("en");
+    expect(helperItem(undefined)).toMatchObject({ tone: "info", text: "Not installed (portable version)" });
   });
 });

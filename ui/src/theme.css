@@ -535,6 +535,16 @@ p {
 .app-state {
   text-align: right;
 }
+.app-state-block {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-end;
+  text-align: right;
+}
+.app-hint {
+  font-size: 12px;
+}
 .tone-ok {
   color: var(--ok);
 }

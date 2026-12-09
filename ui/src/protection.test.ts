@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { setLang } from "./i18n";
-import { appRow, checksLine, formatAgo, formatCountdown, frozenGroups, processes, reasonText, ruleText, warningText } from "./protection";
+import { appRow, checksLine, cutErrorText, cutOnlyGroups, onlyCut, formatAgo, formatCountdown, frozenGroups, processes, reasonText, ruleText, warningText } from "./protection";
 import { formatClock } from "./format";
 import type { AppView, GroupView, ProtectionView } from "./types";
 
@@ -164,5 +164,44 @@ describe("checks line and ago", () => {
     setLang("ru");
     expect(formatAgo(40_000, "ru")).toBe("40 с");
     expect(formatAgo(125_000, "ru")).toBe("2 мин");
+  });
+});
+
+describe("network blocks (stage 3a)", () => {
+  const grp = (over: Partial<GroupView>): GroupView => ({ id: "g", name: "G", state: "suspect", since: "2026-12-08T10:00:00Z", reason: "tunnel_down", apps: [], ...over });
+  const view = (groups: GroupView[]) => ({ enabled: true, mode: "tunnel", groups }) as ProtectionView;
+
+  it("app rows, Russian", () => {
+    setLang("ru");
+    expect(appRow(app({ status: "cut" }))).toEqual({ text: "сеть отключена", tone: "ok" });
+    expect(appRow(app({ status: "proxy_only" })).text).toBe("только через Затвор");
+    expect(appRow(app({ status: "needs_devtools" }))).toEqual({ text: "нужна маршрутизация для инструментов", tone: "warn" });
+    expect(appRow(app({ status: "not_blockable_args" })).text).toBe("будет заморожена: выбрана по аргументам");
+    expect(appRow(app({ status: "close_pending" })).text).toBe("Не закрылась: ждёт ответа в окне программы");
+  });
+
+  it("app rows, English", () => {
+    setLang("en");
+    expect(appRow(app({ status: "cut" })).text).toBe("network cut");
+    expect(appRow(app({ status: "needs_devtools" })).text).toBe("needs routing for developer tools");
+  });
+
+  it("the cut popup is for groups that are cut and not frozen, in any mix of cut groups only", () => {
+    expect(onlyCut(view([grp({ isolation: "cut" })]))).toBe(true);
+    expect(cutOnlyGroups(view([grp({ isolation: "cut" }), grp({ id: "h", state: "ok" })])).map((g) => g.id)).toEqual(["g"]);
+    // block+freeze and freeze keep the stage 2 popup
+    expect(onlyCut(view([grp({ isolation: "cut+frozen" })]))).toBe(false);
+    expect(onlyCut(view([grp({ isolation: "frozen" })]))).toBe(false);
+    expect(onlyCut(view([grp({ isolation: "" })]))).toBe(false);
+    expect(onlyCut(view([grp({ isolation: "cut" }), grp({ id: "h", isolation: "frozen" })]))).toBe(false);
+    expect(onlyCut(view([grp({ isolation: "cut", state: "ok" })]))).toBe(false);
+    expect(onlyCut(undefined)).toBe(false);
+  });
+
+  it("why the cut failed", () => {
+    setLang("ru");
+    expect(cutErrorText("helper_unavailable")).toContain("служба Затвора недоступна");
+    expect(cutErrorText("")).toBe("");
+    expect(cutErrorText(undefined)).toBe("");
   });
 });

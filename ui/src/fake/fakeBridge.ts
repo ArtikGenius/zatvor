@@ -12,6 +12,7 @@ import type {
   Diff,
   EngineState,
   GroupView,
+  HelperStatus,
   ImportResult,
   LatencyResult,
   ProfileInfo,
@@ -51,6 +52,9 @@ export const SCENARIOS = [
   "user-paused",
   "paused",
   "paused-kept",
+  // Stage 3a: the network cut (OnProblem "block"): the cut popup, and the rows the blocks add.
+  "cut",
+  "protected-blocks",
   // The same two in the safe (portable) build: nothing is really frozen.
   "protected-safe",
   "paused-safe",
@@ -155,6 +159,7 @@ const FAKE_APPS: CatalogApp[] = (
 /** The daemon's checks of a PUT protection (internal/protect Validate), as far as the page's tests need. */
 function validateProtection(p: ProtectionConfig): ApiError | undefined {
   if (p.onQuit !== undefined && !["close", "keep", "resume"].includes(p.onQuit)) return { code: "bad_request", message: "bad onQuit" };
+  if (p.onProblem !== undefined && p.onProblem !== ("" as string) && !["block", "block+freeze", "freeze"].includes(p.onProblem)) return { code: "bad_request", message: "bad onProblem" };
   const ids = new Set(FAKE_APPS.map((a) => a.id));
   for (const g of p.groups) {
     for (const a of g.apps) {
@@ -313,6 +318,8 @@ interface Script {
   gateway?: string;
   protection?: ProtectionView;
   rules?: ProtectionRule[];
+  /** The service status GET helper answers with; by default the safe build has none and the live one works. */
+  helper?: HelperStatus;
   devTools: boolean;
   down?: boolean;
   traffic?: boolean;
@@ -462,6 +469,40 @@ function script(s: Scenario): Script {
         rules: [TUNNEL_RULE],
       };
     }
+    case "cut": {
+      const g = group(
+        "g1",
+        "Claude",
+        [app("claude", "Claude", "cut", 1), app("claude-code", "Claude Code", "cut", 3), app("codex", "Codex", "not_running", 0)],
+        { state: "suspect", since: iso(-18_000), reason: "tunnel_down", isolation: "cut", level: "cut" },
+      );
+      return {
+        state: base("degraded", { profile: "p1" }),
+        devTools: false,
+        protection: protectionView([g], { checks: { ...protectionView([]).checks, tunnel: ck("bad") } }),
+        rules: [TUNNEL_RULE],
+      };
+    }
+    case "protected-blocks":
+      return {
+        state: connected(),
+        devTools: false,
+        traffic: true,
+        protection: protectionView([
+          group(
+            "g1",
+            "Claude",
+            [
+              app("claude", "Claude", "proxy_only", 1),
+              app("codex", "Codex", "needs_devtools", 1),
+              app("cursor", "Cursor", "not_blockable_args", 2),
+              app("claude-code", "Claude Code", "close_pending", 1),
+            ],
+            { level: "proxy-only" },
+          ),
+        ]),
+        rules: [TUNNEL_RULE],
+      };
     case "protection-only": {
       const apps = [app("claude", "Claude", "running", 1), app("chatgpt", "ChatGPT", "running", 1), app("codex-term", "Codex в терминале", "bypass", 1)];
       const base_ = protectionView([group("g1", "Claude и ChatGPT", apps)], { mode: "protection-only" });
@@ -662,6 +703,8 @@ export function fakeBridge(name: string): Bridge {
           return { ...cfg } as T;
         case "devtools":
           return { on: cfg.devTools, targets: cfg.devTools ? TARGETS : [] } as T;
+        case "helper":
+          return (sp.helper ?? (sp.state.safe ? { state: "absent", reason: "safe_mode", since: iso(-MIN) } : { state: "ok", version: "0.1.0", since: iso(-MIN) })) as T;
         case "protection":
           if (!prot) throw { code: "not_found", message: "no protection" } satisfies ApiError;
           return prot as T;
@@ -767,7 +810,14 @@ export function fakeBridge(name: string): Bridge {
             ...prot,
             groups: prot.groups.map((g) =>
               g.state === "suspect"
-                ? { ...g, state: "closed" as const, closeAt: undefined, reason: "closed_by_user", apps: g.apps.map((a) => (a.status === "frozen" ? { ...a, status: "closed" as const, procs: 0 } : a)) }
+                ? {
+                    ...g,
+                    state: "closed" as const,
+                    closeAt: undefined,
+                    reason: "closed_by_user",
+                    isolation: "" as const,
+                    apps: g.apps.map((a) => (a.status === "frozen" || a.status === "cut" ? { ...a, status: "closed" as const, procs: 0 } : a)),
+                  }
                 : g,
             ),
           }) as T;

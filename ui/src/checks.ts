@@ -5,7 +5,7 @@
 import { countryName, type Lang } from "./format";
 import { t } from "./i18n";
 import { countryFrom, shown } from "./protectionEdit";
-import type { CheckView, EngineState, ProtectionView, TraceView } from "./types";
+import type { CheckView, EngineState, HelperStatus, ProtectionView, TraceView } from "./types";
 
 export type CheckTone = "ok" | "warn" | "bad" | "unknown" | "info";
 
@@ -15,7 +15,7 @@ export interface CheckRow {
 }
 
 export interface CheckItem {
-  id: "route" | "ipv4" | "ipv6" | "tz" | "dns";
+  id: "route" | "ipv4" | "ipv6" | "tz" | "dns" | "helper";
   title: string;
   text: string;
   tone: CheckTone;
@@ -205,4 +205,16 @@ function resolverItem(p: ProtectionView, hide: boolean, lang: Lang): CheckItem {
 /** The five checks in the order of the Overview card. */
 export function buildChecks(p: ProtectionView | undefined, st: EngineState | undefined, lang: Lang, hide: boolean): CheckItem[] {
   return [routeItem(p, lang, hide), ipv4Item(p, st, hide, lang), ipv6Item(p), tzItem(p, lang), dnsItem(p, hide, lang)];
+}
+
+/**
+ * The «Служба Затвора» row of Проверка: whether the privileged service that cuts
+ * an app's network is working. Not a verdict on the address, so a missing
+ * service is a note (portable) or a warning (installed but not answering), never "bad".
+ */
+export function helperItem(h: HelperStatus | undefined): CheckItem {
+  const state = h?.state ?? "absent";
+  const tone: CheckTone = state === "ok" ? "ok" : state === "absent" ? "info" : "warn";
+  const text = state === "ok" && h?.version ? t("chk.helper.ok.version", { version: h.version }) : t(`chk.helper.${state}`);
+  return { id: "helper", title: t("chk.helper"), text, tone, at: undefined };
 }

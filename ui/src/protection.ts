@@ -34,6 +34,16 @@ export function appRow(app: AppView, lang: Lang = getLang()): { text: string; to
       return { text: t("protect.app.bypass"), tone: "warn" };
     case "freeze_failed":
       return { text: t("protect.app.freeze_failed"), tone: "warn" };
+    case "cut":
+      return { text: t("protect.app.cut"), tone: "ok" };
+    case "proxy_only":
+      return { text: t("protect.app.proxy_only"), tone: "ok" };
+    case "needs_devtools":
+      return { text: t("protect.app.needs_devtools"), tone: "warn" };
+    case "not_blockable_args":
+      return { text: t("protect.app.not_blockable_args"), tone: "warn" };
+    case "close_pending":
+      return { text: t("protect.app.close_pending"), tone: "warn" };
     default:
       return { text: t("protect.app.not_running"), tone: "muted" };
   }
@@ -42,6 +52,25 @@ export function appRow(app: AppView, lang: Lang = getLang()): { text: string; to
 /** The groups that are frozen now (state "suspect"). */
 export function frozenGroups(v: ProtectionView | undefined): GroupView[] {
   return v?.groups.filter((g) => g.state === "suspect") ?? [];
+}
+
+/**
+ * The groups whose network is cut and nothing is frozen: nothing counts down
+ * for them (OnProblem "block"), so they get the cut popup, not the paused one.
+ */
+export function cutOnlyGroups(v: ProtectionView | undefined): GroupView[] {
+  return frozenGroups(v).filter((g) => g.isolation === "cut");
+}
+
+/** The popup for a cut group: every group that is held is cut only, none frozen. */
+export function onlyCut(v: ProtectionView | undefined): boolean {
+  const held = frozenGroups(v);
+  return held.length > 0 && held.every((g) => g.isolation === "cut");
+}
+
+/** Why a group's network could not be cut, in words; "" when it could, or for a code nobody wrote text for. */
+export function cutErrorText(code: string | undefined): string {
+  return code ? t(`protect.cutError.${code}`) : "";
 }
 
 const SEC_FORMS: Record<Lang, [string, string, string]> = {

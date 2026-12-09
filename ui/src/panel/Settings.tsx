@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { SafeBadge } from "../popup/SafeBadge";
 import { Toggle } from "../popup/Toggle";
 import { EMPTY_PROTECTION, store, type Failure, type Snapshot } from "../store";
-import type { OnQuit, ProtectionConfig, Settings as SettingsData } from "../types";
+import type { OnProblem, OnQuit, ProtectionConfig, Settings as SettingsData } from "../types";
 import { FailureBox } from "./Apps";
 import { Modal } from "./Modal";
 
@@ -31,17 +31,19 @@ function Choice<T extends string>({
   value,
   options,
   onPick,
+  disabled,
 }: {
   name: string;
   value: T;
   options: [T, string][];
   onPick: (v: T) => void;
+  disabled?: boolean;
 }) {
   return (
     <div class="choices" role="radiogroup" aria-label={name}>
       {options.map(([v, label]) => (
         <label class="radio" key={v}>
-          <input type="radio" name={name} checked={value === v} onChange={() => onPick(v)} />
+          <input type="radio" name={name} checked={value === v} disabled={disabled} onChange={() => onPick(v)} />
           <span>{label}</span>
         </label>
       ))}
@@ -70,6 +72,11 @@ function ProtectionSettings({ snap }: { snap: Snapshot }) {
   };
   const closeAfter = cfg.closeAfterSec > 0 ? cfg.closeAfterSec : 60;
   const onQuit: OnQuit = cfg.onQuit === "keep" || cfg.onQuit === "resume" ? cfg.onQuit : "close";
+  const onProblem: OnProblem = cfg.onProblem === "block+freeze" || cfg.onProblem === "freeze" ? cfg.onProblem : "block";
+  // Cutting the network needs the service: without it every value acts as "freeze", so the choice is off and says why.
+  // No answer yet (an older daemon) is treated as unavailable too.
+  const helperState = snap.helper?.state ?? "absent";
+  const onProblemOff = helperState === "ok" ? "" : t(`set.onproblem.off.${helperState}`);
   const profiles = snap.profiles.filter((p) => !p.disabled);
   const picked = new Set(cfg.failover.profiles);
   return (
@@ -99,6 +106,31 @@ function ProtectionSettings({ snap }: { snap: Snapshot }) {
             }}
           />
         </Row>
+        <div class="setting setting-wide" id="onproblem">
+          <div class="setting-text">
+            <div class="row-title" id="onproblem-title">
+              {t("set.onproblem")}
+            </div>
+            <p class="muted">{t("set.onproblem.text")}</p>
+            {onProblemOff && (
+              <p class="muted" id="onproblem-off" role="note">
+                {onProblemOff}
+              </p>
+            )}
+          </div>
+          <Choice
+            key={`onproblem${reset}`}
+            name={t("set.onproblem")}
+            value={onProblem}
+            disabled={!!onProblemOff || saving}
+            options={[
+              ["block", t("set.onproblem.block")],
+              ["block+freeze", t("set.onproblem.block+freeze")],
+              ["freeze", t("set.onproblem.freeze")],
+            ]}
+            onPick={(v) => void save((c) => ({ ...c, onProblem: v }))}
+          />
+        </div>
         <Row title={t("set.close")} text={t("set.close.text")}>
           <Choice
             key={`close${reset}`}

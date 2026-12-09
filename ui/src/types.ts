@@ -162,6 +162,8 @@ export interface ProtectionConfig {
   keepFrozen: boolean;
   /** What quitting Zatvor does with apps that are paused: "close" (default), "keep" or "resume". */
   onQuit?: OnQuit;
+  /** What a failed check does while the service works; "" reads as "block". */
+  onProblem?: OnProblem;
   closeAfterSec: number;
   groups: GroupConfig[];
   trusted: TrustedNet[];
@@ -169,6 +171,17 @@ export interface ProtectionConfig {
 }
 
 export type OnQuit = "close" | "keep" | "resume";
+
+export type OnProblem = "block" | "block+freeze" | "freeze";
+
+/** GET /v1/helper and the "helper" event (internal/sysapi HelperStatus): the privileged service as zatvord sees it. */
+export interface HelperStatus {
+  state: "ok" | "absent" | "stopped" | "version" | "error";
+  version?: string;
+  since?: string;
+  /** A stable code (helper.reason.<code>): safe_mode, untrusted_server, ... */
+  reason?: string;
+}
 
 /** A catalog app of GET apps. */
 export interface CatalogApp {
@@ -220,7 +233,19 @@ export interface DevTarget {
 }
 
 /** An app's status in a group (internal/protect AppView.Status). */
-export type AppStatus = "running" | "not_running" | "frozen" | "closed" | "elevated" | "bypass" | "freeze_failed";
+export type AppStatus =
+  | "running"
+  | "not_running"
+  | "frozen"
+  | "closed"
+  | "elevated"
+  | "bypass"
+  | "freeze_failed"
+  | "cut"
+  | "proxy_only"
+  | "needs_devtools"
+  | "not_blockable_args"
+  | "close_pending";
 
 export interface AppView {
   id: string;
@@ -244,6 +269,14 @@ export interface GroupView {
   /** A stable reason code (protect.reason.<code>). */
   reason: string;
   kept?: boolean;
+  /** How the group is held now: its network cut through the service, frozen, both, or neither (""/absent). */
+  isolation?: "cut" | "frozen" | "cut+frozen" | "";
+  /** The block the service confirmed: "none", "proxy-only" or "cut". */
+  level?: "" | "none" | "proxy-only" | "cut";
+  /** Why the network could not be cut, so the group was frozen instead. */
+  cutError?: "helper_unavailable" | "helper_timeout" | "helper_failed" | "";
+  /** A polite close is waiting for the apps to exit. */
+  closing?: boolean;
   apps: AppView[];
 }
 

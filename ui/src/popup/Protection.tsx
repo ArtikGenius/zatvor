@@ -3,6 +3,7 @@ import { formatClock } from "../format";
 import { appRow, reasonText, ruleText, warningText } from "../protection";
 import { store, type Snapshot } from "../store";
 import type { AppView, ProtectionView } from "../types";
+import { Toggle } from "./Toggle";
 
 /** "Под защитой: <rule text>" (the rules of the groups, one phrase each). */
 function underLine(snap: Snapshot, prot: ProtectionView): string {
@@ -43,6 +44,19 @@ export function ProtectionWarnings({ prot }: { prot: ProtectionView }) {
 function Row({ app, paused }: { app: AppView; paused: boolean }) {
   // During a user pause nothing is checked, so a running app is just unprotected.
   const r = paused && (app.status === "running" || app.status === "bypass") ? { text: t("protect.app.unprotected"), tone: "warn" } : appRow(app);
+  if (!paused && app.status === "needs_devtools") {
+    // D5: no network until developer-tool routing is on; the switch is that one click.
+    return (
+      <div class="app-row" data-status="needs_devtools">
+        <span class="app-name">{app.name}</span>
+        <span class="app-state-block">
+          <span class={`app-state tone-${r.tone}`}>{r.text}</span>
+          <span class="muted app-hint">{t("protect.app.needs_devtools.hint")}</span>
+        </span>
+        <Toggle id={`routing-${app.id}`} on={false} label={t("protect.app.needs_devtools.switch")} onClick={() => void store.setDevTools(true)} />
+      </div>
+    );
+  }
   return (
     <div class="app-row">
       <span class="app-name">{app.name}</span>

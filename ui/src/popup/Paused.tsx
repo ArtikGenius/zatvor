@@ -1,6 +1,6 @@
 import { formatClock } from "../format";
 import { getLang, t } from "../i18n";
-import { appRow, formatCountdown, frozenGroups, reasonHint, reasonText } from "../protection";
+import { appRow, cutErrorText, formatCountdown, frozenGroups, onlyCut, reasonHint, reasonText } from "../protection";
 import { store, type Snapshot } from "../store";
 import { useNow } from "../useNow";
 import { Header } from "./Header";
@@ -12,6 +12,10 @@ const RING = 386.4;
 /**
  * The popup while a group is frozen: the countdown to the close, why, what is
  * paused, and the three choices. Opens by itself when a group freezes.
+ *
+ * While every held group is only cut (OnProblem "block": network off, apps
+ * open) nothing counts down and nothing is frozen: the popup says the network
+ * is cut and offers one button, a polite close.
  */
 export function Paused({ snap }: { snap: Snapshot }) {
   const now = useNow(1000);
@@ -22,7 +26,10 @@ export function Paused({ snap }: { snap: Snapshot }) {
   const timed = groups.filter((g) => g.closeAt);
   const next = timed.reduce<string | undefined>((best, g) => (best === undefined || Date.parse(g.closeAt!) < Date.parse(best) ? g.closeAt : best), undefined);
   const unkept = groups.filter((g) => g.closeAt && !g.kept);
-  const cd = next ? formatCountdown(next, now, lang) : undefined;
+  const cut = onlyCut(prot);
+  const closing = groups.some((g) => g.closing);
+  const cutError = cutErrorText(groups.find((g) => g.cutError)?.cutError);
+  const cd = next && !cut ? formatCountdown(next, now, lang) : undefined;
   const total = first.closeAt ? Math.max(1, Date.parse(first.closeAt) - Date.parse(first.since)) : 1;
   const share = next ? Math.min(1, Math.max(0, (Date.parse(next) - now) / total)) : 1;
   const reasonLine = reasonText(first.reason, formatClock(first.since, lang));
@@ -50,7 +57,7 @@ export function Paused({ snap }: { snap: Snapshot }) {
               height="112"
               viewBox="0 0 128 128"
               role="img"
-              aria-label={cd ? t("protect.frozen.ring", { n: cd.value, unit: cd.unit }) : t("protect.frozen.ring.kept")}
+              aria-label={cut ? t("protect.cut.ring") : cd ? t("protect.frozen.ring", { n: cd.value, unit: cd.unit }) : t("protect.frozen.ring.kept")}
             >
               <defs>
                 <clipPath id="iris-clip">
@@ -88,13 +95,23 @@ export function Paused({ snap }: { snap: Snapshot }) {
           <div class="hero-text">
             <div class="state-line">
               <span class="dot" />
-              {t("protect.frozen.label")}
+              {t(cut ? "protect.cut.label" : "protect.frozen.label")}
             </div>
             <div class="headline-big" id="frozen-reason">
-              {reasonLine}
+              {cut ? t("protect.cut.headline") : reasonLine}
             </div>
+            {cut && reasonLine && (
+              <div class="text2" id="cut-reason">
+                {reasonLine}
+              </div>
+            )}
             {connLine && <div class="text2">{connLine}</div>}
-            <div class="muted">{t(unkept.length > 0 ? "protect.frozen.willclose" : "protect.frozen.kept")}</div>
+            <div class="muted">{cut ? t("protect.cut.text") : t(unkept.length > 0 ? "protect.frozen.willclose" : "protect.frozen.kept")}</div>
+            {cutError && (
+              <div class="muted" id="cut-error">
+                {cutError}
+              </div>
+            )}
           </div>
         </section>
         <section class="protection">
@@ -117,21 +134,27 @@ export function Paused({ snap }: { snap: Snapshot }) {
               {t("protect.reconnect")}
             </button>
           )}
-          <div class="paused-pair">
-            <button
-              class="big"
-              id="keep"
-              disabled={unkept.length === 0}
-              onClick={() => {
-                for (const g of unkept) void store.keepFrozen(g.id);
-              }}
-            >
-              {t("protect.keep")}
+          {cut ? (
+            <button class="big big-danger" id="close-now" disabled={closing || !!snap.busy["protect:close"]} onClick={() => void store.closeFrozen()}>
+              {closing ? t("protect.cut.closing") : t("protect.cut.close")}
             </button>
-            <button class="big big-danger" id="close-now" disabled={!!snap.busy["protect:close"]} onClick={() => void store.closeFrozen()}>
-              {t("protect.close")}
-            </button>
-          </div>
+          ) : (
+            <div class="paused-pair">
+              <button
+                class="big"
+                id="keep"
+                disabled={unkept.length === 0}
+                onClick={() => {
+                  for (const g of unkept) void store.keepFrozen(g.id);
+                }}
+              >
+                {t("protect.keep")}
+              </button>
+              <button class="big big-danger" id="close-now" disabled={!!snap.busy["protect:close"]} onClick={() => void store.closeFrozen()}>
+                {t("protect.close")}
+              </button>
+            </div>
+          )}
         </div>
       </main>
     </>

@@ -148,6 +148,36 @@ test("frozen apps: the paused popup", async ({ page }) => {
   await expect(page.locator("#paused button")).toHaveText(["Переподключить сейчас", "Не закрывать", "Закрыть сейчас"]);
 });
 
+test("a cut group: the network is off, no countdown, one polite «Закрыть программы»", async ({ page }) => {
+  await open(page, "cut");
+  await expect(page.locator("#paused")).toBeVisible();
+  await expect(page.locator(".state-line")).toHaveText("Сеть программ отключена");
+  await expect(page.locator("#frozen-reason")).toHaveText("Сеть программ отключена — VPN недоступен");
+  await expect(page.locator("#cut-reason")).toHaveText("Туннель упал в 21:41");
+  await expect(page.locator("#countdown")).toHaveCount(0);
+  await expect(page.locator("#paused")).not.toContainText("закрою программы");
+  expect(await rowText(page)).toEqual(["Claude сеть отключена", "Claude Code сеть отключена", "Codex не запущен"]);
+  await expect(page.locator("#keep")).toHaveCount(0);
+  await expect(page.locator("#paused button")).toHaveText(["Переподключить сейчас", "Закрыть программы"]);
+  await page.getByRole("button", { name: "Закрыть программы" }).click();
+  await expect(page.locator("#paused")).toHaveCount(0);
+  const closes = await posted(page, "protection/close");
+  expect(closes).toHaveLength(1);
+  expect(closes[0].body ?? null).toBeNull();
+});
+
+test("the blocks' rows: only through Zatvor, needs routing with a switch, frozen by arguments, close pending", async ({ page }) => {
+  await open(page, "protected-blocks");
+  await expect.poll(() => rowText(page)).toEqual([
+    "Claude только через Затвор",
+    "Codex нужна маршрутизация для инструментов Без «Маршрутизации для инструментов» у программы нет сети",
+    "Cursor будет заморожена: выбрана по аргументам",
+    "Claude Code Не закрылась: ждёт ответа в окне программы",
+  ]);
+  await page.getByRole("switch", { name: "Включить маршрутизацию для инструментов" }).click();
+  expect(await posted(page, "devtools")).toEqual([expect.objectContaining({ body: { on: true } })]);
+});
+
 test("safe mode: the paused and the protected popup say nothing is really frozen", async ({ page }) => {
   await open(page, "paused-safe");
   await expect(page.locator("#paused #safe-note")).toHaveText(ru["protect.safe"]);
@@ -234,7 +264,7 @@ test("a notice without text falls back to its kind's text, never a raw code", as
   await expect(page.locator("#toast")).toHaveText(ru["notice.freeze_failed"]);
 });
 
-for (const scenario of ["protected", "protected-safe", "pause-confirm", "user-paused", "paused", "paused-safe", "paused-kept", "protection-only", "elevated", "bypass", "giveup"]) {
+for (const scenario of ["protected", "protected-safe", "pause-confirm", "user-paused", "paused", "paused-safe", "paused-kept", "protection-only", "elevated", "bypass", "giveup", "cut", "protected-blocks"]) {
   test(`no-inline-style: ${scenario}`, async ({ page }) => {
     await open(page, scenario);
     await page.waitForTimeout(100);
@@ -243,7 +273,7 @@ for (const scenario of ["protected", "protected-safe", "pause-confirm", "user-pa
 }
 
 for (const scheme of ["dark", "light"] as const) {
-  for (const scenario of ["protected", "paused", "paused-safe"]) {
+  for (const scenario of ["protected", "paused", "paused-safe", "cut"]) {
     test(`screenshot protection ${scenario} ${scheme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: scheme, reducedMotion: "reduce" });
       await open(page, scenario);

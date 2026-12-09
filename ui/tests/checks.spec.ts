@@ -72,14 +72,15 @@ test("overview: no stats and no protection view show nothing of the health card"
 
 test("checks-unknown-grey: a check that could not run is grey with 'не удалось проверить', never green", async ({ page }) => {
   await panel(page, "checks-unknown", "checks");
-  const rows = page.locator(".check");
+  // The service row is not an address check: it reports on the service, not "unknown".
+  const rows = page.locator(".check:not(#check-helper)");
   await expect(rows).toHaveCount(5);
   for (const r of await rows.all()) {
     await expect(r).toHaveAttribute("data-tone", "unknown");
     await expect(r).toContainText(ru["chk.unknown"]);
     await expect(r.locator("svg")).toHaveAttribute("aria-label", ru["chk.status.unknown"]);
   }
-  await expect(page.locator("[data-tone=ok]")).toHaveCount(0);
+  await expect(page.locator("[data-tone=ok]:not(#check-helper)")).toHaveCount(0);
   // The overview card says the same.
   await page.goto("/panel.html?fake=checks-unknown#overview");
   await page.locator("#checks-card").waitFor();
@@ -368,6 +369,24 @@ test.describe("screenshots", () => {
         await expect(page).toHaveScreenshot(`${name}-${scheme}.png`);
       });
     }
+  }
+});
+
+test("Проверка: the service row follows the helper status", async ({ page }) => {
+  await panel(page, "checks-mixed", "checks");
+  const row = page.locator("#check-helper");
+  await expect(row.locator(".check-title")).toHaveText("Служба Затвора");
+  await expect(row).toContainText("Работает, версия 0.1.0");
+  const cases: [string, string, string][] = [
+    ["absent", "Не установлена (портативная версия)", "info"],
+    ["stopped", "Остановлена", "warn"],
+    ["version", "Другой версии — переустановите Затвор", "warn"],
+    ["error", "Не отвечает", "warn"],
+  ];
+  for (const [state, text, tone] of cases) {
+    await page.evaluate((s) => window.__fakeEmit?.("daemon:helper", { state: s }), state);
+    await expect(row).toContainText(text);
+    await expect(row).toHaveAttribute("data-tone", tone);
   }
 });
 

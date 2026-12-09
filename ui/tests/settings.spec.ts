@@ -245,6 +245,39 @@ for (const section of ["routing", "settings", "about"]) {
   });
 }
 
+test("«Когда что-то не так»: three choices saved as onProblem while the service works", async ({ page }) => {
+  await open(page, "guarded", "settings");
+  const group = page.getByRole("radiogroup", { name: "Когда что-то не так" });
+  await expect(group.getByRole("radio")).toHaveCount(3);
+  await expect(group.locator("label")).toHaveText(["Отключать сеть", "Отключать сеть и замораживать", "Только замораживать"]);
+  await expect(group.getByRole("radio", { name: "Отключать сеть", exact: true })).toBeChecked();
+  await expect(page.locator("#onproblem-off")).toHaveCount(0);
+  await group.getByRole("radio", { name: "Только замораживать" }).check();
+  await expect.poll(async () => ((await sent(page, "protection", "PUT")).at(-1)?.body as { onProblem?: string } | undefined)?.onProblem).toBe("freeze");
+  await group.getByRole("radio", { name: "Отключать сеть и замораживать" }).check();
+  await expect.poll(async () => ((await sent(page, "protection", "PUT")).at(-1)?.body as { onProblem?: string } | undefined)?.onProblem).toBe("block+freeze");
+});
+
+test("«Когда что-то не так» is off, with the reason, when the service is not ok", async ({ page }) => {
+  await open(page, "guarded", "settings");
+  const group = page.getByRole("radiogroup", { name: "Когда что-то не так" });
+  const cases: [string, string][] = [
+    ["absent", "Служба не установлена (портативная версия)"],
+    ["stopped", "Служба остановлена"],
+    ["version", "Служба другой версии — переустановите Затвор"],
+    ["error", "Служба не отвечает"],
+  ];
+  for (const [state, text] of cases) {
+    await page.evaluate((s) => window.__fakeEmit?.("daemon:helper", { state: s }), state);
+    await expect(page.locator("#onproblem-off")).toHaveText(text);
+    for (const r of await group.getByRole("radio").all()) await expect(r).toBeDisabled();
+  }
+  await page.evaluate(() => window.__fakeEmit?.("daemon:helper", { state: "ok", version: "0.1.0" }));
+  await expect(page.locator("#onproblem-off")).toHaveCount(0);
+  for (const r of await group.getByRole("radio").all()) await expect(r).toBeEnabled();
+  expect(await sent(page, "protection", "PUT")).toEqual([]);
+});
+
 test.describe("screenshots", () => {
   for (const scheme of ["dark", "light"] as const) {
     test(`screenshot settings ${scheme}`, async ({ page }) => {
