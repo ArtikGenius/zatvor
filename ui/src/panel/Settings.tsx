@@ -75,8 +75,10 @@ function ProtectionSettings({ snap }: { snap: Snapshot }) {
   const onProblem: OnProblem = cfg.onProblem === "block+freeze" || cfg.onProblem === "freeze" ? cfg.onProblem : "block";
   // Cutting the network needs the service: without it every value acts as "freeze", so the choice is off and says why.
   // No answer yet (an older daemon) is treated as unavailable too.
+  // "Portable version" is said only when the daemon says so (reason safe_mode).
   const helperState = snap.helper?.state ?? "absent";
-  const onProblemOff = helperState === "ok" ? "" : t(`set.onproblem.off.${helperState}`);
+  const portable = helperState === "absent" && snap.helper?.reason === "safe_mode";
+  const onProblemOff = helperState === "ok" ? "" : t(portable ? "set.onproblem.off.absent.safe_mode" : `set.onproblem.off.${helperState}`);
   const profiles = snap.profiles.filter((p) => !p.disabled);
   const picked = new Set(cfg.failover.profiles);
   return (

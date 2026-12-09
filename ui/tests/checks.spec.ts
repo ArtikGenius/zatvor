@@ -377,15 +377,17 @@ test("Проверка: the service row follows the helper status", async ({ pag
   const row = page.locator("#check-helper");
   await expect(row.locator(".check-title")).toHaveText("Служба Затвора");
   await expect(row).toContainText("Работает, версия 0.1.0");
-  const cases: [string, string, string][] = [
-    ["absent", "Не установлена (портативная версия)", "info"],
+  const cases: [string, string, string, string?][] = [
+    ["absent", "Не установлена (портативная версия)", "info", "safe_mode"],
+    ["absent", "Не установлена", "info"],
     ["stopped", "Остановлена", "warn"],
     ["version", "Другой версии — переустановите Затвор", "warn"],
     ["error", "Не отвечает", "warn"],
   ];
-  for (const [state, text, tone] of cases) {
-    await page.evaluate((s) => window.__fakeEmit?.("daemon:helper", { state: s }), state);
+  for (const [state, text, tone, reason] of cases) {
+    await page.evaluate(([s, r]) => window.__fakeEmit?.("daemon:helper", { state: s, reason: r }), [state, reason] as const);
     await expect(row).toContainText(text);
+    if (!reason) await expect(row).not.toContainText("портативная");
     await expect(row).toHaveAttribute("data-tone", tone);
   }
 });

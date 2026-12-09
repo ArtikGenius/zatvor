@@ -122,6 +122,14 @@ describe("the service row", () => {
   });
   it("an unknown status reads as not installed, never as running", () => {
     setLang("en");
-    expect(helperItem(undefined)).toMatchObject({ tone: "info", text: "Not installed (portable version)" });
+    expect(helperItem(undefined)).toMatchObject({ tone: "info", text: "Not installed" });
+  });
+  it("says portable only for the safe-mode reason", () => {
+    setLang("ru");
+    expect(helperItem({ state: "absent" })).toMatchObject({ tone: "info", text: "Не установлена" });
+    expect(helperItem({ state: "absent", reason: "dial_failed" }).text).toBe("Не установлена");
+    expect(helperItem({ state: "absent", reason: "safe_mode" }).text).toBe("Не установлена (портативная версия)");
+    setLang("en");
+    expect(helperItem({ state: "absent", reason: "safe_mode" }).text).toBe("Not installed (portable version)");
   });
 });

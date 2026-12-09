@@ -210,11 +210,17 @@ export function buildChecks(p: ProtectionView | undefined, st: EngineState | und
 /**
  * The «Служба Затвора» row of Проверка: whether the privileged service that cuts
  * an app's network is working. Not a verdict on the address, so a missing
- * service is a note (portable) or a warning (installed but not answering), never "bad".
+ * service is a note (not installed; "portable version" only when the daemon says
+ * so with reason safe_mode) or a warning (installed but not answering), never "bad".
  */
 export function helperItem(h: HelperStatus | undefined): CheckItem {
   const state = h?.state ?? "absent";
   const tone: CheckTone = state === "ok" ? "ok" : state === "absent" ? "info" : "warn";
-  const text = state === "ok" && h?.version ? t("chk.helper.ok.version", { version: h.version }) : t(`chk.helper.${state}`);
+  const text =
+    state === "ok" && h?.version
+      ? t("chk.helper.ok.version", { version: h.version })
+      : state === "absent" && h?.reason === "safe_mode"
+        ? t("chk.helper.absent.safe_mode")
+        : t(`chk.helper.${state}`);
   return { id: "helper", title: t("chk.helper"), text, tone, at: undefined };
 }

@@ -261,14 +261,15 @@ test("«Когда что-то не так»: three choices saved as onProblem w
 test("«Когда что-то не так» is off, with the reason, when the service is not ok", async ({ page }) => {
   await open(page, "guarded", "settings");
   const group = page.getByRole("radiogroup", { name: "Когда что-то не так" });
-  const cases: [string, string][] = [
-    ["absent", "Служба не установлена (портативная версия)"],
+  const cases: [string, string, string?][] = [
+    ["absent", "Служба не установлена (портативная версия)", "safe_mode"],
+    ["absent", "Служба не установлена"],
     ["stopped", "Служба остановлена"],
     ["version", "Служба другой версии — переустановите Затвор"],
     ["error", "Служба не отвечает"],
   ];
-  for (const [state, text] of cases) {
-    await page.evaluate((s) => window.__fakeEmit?.("daemon:helper", { state: s }), state);
+  for (const [state, text, reason] of cases) {
+    await page.evaluate(([s, r]) => window.__fakeEmit?.("daemon:helper", { state: s, reason: r }), [state, reason] as const);
     await expect(page.locator("#onproblem-off")).toHaveText(text);
     for (const r of await group.getByRole("radio").all()) await expect(r).toBeDisabled();
   }
