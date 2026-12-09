@@ -349,3 +349,34 @@ func TestCatalogBundledCodexBelongsToChatGPT(t *testing.T) {
 		t.Fatalf("chatgpt: %v", all)
 	}
 }
+
+// TestArgsOnlyTree: a tree whose root matched only through its command line
+// (an args rule, or an exe rule that also needs args) is ArgsOnly; one
+// matched by its path or exe name is not, also when an args rule of the
+// same app matches it too (stage 3a D3).
+func TestArgsOnlyTree(t *testing.T) {
+	cat := []catalog.App{{ID: "cc", Args: []string{"@anthropic-ai/claude-code"}, Paths: []string{`C:\Users\u\.local\bin\claude.exe`}}}
+	procs := []ptable.Proc{
+		pr(10, 1, 1, `C:\node\node.exe`, `node C:\npm\node_modules\@anthropic-ai\claude-code\cli.js`),
+		pr(11, 10, 2, `C:\Git\bin\git.exe`, `git status`),
+		pr(20, 1, 1, `C:\Users\u\.local\bin\claude.exe`, `claude @anthropic-ai/claude-code`),
+		pr(30, 1, 1, `C:\node\node.exe`, `node serve.js --port 1`),
+		pr(40, 1, 1, `C:\x\tool.exe`, `tool --x`),
+	}
+	got := Match(procs, []settings.Group{
+		grp("cat", settings.AppRef{Catalog: "cc"}),
+		grp("args", settings.AppRef{Args: "serve.js"}),
+		grp("both", settings.AppRef{Exe: "tool.exe", Args: "--x"}),
+	}, cat, Own{})
+	want := map[string]map[int]bool{"cat": {10: true, 20: false}, "args": {30: true}, "both": {40: true}}
+	for g, roots := range want {
+		if len(got[g]) != len(roots) {
+			t.Fatalf("%s: %d trees, want %d", g, len(got[g]), len(roots))
+		}
+		for _, tr := range got[g] {
+			if w, ok := roots[tr.Root.ID.PID]; !ok || tr.ArgsOnly != w {
+				t.Errorf("%s: root %d ArgsOnly=%v, want %v", g, tr.Root.ID.PID, tr.ArgsOnly, w)
+			}
+		}
+	}
+}

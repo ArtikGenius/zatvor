@@ -24,6 +24,12 @@ type Own struct {
 type Tree struct {
 	Root ptable.Proc
 	All  []ptable.Proc
+	// ArgsOnly: the root matched only through its command line (an args
+	// rule, or an exe or path rule that also needs args), never through its
+	// identity alone. Its executable cannot be blocked by path without
+	// blocking every other run of it (node.exe), so the tree is frozen
+	// instead (stage 3a D3).
+	ArgsOnly bool
 }
 
 // IsOwn reports whether p is one of Zatvor's own processes: a known ProcID,
@@ -81,6 +87,7 @@ func Match(procs []ptable.Proc, groups []settings.Group, cat []catalog.App, own 
 			rules = append(rules, refRules(ref, byID)...)
 		}
 		matched := make([]bool, len(procs))
+		ident := make([]bool, len(procs)) // matched by a rule without args
 		for i, p := range procs {
 			if isOwn[i] || claimed[i] {
 				continue
@@ -88,7 +95,10 @@ func Match(procs []ptable.Proc, groups []settings.Group, cat []catalog.App, own 
 			for _, r := range rules {
 				if r.matches(p) {
 					matched[i] = true
-					break
+					if !r.isArg && !r.both {
+						ident[i] = true
+						break
+					}
 				}
 			}
 		}
@@ -97,7 +107,7 @@ func Match(procs []ptable.Proc, groups []settings.Group, cat []catalog.App, own 
 			if !matched[i] || claimed[i] || hasMatchedAncestor(i, procs, byPID, matched, claimed, isOwn) {
 				continue
 			}
-			t := Tree{Root: procs[i]}
+			t := Tree{Root: procs[i], ArgsOnly: !ident[i]}
 			seen := map[int]bool{i: true}
 			stack := []int{i}
 			for len(stack) > 0 {
