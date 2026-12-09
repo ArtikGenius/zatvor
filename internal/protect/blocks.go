@@ -3,6 +3,7 @@ package protect
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -143,9 +144,11 @@ func fileExists(p string) bool {
 // blockState is the manager's side of the helper's blocks.
 type blockState struct {
 	// last is the set the helper last confirmed; known: the helper holds it
-	// (no call failed since), so an equal desired set needs no call.
+	// (no call failed since and the helper stayed up), so an equal desired
+	// set needs no call. paths are last's paths per group, lower-cased.
 	last  []sysapi.BlockRule
 	known bool
+	paths map[string]map[string]bool
 	// read: the blocks an earlier run left with the helper were read (or
 	// there is no way to read them). Nothing is sent before that, so a cut
 	// that outlived a crash is never lifted without a fresh ok verdict (K11).
@@ -193,26 +196,73 @@ func (m *Manager) wantLevel(g *group) hrules.Level {
 	return hrules.LevelNone
 }
 
-// heldLevel is g's level in the set the helper last confirmed.
+// heldLevel is g's level in the set the helper last confirmed (it may be
+// stale: see levelOf).
 func (m *Manager) heldLevel(g *group) hrules.Level {
-	for _, r := range m.blk.last {
-		if r.Group == g.cfg.ID {
-			return r.Level
-		}
-	}
-	return hrules.LevelNone
+	return ruleOf(m.blk.last, g.cfg.ID).Level
 }
 
-// covered: p's network is decided by the kernel for g now (a confirmed
-// level other than none and a path in the block), so neither bypass
-// detection nor freezing needs to look at it.
-func (m *Manager) covered(g *group, p sysapi.ProcID) bool {
-	return !g.argsOnly[p] && m.heldLevel(g) != hrules.LevelNone
+// confirmed: the set in last is what the helper holds now.
+func (m *Manager) confirmed() bool { return m.blk.known && m.helperOK() }
+
+// levelOf is g's level as far as the helper confirmed it: none while that
+// is in doubt.
+func (m *Manager) levelOf(g *group) hrules.Level {
+	if !m.confirmed() {
+		return hrules.LevelNone
+	}
+	return m.heldLevel(g)
+}
+
+// setLast records bs as the set the helper confirmed.
+func (m *Manager) setLast(bs []sysapi.BlockRule) {
+	m.blk.last, m.blk.known = bs, true
+	m.blk.paths = map[string]map[string]bool{}
+	for _, r := range bs {
+		set := map[string]bool{}
+		for _, p := range r.Paths {
+			set[strings.ToLower(p)] = true
+		}
+		m.blk.paths[r.Group] = set
+	}
+}
+
+// coveredAt: the kernel holds p at level lv for g now. That is the only
+// thing that spares a process the freeze (and bypass detection): the
+// helper is up and confirmed g's rule at lv with p's image among its
+// paths, p was not matched through its command line only, and for a cut
+// the connections of that path were reset after it joined. Any doubt is
+// "not covered" (fail closed).
+func (m *Manager) coveredAt(g *group, p ptable.Proc, lv hrules.Level) bool {
+	if p.Image == "" || g.argsOnly[p.ID] || m.levelOf(g) != lv {
+		return false
+	}
+	k := strings.ToLower(p.Image)
+	return m.blk.paths[g.cfg.ID][k] && (lv != hrules.LevelCut || g.resetPaths[k])
+}
+
+// covered: p's network is decided by the kernel for g now (cut or
+// proxy-only), so bypass detection need not look at it.
+func (m *Manager) covered(g *group, p ptable.Proc) bool {
+	return m.coveredAt(g, p, hrules.LevelCut) || m.coveredAt(g, p, hrules.LevelProxyOnly)
+}
+
+// cutComplete: g is confirmed cut and every path of its cut was reset.
+func (m *Manager) cutComplete(g *group) bool {
+	if m.levelOf(g) != hrules.LevelCut {
+		return false
+	}
+	for k := range m.blk.paths[g.cfg.ID] {
+		if !g.resetPaths[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // blockPathsOf are g's paths (D3): the catalog's installed executables,
-// exact-path rules and every image seen in its trees except those matched
-// through the command line only.
+// exact-path rules and the images seen in its trees inside the install
+// directory of the tree's root (R6-1).
 func (g *group) blockPathsOf() []string {
 	out := slices.Clone(g.static)
 	for _, p := range g.seen {
@@ -240,19 +290,39 @@ func (m *Manager) staticPaths(apps []settings.AppRef) []string {
 
 // notePaths remembers the images of g's processes (D3), on the scan that
 // sees them; they stay while the configuration does, so a relaunch is
-// blocked before the scan that sees it.
+// blocked before the scan that sees it. Only images inside the install
+// directory of their tree's root join (pathOK, R6-1): a shared tool the app
+// starts (git.exe, node.exe) is never blocked for everything else; it is
+// frozen on a cut and bypass-checked under proxy-only like any process the
+// kernel does not cover.
 func (g *group) notePaths() {
 	if g.seen == nil {
 		g.seen = map[string]string{}
 	}
 	for _, p := range g.procs {
-		if p.Image == "" || g.argsOnly[p.ID] {
+		if p.Image == "" || !g.pathOK[p.ID] || g.argsOnly[p.ID] || g.dropped[p.ID] {
 			continue
 		}
 		if k := strings.ToLower(p.Image); g.seen[k] == "" && blockablePath(p.Image) {
 			g.seen[k] = p.Image
 		}
 	}
+}
+
+// installDir is the directory of a tree root's image, lower-cased with a
+// trailing separator ("" when unknown).
+func installDir(image string) string {
+	image = strings.ReplaceAll(image, "/", `\`)
+	i := strings.LastIndex(image, `\`)
+	if i <= 0 {
+		return ""
+	}
+	return strings.ToLower(image[:i+1])
+}
+
+// inDir: image lies in dir (from installDir) or below it.
+func inDir(image, dir string) bool {
+	return dir != "" && strings.HasPrefix(strings.ToLower(strings.ReplaceAll(image, "/", `\`)), dir)
 }
 
 func (m *Manager) desiredSet() []sysapi.BlockRule {
@@ -287,16 +357,42 @@ func cutError(err error) string {
 	return cutErrFailed
 }
 
-// pushBlocks brings the helper to the desired set: it reads what an earlier
-// run left first (once), sends the set when it differs from the confirmed
-// one, and resets the connections of every group that became cut or whose
-// cut gained a path. Called with the lock held; each call is bounded by
-// helperTimeout.
+// pushBlocks brings the helper to the desired set (pushSet) and records,
+// for every group that should be cut and is not fully, why (cutErr).
 func (m *Manager) pushBlocks(now time.Time) error {
+	err := m.pushSet(now)
+	m.noteCutErrors(err)
+	return err
+}
+
+// noteCutErrors gives every group that should be cut but is not (fully)
+// covered the reason, unless it has one; with no helper installed there is
+// nothing to say (stage 2 as before).
+func (m *Manager) noteCutErrors(err error) {
+	if m.d.Blocker == nil || m.blk.quitting ||
+		(!m.helperOK() && m.d.Blocker.Status().State == sysapi.StatusAbsent) {
+		return
+	}
+	if err == nil {
+		err = errNotCut
+	}
+	for _, g := range m.groups {
+		if g.run == nil && g.cutErr == "" && m.wantLevel(g) == hrules.LevelCut && !m.cutComplete(g) {
+			g.cutErr = cutError(err)
+		}
+	}
+}
+
+// pushSet reads what an earlier run left first (once), sends the set when
+// it differs from the confirmed one or that is in doubt, and resets the
+// connections of every cut path that was not reset yet. Called with the
+// lock held; each call is bounded by helperTimeout.
+func (m *Manager) pushSet(now time.Time) error {
 	switch {
 	case m.blk.quitting:
 		return errBlocksQuitting
 	case !m.helperOK():
+		m.blk.known = false // what it holds when it is back is unknown
 		return sysapi.ErrHelperUnavailable
 	case now.Before(m.blk.retryAt):
 		return errBlocksLater
@@ -317,38 +413,39 @@ func (m *Manager) pushBlocks(now time.Time) error {
 			return err
 		}
 		prev := m.blk.last
-		m.blk.last, m.blk.known = want, true
+		m.setLast(want)
 		m.markResets(prev)
 	}
 	return m.resetConns(now)
 }
 
-// markResets flags each group whose cut is new or gained a path: its open
-// connections must be reset before it counts as cut.
+// markResets keeps, for each cut group, the reset paths still in its cut
+// (a cut that is new starts with none): a path that joined the cut covers
+// nothing until its group's connections are reset (D1 step 1).
 func (m *Manager) markResets(prev []sysapi.BlockRule) {
 	for _, g := range m.groups {
-		if g.run != nil {
+		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut || ruleOf(prev, g.cfg.ID).Level != hrules.LevelCut {
+			g.resetPaths = nil
 			continue
 		}
-		cur := ruleOf(m.blk.last, g.cfg.ID)
-		if cur.Level != hrules.LevelCut {
-			g.cut, g.needReset = false, false
-			continue
-		}
-		old := ruleOf(prev, g.cfg.ID)
-		if old.Level != hrules.LevelCut || slices.ContainsFunc(cur.Paths, func(p string) bool {
-			return !slices.ContainsFunc(old.Paths, func(q string) bool { return strings.EqualFold(p, q) })
-		}) {
-			g.needReset = true
+		cur := m.blk.paths[g.cfg.ID]
+		for k := range g.resetPaths {
+			if !cur[k] {
+				delete(g.resetPaths, k)
+			}
 		}
 	}
 }
 
-// resetConns resets the TCP connections of the groups that need it; a group
-// counts as cut only after its reset returned (D1 step 1).
+// resetConns resets the TCP connections of each cut group with a path that
+// was not reset yet; its paths count as cut only after the reset returned.
 func (m *Manager) resetConns(now time.Time) error {
 	for _, g := range m.groups {
-		if !g.needReset {
+		if g.run != nil || ruleOf(m.blk.last, g.cfg.ID).Level != hrules.LevelCut {
+			continue
+		}
+		cur := m.blk.paths[g.cfg.ID]
+		if !slices.ContainsFunc(slices.Collect(maps.Keys(cur)), func(k string) bool { return !g.resetPaths[k] }) {
 			continue
 		}
 		var pids []int
@@ -370,7 +467,7 @@ func (m *Manager) resetConns(now time.Time) error {
 				return err
 			}
 		}
-		g.needReset, g.cut = false, true
+		g.resetPaths = maps.Clone(cur)
 	}
 	return nil
 }
@@ -393,12 +490,12 @@ func (m *Manager) readHeld(now time.Time) error {
 		return err
 	}
 	m.blk.read = true
-	m.blk.last, m.blk.known = held, true
+	m.setLast(held)
+	m.markResets(nil) // a held cut is reset again before it covers anything
 	for _, g := range m.groups {
 		if g.run != nil || ruleOf(held, g.cfg.ID).Level != hrules.LevelCut {
 			continue
 		}
-		g.cut = true
 		st := g.fsm.View().State
 		if !g.running || st == fsm.StateOff || st == fsm.StatePaused || st == fsm.StateSuspect || st == fsm.StateClosed {
 			continue
@@ -425,10 +522,10 @@ func equalBlocks(a, b []sysapi.BlockRule) bool {
 }
 
 // syncBlocks brings the helper up to date at the end of a scan or command.
-// A failure leaves the blocks as the helper holds them; groups that are not
-// confirmed cut freeze on the next scan (applyProcs).
+// After a failure nothing counts as covered (levelOf); the processes of a
+// group that should be cut freeze on the next scan (applyProcs).
 func (m *Manager) syncBlocks(now time.Time) {
-	if m.d.Blocker != nil && !m.blk.quitting && m.helperOK() && !now.Before(m.blk.retryAt) {
+	if m.d.Blocker != nil {
 		_ = m.pushBlocks(now)
 	}
 	for _, g := range m.groups {
@@ -437,23 +534,26 @@ func (m *Manager) syncBlocks(now time.Time) {
 }
 
 // configureFSM sets g's close timer: with OnProblem "block" and a confirmed
-// cut nothing is closed automatically while nothing of the group but its
-// args-only processes is frozen (D1).
+// cut nothing is closed automatically while nothing of the group that the
+// cut covers is frozen (D1).
 func (m *Manager) configureFSM(g *group) {
 	keep := m.p.KeepFrozen || m.blockOnly(g) && !m.frozenCovered(g)
 	g.fsm.Configure(m.closeAfter(), keep)
 }
 
 // blockOnly: OnProblem "block" and g's cut is confirmed, so only processes
-// the cut cannot cover are frozen.
+// the cut does not cover are frozen.
 func (m *Manager) blockOnly(g *group) bool {
-	return g.cut && g.run == nil && m.onProblem() == settings.OnProblemBlock
+	return m.cuts(g) && m.onProblem() == settings.OnProblemBlock && m.levelOf(g) == hrules.LevelCut
 }
 
-// frozenCovered: a process of g that the cut covers is frozen (a fallback
-// freeze from before the cut was confirmed).
+// frozenCovered: a process of g that the cut covers now is frozen (a
+// fallback freeze from while the cut was in doubt).
 func (m *Manager) frozenCovered(g *group) bool {
-	return slices.ContainsFunc(m.d.Freezer.Frozen()[g.cfg.ID], func(id sysapi.ProcID) bool { return !g.argsOnly[id] })
+	return slices.ContainsFunc(m.d.Freezer.Frozen()[g.cfg.ID], func(id sysapi.ProcID) bool {
+		i := slices.IndexFunc(g.procs, func(p ptable.Proc) bool { return sameID(p.ID, id) })
+		return i >= 0 && m.coveredAt(g, g.procs[i], hrules.LevelCut)
+	})
 }
 
 // isolate is the fsm Freeze action (D1): cut the network first when the
@@ -464,14 +564,7 @@ func (m *Manager) frozenCovered(g *group) bool {
 func (m *Manager) isolate(g *group, now time.Time) (frozen []sysapi.ProcID, allFailed bool) {
 	g.cutErr = ""
 	if m.cuts(g) {
-		switch err := m.pushBlocks(now); {
-		case err != nil:
-			if m.d.Blocker != nil && (m.helperOK() || m.d.Blocker.Status().State != sysapi.StatusAbsent) {
-				g.cutErr = cutError(err)
-			}
-		case !g.cut:
-			g.cutErr = cutError(errNotCut)
-		}
+		_ = m.pushBlocks(now) // sets cutErr when the cut is not complete
 	}
 	frozen, allFailed = m.freeze(g, m.freezeTargets(g, now), now)
 	m.configureFSM(g)
@@ -479,12 +572,12 @@ func (m *Manager) isolate(g *group, now time.Time) (frozen []sysapi.ProcID, allF
 }
 
 // freezeTargets are the processes of a frozen group to freeze now: all of
-// them, unless OnProblem is "block" and the cut is confirmed, then only the
-// ones it cannot cover (D3).
+// them, unless OnProblem is "block"; then every one the confirmed cut does
+// not cover (coveredAt), so any doubt freezes.
 func (m *Manager) freezeTargets(g *group, now time.Time) []ptable.Proc {
 	ts := g.targets(now)
-	if m.blockOnly(g) {
-		ts = slices.DeleteFunc(ts, func(p ptable.Proc) bool { return !g.argsOnly[p.ID] })
+	if m.cuts(g) && m.onProblem() == settings.OnProblemBlock {
+		ts = slices.DeleteFunc(ts, func(p ptable.Proc) bool { return m.coveredAt(g, p, hrules.LevelCut) })
 	}
 	return ts
 }
@@ -494,7 +587,7 @@ func (m *Manager) freezeTargets(g *group, now time.Time) []ptable.Proc {
 // leaves the cut; the processes are resumed all the same (the cut only errs
 // toward no network) and the next scan tries again.
 func (m *Manager) liftThenResume(g *group, now time.Time) {
-	if g.cut || m.heldLevel(g) != m.wantLevel(g) {
+	if !m.blk.known || m.heldLevel(g) != m.wantLevel(g) {
 		if err := m.pushBlocks(now); err != nil && m.d.Blocker != nil {
 			m.d.Logf("protect: group %q: the cut could not be lifted yet (%s)", g.cfg.ID, cutError(err))
 		}
@@ -507,7 +600,7 @@ func (m *Manager) liftThenResume(g *group, now time.Time) {
 // isolation is GroupView.Isolation.
 func (m *Manager) isolation(g *group) string {
 	frozen := len(m.d.Freezer.Frozen()[g.cfg.ID]) > 0
-	cut := g.cut && m.heldLevel(g) == hrules.LevelCut
+	cut := m.levelOf(g) == hrules.LevelCut
 	switch {
 	case cut && frozen:
 		return isolationCutFrozen
@@ -531,7 +624,7 @@ func (m *Manager) QuitBlocks() {
 	policy := settings.NormalizeOnQuit(m.p.OnQuit)
 	var final []sysapi.BlockRule
 	for _, g := range m.groups {
-		if g.run != nil || !g.cut || m.heldLevel(g) != hrules.LevelCut {
+		if g.run != nil || m.heldLevel(g) != hrules.LevelCut {
 			continue
 		}
 		keep := policy == settings.OnQuitKeep
@@ -560,7 +653,7 @@ func (m *Manager) QuitBlocks() {
 		if err := m.d.Blocker.SetBlocks(ctx, final); err != nil {
 			m.d.Logf("protect: quit: the blocks could not be settled (%s)", cutError(err))
 		} else {
-			m.blk.last, m.blk.known = final, true
+			m.setLast(final)
 		}
 		cancel()
 	}

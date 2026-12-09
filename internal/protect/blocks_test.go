@@ -13,6 +13,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/engine"
 	hrules "github.com/ArtikGenius/zatvor/internal/helper/rules"
 	"github.com/ArtikGenius/zatvor/internal/netwatch"
+	"github.com/ArtikGenius/zatvor/internal/proc/ptable"
 	"github.com/ArtikGenius/zatvor/internal/protect/catalog"
 	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
 	"github.com/ArtikGenius/zatvor/internal/settings"
@@ -593,5 +594,173 @@ func TestNeedsDevToolsUnderProxyOnly(t *testing.T) {
 	h.run(3 * time.Second)
 	if g := h.group("cli"); g.Apps[0].Status != StatusProxyOnly {
 		t.Fatalf("dev tools on: %+v", g)
+	}
+}
+
+// ---- coverage is per process and confirmed by the helper (fix round 1) ----
+
+// kid is a process of image started by pid 100 (claude).
+func kid(pid int, image string) ptable.Proc {
+	p := proc(pid, image)
+	p.PPID = 100
+	return p
+}
+
+// blockCut brings claude (pid 100, plus extra) to a confirmed cut in block
+// mode.
+func blockCut(t *testing.T, blk *fakeBlocker, extra ...ptable.Proc) *harness {
+	t.Helper()
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.tbl.set(append([]ptable.Proc{proc(100, claudeExe)}, extra...)...)
+	cutByTunnelLoss(t, h)
+	return h
+}
+
+// C1: once the helper fails after a confirmed cut, nothing is covered any
+// more: a new child (and the rest of the group) is frozen at once, and the
+// view no longer says "cut".
+func TestHelperFailAfterCutFreezes(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := blockCut(t, blk)
+	if h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatal("setup: frozen in block mode")
+	}
+	blk.set(func(f *fakeBlocker) { f.failSet = errors.New("wfp: no") })
+	h.tbl.add(kid(101, `C:\Apps\Claude\resources\helper.exe`))
+	h.run(scanFast)
+	if h.ctl.get(h.ctl.suspends, 101) != 1 || h.ctl.get(h.ctl.suspends, 100) != 1 {
+		t.Fatalf("suspends: child %d claude %d, want both frozen", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
+	}
+	g := h.group("claude")
+	if g.CutError == "" || g.Isolation == "cut" || g.Apps[0].Status == StatusCut {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// C1: a helper that stops after the cut leaves nothing covered either.
+func TestHelperStopAfterCutFreezes(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := blockCut(t, blk)
+	blk.set(func(f *fakeBlocker) { f.state = sysapi.StatusStopped })
+	h.run(scanFast)
+	if h.ctl.get(h.ctl.suspends, 100) != 1 {
+		t.Fatalf("suspends %d, want frozen once the helper stopped", h.ctl.get(h.ctl.suspends, 100))
+	}
+	if g := h.group("claude"); g.Apps[0].Status == StatusCut || g.Isolation == "cut" {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// C1: a path cut off by the per-group cap is not covered: its process is
+// frozen, and the view does not call it cut.
+func TestTruncatedPathFrozen(t *testing.T) {
+	blk := &fakeBlocker{}
+	var kids []ptable.Proc
+	for i := 0; i < hrules.MaxPathsPerGroup; i++ {
+		kids = append(kids, kid(1000+i, fmt.Sprintf(`C:\Apps\Claude\a%03d.exe`, i))) // all sort before claude.exe
+	}
+	h := blockCut(t, blk, kids...)
+	bs, _ := blk.last()
+	if r := ruleOf(bs, "claude"); r.Level != hrules.LevelCut || slices.Contains(r.Paths, claudeExe) {
+		t.Fatalf("setup: claude.exe should be past the cap: %d paths", len(r.Paths))
+	}
+	if h.ctl.get(h.ctl.suspends, 100) != 1 || h.ctl.get(h.ctl.suspends, 1000) != 0 {
+		t.Fatalf("suspends: claude %d first child %d", h.ctl.get(h.ctl.suspends, 100), h.ctl.get(h.ctl.suspends, 1000))
+	}
+	if g := h.group("claude"); g.Apps[0].Status == StatusCut {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// C1: an image the helper cannot take (not a plain absolute path) or an
+// unknown image is not covered: frozen in block mode.
+func TestUnblockablePathFrozen(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := blockCut(t, blk, kid(101, `C:\Apps\Claude\..\Claude\x.exe`), kid(102, ""))
+	if h.ctl.get(h.ctl.suspends, 101) != 1 || h.ctl.get(h.ctl.suspends, 102) != 1 || h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatalf("suspends: dotdot %d empty %d claude %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 102), h.ctl.get(h.ctl.suspends, 100))
+	}
+	if g := h.group("claude"); g.Apps[0].Status == StatusCut || g.Isolation != "cut+frozen" {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// I2: a grown cut whose reset fails does not cover the new process: it is
+// frozen and the view says why; what was reset before stays covered.
+func TestGrownCutResetFailFreezes(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := blockCut(t, blk)
+	blk.set(func(f *fakeBlocker) { f.failReset = errors.New("reset: no") })
+	const helperExe = `C:\Apps\Claude\resources\helper.exe`
+	h.tbl.add(kid(101, helperExe))
+	h.run(scanFast)
+	if bs, _ := blk.last(); !slices.Contains(ruleOf(bs, "claude").Paths, helperExe) {
+		t.Fatalf("setup: the path was not added: %+v", bs)
+	}
+	if h.ctl.get(h.ctl.suspends, 101) != 1 || h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatalf("suspends: child %d claude %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
+	}
+	if g := h.group("claude"); g.CutError != cutErrFailed || g.Apps[0].Status == StatusCut {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// I1 (R6-1): a child whose image lies outside the root app's install
+// directory never joins the paths; on a cut it is frozen even in block
+// mode, and under proxy-only it is still checked for bypass.
+func TestOutsideInstallDirNotBlocked(t *testing.T) {
+	const gitExe = `C:\Program Files\Git\bin\git.exe`
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.bypass = map[int]bool{101: true}
+	h.tbl.set(proc(100, claudeExe), kid(101, gitExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.run(2 * bypassEvery)
+	bs, _ := blk.last()
+	if r := ruleOf(bs, "claude"); r.Level != hrules.LevelProxyOnly || slices.Contains(r.Paths, gitExe) {
+		t.Fatalf("proxy-only rule %+v", r)
+	}
+	if g := h.group("claude"); !g.Apps[0].Bypass || len(h.history("leak")) != 1 {
+		t.Fatalf("git.exe was not bypass-checked: %+v leaks %v", g, h.history("leak"))
+	}
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Degraded })
+	h.m.EngineChanged()
+	h.settle()
+	for _, c := range blk.allSets() {
+		if slices.Contains(ruleOf(c.bs, "claude").Paths, gitExe) {
+			t.Fatalf("git.exe sent to the helper: %+v", c.bs)
+		}
+	}
+	if h.ctl.get(h.ctl.suspends, 101) != 1 || h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatalf("suspends: git %d claude %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
+	}
+	h.run(10 * time.Minute)
+	if h.ctl.get(h.ctl.closes, 101) != 0 {
+		t.Fatal("block mode closed the uncovered child")
+	}
+}
+
+// I3: changing the group's apps during a cut keeps the paths of its running
+// children in every set sent; nothing of it is frozen.
+func TestAppChangeKeepsRunningPaths(t *testing.T) {
+	const helperExe = `C:\Apps\Claude\resources\helper.exe`
+	blk := &fakeBlocker{}
+	h := blockCut(t, blk, kid(101, helperExe))
+	n := len(blk.allSets())
+	p := tunnelMode(settings.Group{ID: "claude", Name: "claude", Rule: nlRule(),
+		Apps: []settings.AppRef{{Path: claudeExe}, {Path: cursorExe}}})
+	if err := h.m.Configure(p); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
+	h.run(scanFast)
+	for _, c := range blk.allSets()[n:] {
+		if r := ruleOf(c.bs, "claude"); r.Level == hrules.LevelCut && !slices.Contains(r.Paths, helperExe) {
+			t.Fatalf("the child's path was dropped: %+v", r)
+		}
+	}
+	if h.ctl.get(h.ctl.suspends, 101) != 0 || h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatalf("suspends: child %d claude %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
 	}
 }

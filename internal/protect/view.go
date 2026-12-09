@@ -21,8 +21,8 @@ const (
 	// denied); it runs, and is not tried again in this episode.
 	StatusFreezeFailed = "freeze_failed"
 	// Stage 3a network blocks (D1 to D5).
-	StatusCut       = "cut"        // «Сеть отключена»: its group is cut, the app stays open
-	StatusProxyOnly = "proxy_only" // «Только через Затвор»: only loopback, so only our proxy
+	StatusCut       = "cut"        // «Сеть отключена»: every process of the app is held by the confirmed cut, none frozen
+	StatusProxyOnly = "proxy_only" // «Только через Затвор»: every process held at proxy-only (only loopback, so only our proxy)
 	// StatusNeedsDevTools: proxy-only, and the app ignores the system proxy
 	// while dev-tool routing is off, so it has no network at all (D5).
 	StatusNeedsDevTools = "needs_devtools"
