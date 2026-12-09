@@ -1,0 +1,597 @@
+package protect
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ArtikGenius/zatvor/internal/engine"
+	hrules "github.com/ArtikGenius/zatvor/internal/helper/rules"
+	"github.com/ArtikGenius/zatvor/internal/netwatch"
+	"github.com/ArtikGenius/zatvor/internal/protect/catalog"
+	"github.com/ArtikGenius/zatvor/internal/protect/fsm"
+	"github.com/ArtikGenius/zatvor/internal/settings"
+	"github.com/ArtikGenius/zatvor/internal/sysapi"
+)
+
+// ---- the pure part ----
+
+func TestDesiredBlocks(t *testing.T) {
+	got := desiredBlocks([]blockGroup{
+		{ID: "a", Level: hrules.LevelCut, Paths: []string{`C:\B\x.exe`, `c:\b\X.EXE`, `C:\A\y.exe`, `/usr/bin/z`, `C:\A\..\w.exe`, ""}},
+		{ID: "b", Level: hrules.LevelNone, Paths: []string{`C:\n.exe`}},
+		{ID: "c", Level: hrules.LevelProxyOnly, Paths: nil},
+	}, []uint16{10801, 0, 10803, 10801})
+	want := []sysapi.BlockRule{
+		{Group: "a", Level: hrules.LevelCut, Paths: []string{`C:\A\y.exe`, `C:\B\x.exe`}, DenyLoopbackPorts: []uint16{10801, 10803}},
+		{Group: "c", Level: hrules.LevelProxyOnly, Paths: []string{}},
+	}
+	if !equalBlocks(got, want) {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+	if err := hrules.Validate(got); err != nil {
+		t.Fatalf("the helper would refuse it: %v", err)
+	}
+	if got := desiredBlocks(nil, nil); got == nil || len(got) != 0 {
+		t.Fatalf("empty: %#v, want an empty set (never nil)", got)
+	}
+	many := make([]string, hrules.MaxPathsPerGroup+5)
+	for i := range many {
+		many[i] = fmt.Sprintf(`C:\p\%03d.exe`, i)
+	}
+	if got := desiredBlocks([]blockGroup{{ID: "m", Level: hrules.LevelCut, Paths: many}}, nil); len(got[0].Paths) != hrules.MaxPathsPerGroup {
+		t.Fatalf("%d paths, want the cap", len(got[0].Paths))
+	}
+}
+
+func TestCatalogExePaths(t *testing.T) {
+	a := catalog.App{Paths: []string{`%LOCALAPPDATA%\AnthropicClaude`, `%USERPROFILE%\.local\bin\claude.exe`, `%ProgramFiles%\WindowsApps\X_*\x.exe`, `%NOPE%\y.exe`}}
+	env := func(k string) string {
+		return map[string]string{"LOCALAPPDATA": `C:\U\AppData\Local`, "USERPROFILE": `C:\U`, "ProgramFiles": `C:\PF`}[k]
+	}
+	var asked []string
+	got := catalogExePaths(a, env, func(p string) bool { asked = append(asked, p); return true })
+	if len(got) != 1 || got[0] != `C:\U\.local\bin\claude.exe` {
+		t.Fatalf("got %v (asked %v)", got, asked)
+	}
+	if got := catalogExePaths(a, env, func(string) bool { return false }); len(got) != 0 {
+		t.Fatalf("a missing file was kept: %v", got)
+	}
+}
+
+// ---- fake helper ----
+
+type setCall struct {
+	at time.Time
+	bs []sysapi.BlockRule
+}
+
+type fakeBlocker struct {
+	mu        sync.Mutex
+	h         *harness
+	state     string
+	sets      []setCall
+	resets    [][]int
+	failSet   error
+	failReset error
+	held      []sysapi.BlockRule
+	readErr   error
+	reads     int
+}
+
+func (f *fakeBlocker) SetBlocks(_ context.Context, bs []sysapi.BlockRule) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sets = append(f.sets, setCall{at: f.h.clk.Now(), bs: slices.Clone(bs)})
+	var parts []string
+	for _, r := range bs {
+		parts = append(parts, r.Group+"="+string(r.Level))
+	}
+	f.h.ctl.log("set:" + strings.Join(parts, ","))
+	return f.failSet
+}
+
+func (f *fakeBlocker) ResetConns(_ context.Context, pids []int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resets = append(f.resets, slices.Clone(pids))
+	f.h.ctl.log("reset")
+	return f.failReset
+}
+
+func (f *fakeBlocker) HeldBlocks(context.Context) ([]sysapi.BlockRule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	return slices.Clone(f.held), f.readErr
+}
+
+func (f *fakeBlocker) Elevated() sysapi.ProcessControl { return nil }
+
+func (f *fakeBlocker) Status() sysapi.HelperStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return sysapi.HelperStatus{State: f.state}
+}
+
+func (f *fakeBlocker) set(fn func(*fakeBlocker)) { f.mu.Lock(); fn(f); f.mu.Unlock() }
+
+// last is the last set sent; ok false when none was.
+func (f *fakeBlocker) last() ([]sysapi.BlockRule, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sets) == 0 {
+		return nil, false
+	}
+	return f.sets[len(f.sets)-1].bs, true
+}
+
+func (f *fakeBlocker) allSets() []setCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sets)
+}
+
+// levelIn is group id's level in bs ("none" when absent).
+func levelIn(bs []sysapi.BlockRule, id string) hrules.Level {
+	return ruleOf(bs, id).Level
+}
+
+func (c *fakeControl) log(s string) { c.mu.Lock(); c.calls = append(c.calls, s); c.mu.Unlock() }
+func (c *fakeControl) callLog() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.calls)
+}
+
+func withBlocker(f *fakeBlocker) hopt {
+	return func(h *harness, d *Deps) {
+		f.h = h
+		if f.state == "" {
+			f.state = sysapi.StatusOK
+		}
+		d.Blocker = f
+	}
+}
+
+func onProblem(p settings.Protection, v string) settings.Protection { p.OnProblem = v; return p }
+
+// cutByTunnelLoss brings claude (pid 100) to ok in tunnel mode, then drops
+// the tunnel: the group goes suspect at once.
+func cutByTunnelLoss(t *testing.T, h *harness) {
+	t.Helper()
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Degraded })
+	h.m.EngineChanged()
+	h.settle()
+	if g := h.group("claude"); g.State != fsm.StateSuspect {
+		t.Fatalf("not suspect after the tunnel loss: %+v", g)
+	}
+}
+
+func indexOf(calls []string, pred func(string) bool) int { return slices.IndexFunc(calls, pred) }
+
+// ---- the manager ----
+
+// D1 block+freeze: the cut is confirmed (set, then reset) before anything
+// is suspended.
+func TestBadVerdictCutsBeforeFreeze(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemBlockFreeze), withBlocker(blk))
+	h.eng.set(func(s *engine.State) { s.Ports.Mixed, s.Ports.DevTools = 10801, 10803 })
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	calls := h.ctl.callLog()
+	set := indexOf(calls, func(c string) bool { return c == "set:claude=cut" })
+	reset := indexOf(calls, func(c string) bool { return c == "reset" })
+	susp := indexOf(calls, func(c string) bool { return c == "suspend" })
+	if set < 0 || reset < 0 || susp < 0 || !(set < reset && reset < susp) {
+		t.Fatalf("calls %v: want set(cut) < reset < suspend", calls)
+	}
+	bs, _ := blk.last()
+	r := ruleOf(bs, "claude")
+	if !slices.Equal(r.Paths, []string{claudeExe}) || !slices.Equal(r.DenyLoopbackPorts, []uint16{10801, 10803}) {
+		t.Fatalf("cut rule %+v", r)
+	}
+	if blk.resets[0][0] != 100 {
+		t.Fatalf("resets %v", blk.resets)
+	}
+	if g := h.group("claude"); g.Isolation != "cut+frozen" || g.Level != "cut" || g.CloseAt == nil {
+		t.Fatalf("view %+v: want cut+frozen with the close timer", g)
+	}
+}
+
+// D1 block: the network is cut, nothing is frozen or closed.
+func TestBlockModeNoFreezeNoClose(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk)) // OnProblem "" reads "block"
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	h.run(10 * time.Minute)
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 0 {
+		t.Fatalf("suspended %d times in block mode", n)
+	}
+	if n := h.ctl.get(h.ctl.closes, 100); n != 0 {
+		t.Fatalf("terminated %d times in block mode", n)
+	}
+	g := h.group("claude")
+	if g.State != fsm.StateSuspect || g.Isolation != "cut" || g.CloseAt != nil || g.Kept || g.Apps[0].Status != StatusCut {
+		t.Fatalf("view %+v", g)
+	}
+	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelCut {
+		t.Fatalf("last set %+v", bs)
+	}
+	if len(h.history("cut")) != 1 || len(h.history("frozen")) != 0 {
+		t.Fatalf("history: cut %v frozen %v", h.history("cut"), h.history("frozen"))
+	}
+}
+
+// D1 step 3: a cut that fails freezes at once, and the view says why.
+func TestHelperFailFallsBackToFreeze(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	blk.set(func(f *fakeBlocker) { f.failSet = errors.New("wfp: no") })
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Degraded })
+	h.m.EngineChanged()
+	h.settle() // no time passes
+	if n := h.ctl.get(h.ctl.suspends, 100); n != 1 {
+		t.Fatalf("suspends %d, want 1 at once", n)
+	}
+	g := h.group("claude")
+	if g.CutError != cutErrFailed || g.Isolation != "frozen" || g.CloseAt == nil {
+		t.Fatalf("view %+v", g)
+	}
+	// A reset that fails counts the same.
+	blk2 := &fakeBlocker{failReset: sysapi.ErrHelperUnavailable}
+	h2 := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk2))
+	h2.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h2)
+	if n := h2.ctl.get(h2.ctl.suspends, 100); n != 1 || h2.group("claude").CutError != cutErrUnavailable {
+		t.Fatalf("reset failure: suspends %d view %+v", n, h2.group("claude"))
+	}
+	// A helper that is not running: frozen too, and said so.
+	blk3 := &fakeBlocker{state: sysapi.StatusStopped}
+	h3 := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk3))
+	h3.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h3)
+	if n := h3.ctl.get(h3.ctl.suspends, 100); n != 1 || h3.group("claude").CutError != cutErrUnavailable || len(blk3.allSets()) != 0 {
+		t.Fatalf("stopped helper: suspends %d view %+v sets %d", n, h3.group("claude"), len(blk3.allSets()))
+	}
+}
+
+// D2: proxy-only for every group while protection is on in our proxy mode;
+// none in the protection-only mode.
+func TestProxyOnlyInTunnelMode(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe), pathGroup("cursor", cursorExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	bs, _ := blk.last()
+	if levelIn(bs, "claude") != hrules.LevelProxyOnly || levelIn(bs, "cursor") != hrules.LevelProxyOnly {
+		t.Fatalf("tunnel mode: %+v", bs)
+	}
+	if r := ruleOf(bs, "cursor"); !slices.Equal(r.Paths, []string{cursorExe}) || len(r.DenyLoopbackPorts) != 0 {
+		t.Fatalf("cursor rule %+v", r)
+	}
+	if g := h.group("claude"); g.Level != "proxy-only" || g.Apps[0].Status != StatusProxyOnly || g.Isolation != "" {
+		t.Fatalf("view %+v", g)
+	}
+	n := len(blk.allSets())
+	h.run(10 * time.Second)
+	if len(blk.allSets()) != n {
+		t.Fatal("an unchanged set was sent again")
+	}
+	p := protOnly(pathGroup("claude", claudeExe), pathGroup("cursor", cursorExe))
+	if err := h.m.Configure(p); err != nil {
+		t.Fatal(err)
+	}
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	if bs, _ := blk.last(); len(bs) != 0 {
+		t.Fatalf("protection-only: %+v, want nothing blocked", bs)
+	}
+}
+
+// D3: an image seen in a cut group's tree is in the cut by the next scan.
+func TestNewTreePathAddedNextScan(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	const helperExe = `C:\Apps\Claude\resources\helper.exe`
+	child := proc(101, helperExe)
+	child.PPID = 100
+	h.tbl.add(child)
+	resets := len(blk.resets)
+	h.run(scanFast)
+	bs, _ := blk.last()
+	if r := ruleOf(bs, "claude"); r.Level != hrules.LevelCut || !slices.Contains(r.Paths, helperExe) {
+		t.Fatalf("after one scan: %+v", r)
+	}
+	if len(blk.resets) != resets+1 || !slices.Contains(blk.resets[len(blk.resets)-1], 101) {
+		t.Fatalf("resets %v: the grown cut resets its connections", blk.resets)
+	}
+	if h.ctl.get(h.ctl.suspends, 101) != 0 {
+		t.Fatal("the child was frozen in block mode")
+	}
+}
+
+// D3: a tree matched only through its command line cannot be blocked by
+// path; it is frozen even in block mode and the view says so.
+func TestArgsOnlyFrozen(t *testing.T) {
+	blk := &fakeBlocker{}
+	grp := settings.Group{ID: "claude", Name: "claude", Rule: nlRule(),
+		Apps: []settings.AppRef{{Path: claudeExe}, {Args: "claude-code"}}}
+	h := newHarness(t, tunnelMode(grp), withBlocker(blk))
+	node := proc(200, `C:\node\node.exe`)
+	node.Cmdline = `node C:\npm\claude-code\cli.js`
+	h.tbl.set(proc(100, claudeExe), node)
+	cutByTunnelLoss(t, h)
+	if h.ctl.get(h.ctl.suspends, 200) != 1 || h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatalf("suspends: node %d claude %d", h.ctl.get(h.ctl.suspends, 200), h.ctl.get(h.ctl.suspends, 100))
+	}
+	bs, _ := blk.last()
+	if r := ruleOf(bs, "claude"); slices.Contains(r.Paths, `C:\node\node.exe`) {
+		t.Fatalf("node.exe was blocked by path: %+v", r)
+	}
+	g := h.group("claude")
+	if g.Apps[1].Status != StatusNotBlockableArgs || g.Apps[0].Status != StatusCut || g.Isolation != "cut+frozen" {
+		t.Fatalf("view %+v", g)
+	}
+	h.run(10 * time.Minute)
+	if h.ctl.get(h.ctl.closes, 200) != 0 {
+		t.Fatal("block mode closed the args-only process")
+	}
+}
+
+// The cut is lifted before anything is resumed.
+func TestResumeLiftsCutFirst(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemBlockFreeze), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	h.eng.set(func(s *engine.State) { s.Phase = engine.Connected })
+	h.m.EngineChanged()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	calls := h.ctl.callLog()
+	susp := indexOf(calls, func(c string) bool { return c == "suspend" })
+	lift, resume := -1, indexOf(calls, func(c string) bool { return c == "resume" })
+	for i := susp + 1; susp >= 0 && i < len(calls); i++ {
+		if calls[i] == "set:claude=proxy-only" {
+			lift = i
+			break
+		}
+	}
+	if lift < 0 || resume < 0 || lift > resume {
+		t.Fatalf("calls %v: want the lift before the resume", calls)
+	}
+	if g := h.group("claude"); g.Isolation != "" || g.Level != "proxy-only" {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// D4: on the user's quit OnQuit decides for the cut groups; every other
+// block is lifted.
+func TestQuitPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		policy  string
+		keep    bool // KeepFrozen
+		cut     bool // claude still cut afterwards
+		closed  int
+		suspend int
+	}{
+		{settings.OnQuitKeep, false, true, 0, 0},
+		{settings.OnQuitResume, false, false, 0, 0},
+		{settings.OnQuitClose, false, false, 1, 1},
+		{settings.OnQuitClose, true, true, 0, 0},
+	} {
+		t.Run(fmt.Sprintf("%s keep=%v", tc.policy, tc.keep), func(t *testing.T) {
+			blk := &fakeBlocker{}
+			p := tunnelMode(pathGroup("claude", claudeExe), pathGroup("cursor", cursorExe))
+			p.OnQuit, p.KeepFrozen = tc.policy, tc.keep
+			h := newHarness(t, p, withBlocker(blk))
+			h.tbl.set(proc(100, claudeExe))
+			cutByTunnelLoss(t, h)
+			if bs, _ := blk.last(); levelIn(bs, "cursor") != hrules.LevelProxyOnly {
+				t.Fatalf("setup: %+v", bs)
+			}
+			h.m.QuitBlocks()
+			bs, _ := blk.last()
+			if got := levelIn(bs, "claude") == hrules.LevelCut; got != tc.cut || levelIn(bs, "cursor") != hrules.LevelNone {
+				t.Fatalf("after quit: %+v", bs)
+			}
+			if h.ctl.get(h.ctl.closes, 100) != tc.closed || h.ctl.get(h.ctl.suspends, 100) != tc.suspend {
+				t.Fatalf("closes %d suspends %d", h.ctl.get(h.ctl.closes, 100), h.ctl.get(h.ctl.suspends, 100))
+			}
+			n := len(blk.allSets())
+			h.run(5 * time.Second)
+			if len(blk.allSets()) != n {
+				t.Fatal("a set was sent after the quit")
+			}
+		})
+	}
+}
+
+// D4, K11: a cut the helper still holds from before a crash stays until a
+// fresh ok verdict.
+func TestAdoptKeepsCut(t *testing.T) {
+	blk := &fakeBlocker{held: []sysapi.BlockRule{{Group: "claude", Paths: []string{claudeExe}, Level: hrules.LevelCut}}}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	gate := make(chan struct{})
+	h.setGate(gate)
+	h.start()
+	h.run(5 * time.Second)
+	if blk.reads == 0 {
+		t.Fatal("the held blocks were not read")
+	}
+	for _, c := range blk.allSets() {
+		if levelIn(c.bs, "claude") != hrules.LevelCut {
+			t.Fatalf("lifted before a fresh check: %+v", c.bs)
+		}
+	}
+	if g := h.group("claude"); g.State != fsm.StateSuspect || g.Reason != "restart" || g.Isolation != "cut" {
+		t.Fatalf("view %+v", g)
+	}
+	if h.ctl.get(h.ctl.suspends, 100) != 0 {
+		t.Fatal("frozen in block mode")
+	}
+	h.setGate(nil)
+	close(gate)
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelProxyOnly {
+		t.Fatalf("after the fresh ok: %+v", bs)
+	}
+}
+
+// Nothing is sent before the held blocks could be read.
+func TestNoSetBeforeHeldRead(t *testing.T) {
+	blk := &fakeBlocker{readErr: sysapi.ErrHelperUnavailable}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	if n := len(blk.allSets()); n != 0 {
+		t.Fatalf("%d sets sent before the read", n)
+	}
+	blk.set(func(f *fakeBlocker) { f.readErr = nil })
+	h.run(3 * time.Second)
+	if bs, ok := blk.last(); !ok || levelIn(bs, "claude") != hrules.LevelProxyOnly {
+		t.Fatalf("after the read: %+v", bs)
+	}
+}
+
+// K14: a verdict of an older generation never lifts a cut.
+func TestOldGenerationDoesNotLift(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, protOnly(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	g1 := make(chan struct{})
+	h.setGate(g1)
+	h.net <- netwatch.Event{Kind: netwatch.KindSleep}
+	h.settle()
+	if g := h.group("claude"); g.State != fsm.StateSuspect || g.Isolation != "cut" {
+		t.Fatalf("after sleep: %+v", g)
+	}
+	h.run(3 * time.Second) // a trouble probe is in flight, held
+	h.m.mu.Lock()
+	rounds := h.m.rounds
+	h.m.mu.Unlock()
+	h.net <- netwatch.Event{Kind: netwatch.KindWake}
+	h.settle()
+	g2 := make(chan struct{})
+	h.setGate(g2)
+	close(g1) // the old probe answers ok
+	h.waitRounds(rounds + 1)
+	h.settle()
+	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelCut || h.group("claude").Isolation != "cut" {
+		t.Fatalf("an old-generation verdict lifted the cut: %+v", bs)
+	}
+	h.setGate(nil)
+	close(g2)
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	if bs, _ := blk.last(); len(bs) != 0 {
+		t.Fatalf("after the fresh ok: %+v", bs)
+	}
+}
+
+// Pausing protection lifts every block, proxy-only included.
+func TestPausedOrOffLiftsAll(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe), pathGroup("cursor", cursorExe)), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	if err := h.m.Pause(15 * time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
+	if bs, _ := blk.last(); len(bs) != 0 {
+		t.Fatalf("paused: %+v", bs)
+	}
+	if g := h.group("claude"); g.Isolation != "" {
+		t.Fatalf("view %+v", g)
+	}
+	h.m.Resume()
+	h.settle()
+	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelCut || levelIn(bs, "cursor") != hrules.LevelProxyOnly {
+		t.Fatalf("after the pause (tunnel still down): %+v", bs)
+	}
+	p := tunnelMode(pathGroup("claude", claudeExe), pathGroup("cursor", cursorExe))
+	p.Enabled = false
+	if err := h.m.Configure(p); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
+	if bs, _ := blk.last(); len(bs) != 0 {
+		t.Fatalf("off: %+v", bs)
+	}
+}
+
+// Freeze (OnProblem "freeze") keeps stage 2: nothing is cut, but proxy-only
+// stays (D2 does not depend on OnProblem).
+func TestFreezeModeDoesNotCut(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemFreeze), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	for _, c := range blk.allSets() {
+		if levelIn(c.bs, "claude") == hrules.LevelCut {
+			t.Fatalf("cut in freeze mode: %+v", c.bs)
+		}
+	}
+	if h.ctl.get(h.ctl.suspends, 100) != 1 || len(blk.resets) != 0 {
+		t.Fatal("not frozen as in stage 2")
+	}
+	if g := h.group("claude"); g.CutError != "" || g.Isolation != "frozen" {
+		t.Fatalf("view %+v", g)
+	}
+}
+
+// Bypass detection (§7.8) is quiet for a process the kernel already holds
+// at proxy-only.
+func TestNoBypassUnderProxyOnly(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, tunnelMode(pathGroup("claude", claudeExe)), withBlocker(blk))
+	h.bypass = map[int]bool{100: true}
+	h.tbl.set(proc(100, claudeExe))
+	h.start()
+	h.waitState("claude", fsm.StateOK, 15*time.Second)
+	h.run(2 * bypassEvery)
+	if g := h.group("claude"); g.Apps[0].Bypass || g.Apps[0].Status != StatusProxyOnly || len(h.history("leak")) != 0 {
+		t.Fatalf("view %+v leaks %v", g, h.history("leak"))
+	}
+}
+
+// D5: under proxy-only an env tool has no network unless dev-tool routing
+// hands it our inbound; the view says so.
+func TestNeedsDevToolsUnderProxyOnly(t *testing.T) {
+	blk := &fakeBlocker{}
+	cat := []catalog.App{{ID: "cli", Name: "CLI", Exe: []string{"cli.exe"}, Proxy: "env"}}
+	grp := settings.Group{ID: "cli", Name: "cli", Rule: nlRule(), Apps: []settings.AppRef{{Catalog: "cli"}}}
+	h := newHarness(t, tunnelMode(grp), withBlocker(blk), func(_ *harness, d *Deps) { d.Catalog = cat })
+	h.tbl.set(proc(100, `C:\Tools\cli.exe`))
+	h.start()
+	h.waitState("cli", fsm.StateOK, 15*time.Second)
+	if g := h.group("cli"); g.Apps[0].Status != StatusNeedsDevTools {
+		t.Fatalf("dev tools off: %+v", g)
+	}
+	if bs, _ := blk.last(); !slices.Equal(ruleOf(bs, "cli").Paths, []string{`C:\Tools\cli.exe`}) {
+		t.Fatalf("set %+v: the seen image is blocked", bs)
+	}
+	h.devOn.Store(true)
+	h.run(3 * time.Second)
+	if g := h.group("cli"); g.Apps[0].Status != StatusProxyOnly {
+		t.Fatalf("dev tools on: %+v", g)
+	}
+}

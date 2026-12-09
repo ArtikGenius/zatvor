@@ -19,6 +19,9 @@ const (
 	KindTunnelDown = "tunnel_down"
 	KindTunnelUp   = "tunnel_up"
 	KindFrozen     = "frozen"
+	// KindCut: a group's network was cut through the helper; its apps stay
+	// open (stage 3a, OnProblem "block").
+	KindCut = "cut"
 	// KindFreezeFailed: a group should be frozen, but no process of it
 	// could be (an error other than access denied); once per episode.
 	KindFreezeFailed = "freeze_failed"

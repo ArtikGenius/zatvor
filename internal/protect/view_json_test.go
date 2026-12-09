@@ -3,6 +3,7 @@ package protect
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -41,6 +42,28 @@ func TestViewJSONHasNoNullLists(t *testing.T) {
 		walk("$", doc)
 		if len(nulls) > 0 {
 			t.Errorf("%s: null at %v", name, nulls)
+		}
+	}
+}
+
+// TestViewJSONBlockFields: the stage 3a fields reach the UI under their
+// JSON names (Task 8 reads them).
+func TestViewJSONBlockFields(t *testing.T) {
+	v := View{Groups: []GroupView{{ID: "ai", Isolation: "cut+frozen", Level: "cut", CutError: "helper_timeout",
+		Apps: []AppView{{ID: "claude", Status: StatusNotBlockableArgs}}}}}
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"isolation":"cut+frozen"`, `"level":"cut"`, `"cutError":"helper_timeout"`, `"status":"not_blockable_args"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s missing in %s", want, b)
+		}
+	}
+	b, _ = json.Marshal(GroupView{ID: "x"})
+	for _, absent := range []string{"isolation", "cutError"} {
+		if strings.Contains(string(b), absent) {
+			t.Errorf("%s set on a group without blocks: %s", absent, b)
 		}
 	}
 }

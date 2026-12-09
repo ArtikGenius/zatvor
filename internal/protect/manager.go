@@ -29,6 +29,7 @@ import (
 
 	"github.com/ArtikGenius/zatvor/internal/atomicfile"
 	"github.com/ArtikGenius/zatvor/internal/engine"
+	hrules "github.com/ArtikGenius/zatvor/internal/helper/rules"
 	"github.com/ArtikGenius/zatvor/internal/history"
 	"github.com/ArtikGenius/zatvor/internal/netwatch"
 	"github.com/ArtikGenius/zatvor/internal/probe"
@@ -107,6 +108,9 @@ type Deps struct {
 	// NetwatchOK reports whether the network and power watch runs (the
 	// daemon's netwatch start returned without error); nil: it does.
 	NetwatchOK func() bool
+	// Blocker is the privileged helper's per-app network blocking (stage
+	// 3a); nil: none, every OnProblem value acts as freeze (D1).
+	Blocker sysapi.NetBlocker
 	// OnChange is told every new View (the daemon publishes the SSE event;
 	// the API coalesces it). Called with the manager's lock held: it must
 	// not block or call back.
@@ -166,6 +170,19 @@ type group struct {
 	leaking   bool // a bypass leak was recorded for the current run
 	// run is set for an ad-hoc "zatvor run" group (not in settings).
 	run *runState
+
+	// Network blocks (blocks.go). cut: the helper confirmed this group at
+	// "cut" and its connections were reset; needReset: the reset is still
+	// owed. cutErr: why the last cut failed (the group was frozen instead).
+	cut       bool
+	needReset bool
+	cutErr    string
+	// static are the paths of its configuration, seen the images of its
+	// trees by lower-case path (D3); argsOnly the processes of trees whose
+	// root matched only through its command line, which no path can block.
+	static   []string
+	seen     map[string]string
+	argsOnly map[sysapi.ProcID]bool
 }
 
 // evidence is what the probes of one generation of a group found.
@@ -282,6 +299,8 @@ type Manager struct {
 	results chan roundResult
 	kick    chan struct{}
 
+	blk blockState
+
 	lastView View
 	// loop state, read by tests through the lock
 	started bool
@@ -357,7 +376,8 @@ func (m *Manager) closeAfter() time.Duration { return time.Duration(m.p.CloseAft
 // global situation (disabled, trusted, paused, tunnel down).
 func (m *Manager) newGroup(gc settings.Group, now time.Time) *group {
 	g := &group{cfg: gc, fsm: fsm.New(m.closeAfter(), m.p.KeepFrozen), elevated: map[sysapi.ProcID]bool{},
-		appOf: map[sysapi.ProcID]int{}, dropped: map[sysapi.ProcID]bool{}}
+		appOf: map[sysapi.ProcID]int{}, dropped: map[sysapi.ProcID]bool{}, argsOnly: map[sysapi.ProcID]bool{},
+		static: m.staticPaths(gc.Apps)}
 	if !m.p.Enabled {
 		g.fsm.Step(fsm.Input{Kind: fsm.Disable, At: now})
 	}
@@ -586,6 +606,8 @@ func (m *Manager) scan(now time.Time) {
 		m.pausedUntil = time.Time{}
 	}
 	m.stepAll(now, fsm.Input{Kind: fsm.Tick})
+	// The helper first: bypass detection skips what the kernel holds.
+	m.syncBlocks(now)
 	if !now.Before(m.nextBypass) {
 		m.nextBypass = now.Add(bypassEvery)
 		m.checkBypass(now)
@@ -645,10 +667,25 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 			}
 			for _, t := range trees[appKey(gi, ai)] {
 				g.appProcs[ai] = append(g.appProcs[ai], t.All...)
+				for _, p := range t.All {
+					if t.ArgsOnly {
+						g.argsOnly[p.ID] = true
+					} else {
+						delete(g.argsOnly, p.ID)
+					}
+				}
 			}
 			g.procs = append(g.procs, g.appProcs[ai]...)
 		}
 		g.addSurvivors(procs, frozen[g.cfg.ID], members)
+		for id := range g.argsOnly {
+			if !slices.ContainsFunc(g.procs, func(p ptable.Proc) bool { return p.ID == id }) {
+				delete(g.argsOnly, id)
+			}
+		}
+		if g.run == nil {
+			g.notePaths()
+		}
 		if g.running && slices.ContainsFunc(g.liveApps(), func(ai int) bool { return !slices.Contains(wasLive, ai) }) {
 			// An app of a running group started: its path and services were
 			// no evidence while it did not run (C1), so look at once.
@@ -689,8 +726,10 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 		case running && st == fsm.StateSuspect:
 			// The automaton emits nothing for a process that starts while the
 			// group is frozen, nor for a failed freeze that is due again; the
-			// freezer skips the ones it froze already.
-			m.freeze(g, g.targets(now), now)
+			// freezer skips the ones it froze already. Under a confirmed cut
+			// with OnProblem "block" only what the cut cannot cover is frozen;
+			// a new image is added to the cut by this scan's syncBlocks.
+			m.freeze(g, m.freezeTargets(g, now), now)
 		case running && st == fsm.StateClosed:
 			// Closed, yet a process whose freeze failed still runs: try it
 			// again when due. Frozen now, the automaton takes it over
@@ -1100,7 +1139,9 @@ func (m *Manager) checkBypass(now time.Time) {
 		}
 		watched = append(watched, g)
 		for _, p := range g.procs {
-			pids = append(pids, p.ID.PID)
+			if !m.covered(g, p.ID) { // the kernel decides its network (D2)
+				pids = append(pids, p.ID.PID)
+			}
 		}
 	}
 	if len(pids) == 0 {
@@ -1110,7 +1151,7 @@ func (m *Manager) checkBypass(now time.Time) {
 	m.bypass = map[sysapi.ProcID]bool{}
 	for _, g := range watched {
 		for _, p := range g.procs {
-			if byPID[p.ID.PID] {
+			if byPID[p.ID.PID] && !m.covered(g, p.ID) {
 				m.bypass[p.ID] = true
 			}
 		}
@@ -1192,10 +1233,12 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 	for _, a := range acts {
 		switch a.Kind {
 		case fsm.Freeze:
-			_, allFailed := m.freeze(g, g.targets(now), now)
+			_, allFailed := m.isolate(g, now)
 			names := g.runningNames(m.cat)
 			switch {
 			case len(names) == 0:
+			case m.blockOnly(g):
+				m.d.Record(history.Event{At: now, Kind: history.KindCut, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
 			case allFailed:
 				// Nothing could be frozen: say so, once per episode (T9-7).
 				if !g.failNoted {
@@ -1206,8 +1249,14 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 				m.d.Record(history.Event{At: now, Kind: history.KindFrozen, Group: g.name(), Apps: names, Reason: g.fsm.View().Reason})
 			}
 		case fsm.Resume:
-			m.resume(g, g.cfg.ID, now)
+			m.liftThenResume(g, now)
 		case fsm.Close:
+			if g.cut {
+				// Under a cut the group may run unfrozen; until the polite
+				// close (Task 7) a close is the stage 2 one: terminate while
+				// frozen, never resumed first (ruling P3).
+				m.freeze(g, g.targets(now), now)
+			}
 			g.closed = append(g.closed, m.d.Freezer.Frozen()[g.cfg.ID]...)
 			n, err := m.d.Freezer.Close(g.cfg.ID)
 			if err != nil {
@@ -1226,6 +1275,7 @@ func (m *Manager) do(g *group, acts []fsm.Action, now time.Time) {
 	}
 	if st := g.fsm.View().State; st != fsm.StateSuspect && st != fsm.StateClosed {
 		g.failed, g.failNoted = nil, false // the episode is over
+		g.cutErr = ""
 	}
 }
 
@@ -1938,6 +1988,7 @@ func (m *Manager) command(id string, kind fsm.InputKind) error {
 
 // changed publishes and wakes the loop after a command.
 func (m *Manager) changed() {
+	m.syncBlocks(m.d.Clock.Now())
 	m.publish()
 	m.poke()
 }
@@ -2001,7 +2052,11 @@ func (m *Manager) apply(np settings.Protection) {
 			continue
 		}
 		delete(byID, gc.ID)
-		g.fsm.Configure(m.closeAfter(), m.p.KeepFrozen)
+		m.configureFSM(g)
+		if !reflect.DeepEqual(g.cfg.Apps, gc.Apps) {
+			// Paths of apps no longer in the group are no longer blocked.
+			g.static, g.seen = m.staticPaths(gc.Apps), nil
+		}
 		if !reflect.DeepEqual(g.cfg.Apps, gc.Apps) || !reflect.DeepEqual(g.cfg.Rule, gc.Rule) {
 			g.remapApps(gc.Apps)
 			g.cfg = gc
@@ -2018,11 +2073,8 @@ func (m *Manager) apply(np settings.Protection) {
 		}
 		next = append(next, g)
 	}
-	for id, g := range byID { // removed groups: no longer protected
-		m.resume(g, id, now)
-	}
 	for _, g := range runs {
-		g.fsm.Configure(m.closeAfter(), m.p.KeepFrozen)
+		m.configureFSM(g)
 		if g.run.ref != "" {
 			// A run follows its group's rule while it runs (M5); a removed
 			// group leaves it with the rule it had.
@@ -2042,6 +2094,14 @@ func (m *Manager) apply(np settings.Protection) {
 		next = append(next, g)
 	}
 	m.groups = next
+	if len(byID) > 0 {
+		// Removed groups: no longer protected. Their blocks go first, then
+		// what was frozen is resumed.
+		_ = m.pushBlocks(now)
+		for id, g := range byID {
+			m.resume(g, id, now)
+		}
+	}
 	if old.Mode != m.p.Mode {
 		m.stepAll(now, fsm.Input{Kind: fsm.NetChange})
 		m.engKnown = false
@@ -2103,15 +2163,18 @@ func (m *Manager) view() View {
 	}
 	for _, g := range m.groups {
 		fv := g.fsm.View()
+		noAutoClose := m.blockOnly(g) && !m.frozenCovered(g) // D1: "block" closes nothing by itself
 		gv := GroupView{ID: g.cfg.ID, Name: g.cfg.Name, State: fv.State, Since: fv.Since, CloseAt: fv.CloseAt, Reason: fv.Reason,
-			Kept: fv.State == fsm.StateSuspect && fv.CloseAt == nil && !m.p.KeepFrozen, Apps: []AppView{}}
+			Kept:      fv.State == fsm.StateSuspect && fv.CloseAt == nil && !m.p.KeepFrozen && !noAutoClose,
+			Isolation: m.isolation(g), Level: string(m.heldLevel(g)), CutError: g.cutErr, Apps: []AppView{}}
+		frozen := m.d.Freezer.Frozen()[g.cfg.ID]
 		for ai, ref := range g.cfg.Apps {
 			var procs []ptable.Proc
 			if ai < len(g.appProcs) {
 				procs = g.appProcs[ai]
 			}
 			gv.Apps = append(gv.Apps, AppView{ID: appID(ref), Name: appName(ref, m.cat), Procs: len(procs),
-				Status: m.appStatus(g, fv.State, procs), Bypass: m.bypassing(procs)})
+				Status: m.appStatus(g, fv.State, ref, procs, frozen), Bypass: m.bypassing(procs)})
 		}
 		v.Groups = append(v.Groups, gv)
 		if up && g.verdict == rules.Bad {
@@ -2162,7 +2225,11 @@ func (m *Manager) suggest(out []rules.Suggestion, r settings.Rule) []rules.Sugge
 	return out
 }
 
-func (m *Manager) appStatus(g *group, st fsm.State, procs []ptable.Proc) string {
+func (m *Manager) appStatus(g *group, st fsm.State, ref settings.AppRef, procs []ptable.Proc, frozen []sysapi.ProcID) string {
+	level := m.heldLevel(g)
+	isFrozen := func(p ptable.Proc) bool {
+		return slices.ContainsFunc(frozen, func(id sysapi.ProcID) bool { return sameID(id, p.ID) })
+	}
 	switch {
 	case len(procs) == 0 && st == fsm.StateClosed:
 		return StatusClosed
@@ -2175,10 +2242,18 @@ func (m *Manager) appStatus(g *group, st fsm.State, procs []ptable.Proc) string 
 			return g.failedAt(p.ID) >= 0
 		}):
 		return StatusFreezeFailed
+	case level != hrules.LevelNone && slices.ContainsFunc(procs, func(p ptable.Proc) bool { return g.argsOnly[p.ID] }):
+		return StatusNotBlockableArgs // D3: matched by its command line, frozen instead
+	case st == fsm.StateSuspect && g.cut && !slices.ContainsFunc(procs, isFrozen):
+		return StatusCut
 	case st == fsm.StateSuspect:
 		return StatusFrozen // a frozen app with an old connection is frozen (AppView.Bypass says it)
 	case m.bypassing(procs):
 		return StatusBypass
+	case level == hrules.LevelProxyOnly && m.cat[ref.Catalog].Proxy == "env" && !m.devOn:
+		return StatusNeedsDevTools // D5: ignores the system proxy, and nothing hands it ours
+	case level == hrules.LevelProxyOnly:
+		return StatusProxyOnly
 	}
 	return StatusRunning
 }

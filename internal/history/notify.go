@@ -81,6 +81,14 @@ func (n *Notifier) Decide(e Event, now time.Time) *Notice {
 			"ru": ru + names(e.Apps),
 			"en": en + names(e.Apps),
 		}}
+	case KindCut:
+		if len(e.Apps) == 0 {
+			return nil
+		}
+		return &Notice{Kind: NoticePaused, Text: map[string]string{
+			"ru": "Сеть отключена: " + names(e.Apps),
+			"en": "Network cut: " + names(e.Apps),
+		}}
 	case KindFreezeFailed:
 		if len(e.Apps) == 0 {
 			return nil

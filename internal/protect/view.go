@@ -20,6 +20,16 @@ const (
 	// StatusFreezeFailed: the freeze of a process failed (not access
 	// denied); it runs, and is not tried again in this episode.
 	StatusFreezeFailed = "freeze_failed"
+	// Stage 3a network blocks (D1 to D5).
+	StatusCut       = "cut"        // «Сеть отключена»: its group is cut, the app stays open
+	StatusProxyOnly = "proxy_only" // «Только через Затвор»: only loopback, so only our proxy
+	// StatusNeedsDevTools: proxy-only, and the app ignores the system proxy
+	// while dev-tool routing is off, so it has no network at all (D5).
+	StatusNeedsDevTools = "needs_devtools"
+	// StatusNotBlockableArgs: matched only by its command line; its
+	// executable cannot be blocked without blocking every other run of it,
+	// so it is frozen instead (D3).
+	StatusNotBlockableArgs = "not_blockable_args"
 )
 
 // View warnings (stable codes the UI words).
@@ -76,8 +86,17 @@ type GroupView struct {
 	CloseAt *time.Time `json:"closeAt,omitempty"`
 	Reason  string     `json:"reason"`
 	// Kept: "keep frozen" was chosen for this episode (no close timer).
-	Kept bool      `json:"kept,omitempty"`
-	Apps []AppView `json:"apps"`
+	Kept bool `json:"kept,omitempty"`
+	// Isolation is how the group is held now: "cut" (its network, through
+	// the helper), "frozen", "cut+frozen" or "" (neither).
+	Isolation string `json:"isolation,omitempty"`
+	// Level is the block the helper confirmed for it: "none" (or ""),
+	// "proxy-only" or "cut".
+	Level string `json:"level,omitempty"`
+	// CutError is why its network could not be cut, so it was frozen
+	// instead: helper_unavailable, helper_timeout or helper_failed.
+	CutError string    `json:"cutError,omitempty"`
+	Apps     []AppView `json:"apps"`
 }
 
 // AppView is one app of a group.
