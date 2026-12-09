@@ -908,3 +908,90 @@ func TestUnresetProcessNotCovered(t *testing.T) {
 		}
 	})
 }
+
+// testEnv is a Windows environment for broadDir.
+func testEnv(k string) string {
+	return map[string]string{
+		"ProgramFiles": `C:\Program Files`, "ProgramFiles(x86)": `C:\Program Files (x86)`, "ProgramW6432": `C:\Program Files`,
+		"USERPROFILE": `C:\Users\artur`, "LOCALAPPDATA": `C:\Users\artur\AppData\Local`, "APPDATA": `C:\Users\artur\AppData\Roaming`,
+		"TEMP": `C:\Users\artur\AppData\Local\Temp`, "TMP": `C:\Users\artur\AppData\Local\Temp`,
+		"WINDIR": `C:\Windows`, "SystemDrive": `C:`,
+	}[k]
+}
+
+// Item 2 (R6-4): the pure part.
+func TestBroadDir(t *testing.T) {
+	for dir, want := range map[string]bool{
+		`c:\`: true, `d:\`: true, `\\srv\share\`: true, `\\?\c:\`: true,
+		`c:\program files\`: true, `c:\program files (x86)\`: true, `c:\users\artur\`: true,
+		`c:\users\artur\appdata\local\`: true, `c:\users\artur\appdata\roaming\`: true,
+		`c:\users\artur\appdata\local\temp\`: true, `c:\users\`: true, `c:\program files\windowsapps\`: true,
+		`c:\windows\`: true, `c:\windows\system32\`: true, `c:\windows\system32\wbem\`: true,
+		`c:\program files\git\bin\`: false, `c:\users\artur\appdata\local\anthropicclaude\`: false,
+		`\\srv\share\apps\`: false, `c:\apps\claude\`: false, `c:\tools\`: false,
+	} {
+		if got := broadDir(dir, testEnv); got != want {
+			t.Errorf("broadDir(%q) = %v, want %v", dir, got, want)
+		}
+	}
+	// Without the variables the users folder and Windows still count.
+	none := func(string) string { return "" }
+	if !broadDir(`c:\users\`, none) || !broadDir(`c:\windows\system32\`, none) || broadDir(`c:\apps\x\`, none) {
+		t.Fatal("defaults without the environment")
+	}
+}
+
+// Item 2 (R6-4): a root that lies directly in a broad folder admits only its
+// own image to the paths; its other children are frozen on a cut in block
+// mode. A narrow install folder still admits its children.
+func TestBroadRootDirAdmitsOnlyRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		app      settings.AppRef
+		root     string
+		child    string
+		admitted bool
+	}{
+		{"exact path in Program Files", settings.AppRef{Path: `C:\Program Files\x.exe`}, `C:\Program Files\x.exe`, `C:\Program Files\Git\bin\git.exe`, false},
+		{"exe in System32", settings.AppRef{Exe: "tool.exe"}, `C:\Windows\System32\tool.exe`, `C:\Windows\System32\conhost.exe`, false},
+		{"drive root", settings.AppRef{Path: `C:\x.exe`}, `C:\x.exe`, `C:\tools\y.exe`, false},
+		{"narrow folder", settings.AppRef{Path: claudeExe}, claudeExe, `C:\Apps\Claude\resources\helper.exe`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blk := &fakeBlocker{}
+			grp := settings.Group{ID: "claude", Name: "claude", Rule: nlRule(), Apps: []settings.AppRef{tc.app}}
+			h := newHarness(t, tunnelMode(grp), withBlocker(blk))
+			h.m.sysEnv = testEnv
+			h.tbl.set(proc(100, tc.root), kid(101, tc.child))
+			cutByTunnelLoss(t, h)
+			r := ruleOf(mustLast(t, blk), "claude")
+			if r.Level != hrules.LevelCut || !slices.ContainsFunc(r.Paths, func(p string) bool { return strings.EqualFold(p, tc.root) }) {
+				t.Fatalf("the root's image is not cut: %+v", r)
+			}
+			for _, c := range blk.allSets() {
+				if got := slices.Contains(ruleOf(c.bs, "claude").Paths, tc.child); got && !tc.admitted {
+					t.Fatalf("the child of a broad folder was sent: %+v", c.bs)
+				}
+			}
+			if got := slices.Contains(r.Paths, tc.child); got != tc.admitted {
+				t.Fatalf("child in paths %v, want %v: %+v", got, tc.admitted, r)
+			}
+			wantSusp := 1
+			if tc.admitted {
+				wantSusp = 0
+			}
+			if h.ctl.get(h.ctl.suspends, 101) != wantSusp || h.ctl.get(h.ctl.suspends, 100) != 0 {
+				t.Fatalf("suspends: child %d root %d", h.ctl.get(h.ctl.suspends, 101), h.ctl.get(h.ctl.suspends, 100))
+			}
+		})
+	}
+}
+
+func mustLast(t *testing.T, blk *fakeBlocker) []sysapi.BlockRule {
+	t.Helper()
+	bs, ok := blk.last()
+	if !ok {
+		t.Fatal("no set was sent")
+	}
+	return bs
+}

@@ -274,6 +274,9 @@ type Manager struct {
 	cfgCheck CheckView
 
 	lastProcs []ptable.Proc
+	// sysEnv reads this process's environment (broadDir); os.Getenv, set
+	// by tests.
+	sysEnv func(string) string
 	// bypass are the processes of the last TCP-table read that went around
 	// the proxy, by ProcID: a reused PID never inherits the flag (M5).
 	bypass   map[sysapi.ProcID]bool
@@ -350,7 +353,7 @@ func New(d Deps) *Manager {
 		d.Save = func(settings.Protection) error { return nil }
 	}
 	m := &Manager{d: d, cat: map[string]catalog.App{}, exits: map[string]string{}, runs: map[string]*runRec{}, wantGroups: map[string]bool{},
-		results: make(chan roundResult, 4), kick: make(chan struct{}, 1), routeDue: true, dnsDue: true}
+		results: make(chan roundResult, 4), kick: make(chan struct{}, 1), routeDue: true, dnsDue: true, sysEnv: os.Getenv}
 	for _, a := range d.Catalog {
 		m.cat[a.ID] = a
 	}
@@ -678,12 +681,14 @@ func (m *Manager) applyProcs(now time.Time, procs []ptable.Proc) {
 			}
 			for _, t := range trees[appKey(gi, ai)] {
 				g.appProcs[ai] = append(g.appProcs[ai], t.All...)
-				dir := ""
+				// A root in a broad folder (R6-4) admits only its own image.
+				dir, broad := "", false
 				if !t.ArgsOnly {
 					dir = installDir(t.Root.Image)
+					broad = dir != "" && broadDir(dir, m.sysEnv)
 				}
 				for _, p := range t.All {
-					if inDir(p.Image, dir) {
+					if broad && samePath(p.Image, t.Root.Image) || !broad && inDir(p.Image, dir) {
 						g.pathOK[p.ID] = true
 					}
 					if t.ArgsOnly {

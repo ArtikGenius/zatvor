@@ -317,10 +317,11 @@ func (m *Manager) staticPaths(apps []settings.AppRef) []string {
 // notePaths remembers the images of g's processes (D3), on the scan that
 // sees them; they stay while the configuration does, so a relaunch is
 // blocked before the scan that sees it. Only images inside the install
-// directory of their tree's root join (pathOK, R6-1): a shared tool the app
-// starts (git.exe, node.exe) is never blocked for everything else; it is
-// frozen on a cut and bypass-checked under proxy-only like any process the
-// kernel does not cover.
+// directory of their tree's root join (pathOK, R6-1), and only the root's
+// own image when that directory is a broad one (broadDir, R6-4): a shared
+// tool the app starts (git.exe, node.exe) is never blocked for everything
+// else; it is frozen on a cut and bypass-checked under proxy-only like any
+// process the kernel does not cover.
 func (g *group) notePaths() {
 	if g.seen == nil {
 		g.seen = map[string]string{}
@@ -349,6 +350,12 @@ func installDir(image string) string {
 // inDir: image lies in dir (from installDir) or below it.
 func inDir(image, dir string) bool {
 	return dir != "" && strings.HasPrefix(strings.ToLower(strings.ReplaceAll(image, "/", `\`)), dir)
+}
+
+// samePath: a and b name the same file (case-insensitive, either
+// separator); an empty path is nobody's.
+func samePath(a, b string) bool {
+	return a != "" && strings.EqualFold(strings.ReplaceAll(a, "/", `\`), strings.ReplaceAll(b, "/", `\`))
 }
 
 func (m *Manager) desiredSet() []sysapi.BlockRule {
@@ -727,4 +734,58 @@ func (m *Manager) QuitBlocks() {
 		cancel()
 	}
 	m.blk.quitting = true
+}
+
+// broadDir (ruling R6-4): dir (from installDir) is a folder that holds
+// unrelated programs, so a tree root lying directly in it says nothing
+// about its children: a drive or share root, the program files folders,
+// the user's profile, AppData, temp and Users folders, WindowsApps, or
+// Windows itself or anything below it. Missing variables fall back to
+// C:\Users and C:\Windows.
+func broadDir(dir string, env func(string) string) bool {
+	norm := func(v string) string {
+		v = strings.ToLower(strings.TrimSpace(strings.ReplaceAll(v, "/", `\`)))
+		switch {
+		case strings.HasPrefix(v, `\\?\unc\`):
+			v = `\\` + v[len(`\\?\unc\`):]
+		case strings.HasPrefix(v, `\\?\`), strings.HasPrefix(v, `\\.\`):
+			v = v[4:]
+		}
+		if v != "" && !strings.HasSuffix(v, `\`) {
+			v += `\`
+		}
+		return v
+	}
+	d := norm(dir)
+	if len(d) == 3 && d[1] == ':' && d[2] == '\\' {
+		return true // a drive root
+	}
+	if strings.HasPrefix(d, `\\`) && len(strings.Split(strings.Trim(d, `\`), `\`)) <= 2 {
+		return true // a share root
+	}
+	exact := []string{}
+	for _, k := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"} {
+		if v := norm(env(k)); v != "" {
+			exact = append(exact, v)
+		}
+	}
+	if up := norm(env("USERPROFILE")); up != "" {
+		exact = append(exact, installDir(strings.TrimSuffix(up, `\`))) // the Users folder
+	}
+	sys := env("SystemDrive")
+	if sys == "" {
+		sys = "C:"
+	}
+	exact = append(exact, norm(sys+`\Users`))
+	if pf := norm(env("ProgramFiles")); pf != "" {
+		exact = append(exact, pf+`windowsapps\`)
+	}
+	if slices.Contains(exact, d) {
+		return true
+	}
+	win := []string{norm(env("WINDIR")), norm(env("SystemRoot"))}
+	if win[0] == "" && win[1] == "" {
+		win = []string{norm(sys + `\Windows`)}
+	}
+	return slices.ContainsFunc(win, func(w string) bool { return w != "" && strings.HasPrefix(d, w) })
 }
