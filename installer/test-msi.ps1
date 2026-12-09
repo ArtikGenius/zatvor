@@ -203,15 +203,30 @@ function Connect-ThroughTestServer($ts) {
 # Our WFP provider (internal/helper/wfp/ids.go ProviderID).
 $OurProvider = '{5a7a7f0e-2ef6-40af-9059-38fa45889436}'
 
-# Filters of our provider, counted in the dump of `netsh wfp show filters`.
-function Get-OurFilterCount {
+# The filters of our provider in the dump of `netsh wfp show filters`, one
+# line each ("filterKey name layer"), or $null when there is no dump. Only
+# the <filters> section counts: the dump also lists providers and sublayers,
+# and our provider and sublayer exist (with no filter) from the helper's
+# first start on, so a plain count of <providerKey> is 2 on a clean install.
+function Get-OurFilters {
     $f = Join-Path $LogDir 'wfp-filters.xml'
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
     & netsh.exe wfp show filters file="$f" *> $null
-    if (-not (Test-Path -LiteralPath $f)) { return -1 }
-    $xml = [IO.File]::ReadAllText($f)
-    [regex]::Matches($xml, '<providerKey>' + [regex]::Escape($OurProvider) + '</providerKey>', 'IgnoreCase').Count
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    try { $doc = [xml][IO.File]::ReadAllText($f) } catch { Write-Host "wfp dump unreadable: $($_.Exception.Message)"; return $null }
+    $items = @($doc.SelectNodes('//filters/item') | Where-Object { $null -ne $_ -and "$($_.providerKey)".Trim() -eq $OurProvider })
+    , [string[]]@($items | ForEach-Object { "$($_.filterKey) $($_.displayData.name) $($_.layerKey)" })
 }
+# The number of our filters (-1: no dump); the keys are kept in
+# $script:OurFilterKeys for messages (Format-OurFilters).
+$script:OurFilterKeys = @()
+function Get-OurFilterCount {
+    $fl = Get-OurFilters
+    if ($null -eq $fl) { $script:OurFilterKeys = @(); return -1 }
+    $script:OurFilterKeys = $fl
+    $fl.Count
+}
+function Format-OurFilters { if ($script:OurFilterKeys.Count -eq 0) { 'none' } else { $script:OurFilterKeys -join '; ' } }
 
 function Get-HelperService { Get-Service -Name ZatvorHelper -ErrorAction SilentlyContinue }
 
@@ -269,6 +284,13 @@ function Invoke-DaemonApi([string]$Method, [string]$Path, $Body) {
     Invoke-RestMethod @args2
 }
 
+# The protection view as JSON, for diagnostics while the daemon still runs.
+function Show-ProtectionView([string]$Where) {
+    Write-Host "::group::protection view ($Where)"
+    try { (Invoke-DaemonApi 'GET' '/v1/protection' $null | ConvertTo-Json -Depth 8) | Out-Host } catch { Write-Host "protection: $($_.Exception.Message)" }
+    Write-Host '::endgroup::'
+}
+
 function Show-DDiag([string]$Where) {
     Write-Host "::group::scenario D diagnostics ($Where)"
     $svc = Get-HelperService
@@ -277,7 +299,8 @@ function Show-DDiag([string]$Where) {
     & sc.exe qfailure ZatvorHelper 2>&1 | Out-Host
     $cli = Join-Path $InstallDir 'zatvor.exe'
     if (Test-Path -LiteralPath $cli) { Write-Host '--- zatvor status'; & $cli status 2>&1 | Out-Host }
-    Write-Host "filters of our provider: $(Get-OurFilterCount)"
+    $n = Get-OurFilterCount
+    Write-Host "filters of our provider: $n ($(Format-OurFilters))"
     try { Write-Host '--- protection'; (Invoke-DaemonApi 'GET' '/v1/protection' $null | ConvertTo-Json -Depth 8) | Out-Host } catch { Write-Host "protection: $($_.Exception.Message)" }
     Get-ChildItem (Join-Path $env:ProgramData 'Zatvor\helper') -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "helper dir: $($_.Name)" }
     Write-Host '::endgroup::'
@@ -287,6 +310,7 @@ $ts = $null
 $ui = $null
 $lan = $null
 $dCopyDir = $null
+$dHold = $null
 try {
     Set-RunnerLiveGate $true
     $before = Get-ProxySnapshot
@@ -406,7 +430,8 @@ try {
         Check ($cfg -match 'AUTO_START' -and $cfg -match 'LocalSystem') 'D: the service starts automatically as LocalSystem'
         $fail = (& sc.exe qfailure ZatvorHelper 2>&1 | Out-String)
         Check (([regex]::Matches($fail, 'RESTART -- Delay = 5000 milliseconds')).Count -ge 3) 'D: failure actions restart after 5 s three times'
-        Check ((Get-OurFilterCount) -eq 0) 'D: no filters of our provider right after the install'
+        $n = Get-OurFilterCount
+        Check ($n -eq 0) "D: no filters of our provider right after the install ($n$(if ($n -ne 0) { ": $(Format-OurFilters)" }))"
 
         Remove-Item -LiteralPath (Join-Path $UserData 'run\api.json') -Force -ErrorAction SilentlyContinue
         $daemon = Start-Daemon 'daemon-d'
@@ -426,17 +451,46 @@ try {
         "D: listener $url, curl copy $copy, proxy $server"
         Check ((Invoke-CurlCopy $copy $url $null) -eq 0) 'D: before protection the copy reaches the listener directly'
 
-        # protection on, mode tunnel (system proxy), group by exact path
+        # A second protected copy that keeps running (ping.exe on loopback,
+        # one echo a second): a group with a running process is checked and
+        # reaches "ok", and the view can show its app at proxy_only. The
+        # curl copy alone runs only for seconds at a time, so the group would
+        # sit idle or in "checking" while the curl checks run.
+        $holder = Join-Path $dCopyDir ('p' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.exe')
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination $holder
+        $holderName = Split-Path -Leaf $holder
+        $dHold = Start-Process -FilePath $holder -ArgumentList @('-n', '3600', '127.0.0.1') -PassThru -WindowStyle Hidden
+
+        # protection on, mode tunnel (system proxy), group by exact path. The
+        # rule allows every exit address, so the group is ok while connected
+        # and stays at proxy-only: a group that is not ok would be cut (D1,
+        # D2), and a cut also closes loopback to our proxy's ports.
         $cur = (Invoke-DaemonApi 'GET' '/v1/settings' $null).protection
         $cur.enabled = $true
         $cur.mode = 'tunnel'
-        $cur.groups = @(@{ id = 'dtest'; name = 'dtest'; apps = @(@{ path = $copy }); rule = @{ tunnelOnly = $true; countries = @(); cidrs = @('0.0.0.0/0', '::/0') } })
+        $cur.groups = @(@{ id = 'dtest'; name = 'dtest'; apps = @(@{ path = $copy }, @{ path = $holder }); rule = @{ tunnelOnly = $true; countries = @(); cidrs = @('0.0.0.0/0', '::/0') } })
         [void](Invoke-DaemonApi 'PUT' '/v1/protection' $cur)
         $held = Wait-For { try { $v = Invoke-DaemonApi 'GET' '/v1/protection' $null; @($v.groups | Where-Object { $_.id -eq 'dtest' -and $_.level -eq 'proxy-only' }).Count -eq 1 } catch { $false } } 40 'the helper to confirm proxy-only for the group'
         Check $held 'D: the helper confirmed the proxy-only block for the group'
-        Check ((Get-OurFilterCount) -gt 0) "D: filters of our provider exist ($(Get-OurFilterCount))"
+        $dGroup = {
+            try { @((Invoke-DaemonApi 'GET' '/v1/protection' $null).groups | Where-Object { $_.id -eq 'dtest' })[0] } catch { $null }
+        }
+        $groupOk = Wait-For {
+            $g = & $dGroup
+            $null -ne $g -and "$($g.state)" -eq 'ok' -and "$($g.level)" -eq 'proxy-only' -and
+                @($g.apps | Where-Object { ("$($_.id)" -eq "path:$holder" -or "$($_.name)" -eq $holderName) -and "$($_.status)" -eq 'proxy_only' }).Count -eq 1
+        } 90 'the group to be ok with the running copy at proxy_only'
+        $g = & $dGroup
+        $ha = if ($null -ne $g) { @($g.apps | Where-Object { ("$($_.id)" -eq "path:$holder" -or "$($_.name)" -eq $holderName) })[0] } else { $null }
+        Check $groupOk "D: the group is ok and the running copy is held at proxy-only (state $($g.state), reason $($g.reason), level $($g.level), app $($ha.status), $($ha.procs) process(es))"
+        $n = Get-OurFilterCount
+        Check ($n -gt 0) "D: filters of our provider exist ($n)"
         Check ((Invoke-CurlCopy $copy $url $null) -in 7, 28) 'D: the protected copy cannot reach the primary-IPv4 listener directly'
-        Check ((Invoke-CurlCopy $copy $url $server) -eq 0) 'D: the protected copy reaches the listener through the proxy'
+        $viaProxy = Invoke-CurlCopy $copy $url $server
+        $g = & $dGroup
+        Check ($viaProxy -eq 0) "D: the protected copy reaches the listener through the proxy (curl exit $viaProxy; group state $($g.state), level $($g.level))"
+        # the daemon is killed next: dump its view now if anything failed so far
+        if ($failures.Count -gt $failuresBeforeD) { Show-ProtectionView 'scenario D, before the daemon is killed' }
 
         # the block outlives the daemon
         & taskkill.exe /F /T /PID $daemon.Id | Out-Host
@@ -450,7 +504,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $env:TEMP 'zatvor-uninstall-cleanup.log') -Destination (Join-Path $LogDir 'uninstall-cleanup-d.txt') -ErrorAction SilentlyContinue
         $gone = Wait-For { $null -eq (Get-HelperService) } 20 'the service to be removed'
         Check $gone 'D: service ZatvorHelper is gone after the uninstall'
-        Check ((Get-OurFilterCount) -eq 0) "D: zero filters of our provider after the uninstall ($(Get-OurFilterCount))"
+        $n = Get-OurFilterCount
+        Check ($n -eq 0) "D: zero filters of our provider after the uninstall ($n$(if ($n -ne 0) { ": $(Format-OurFilters)" }))"
         Check ((Invoke-CurlCopy $copy $url $null) -eq 0) 'D: after the uninstall the copy reaches the listener directly'
         Assert-Gone 'D'
         $after = Get-ProxySnapshot
@@ -463,6 +518,8 @@ try {
     if ($failures.Count -gt $failuresBeforeD) { Show-DDiag 'after scenario D' }
     Stop-LanListener $lan
     $lan = $null
+    if ($dHold -and -not $dHold.HasExited) { Stop-Process -Id $dHold.Id -Force -ErrorAction SilentlyContinue; [void]$dHold.WaitForExit(10000) }
+    $dHold = $null
     if ($dCopyDir) { Remove-Item -LiteralPath $dCopyDir -Recurse -Force -ErrorAction SilentlyContinue }
     # leave nothing behind for the portable test, even when D failed half way
     if (@(Get-Arp).Count -gt 0) { [void](Uninstall-Zatvor 'uninstall-d-cleanup') }
@@ -493,6 +550,7 @@ try {
     try { Set-RunnerLiveGate $false } catch { Write-Host "could not remove the machine-level ZATVOR_ALLOW_LIVE: $($_.Exception.Message)" }
     if ($ui -and -not $ui.HasExited) { Stop-Process -Id $ui.Id -Force -ErrorAction SilentlyContinue }
     Stop-LanListener $lan
+    if ($dHold -and -not $dHold.HasExited) { Stop-Process -Id $dHold.Id -Force -ErrorAction SilentlyContinue }
     if ($ts) { Stop-Process -Id $ts.Process.Id -Force -ErrorAction SilentlyContinue }
     if ($failures.Count -gt 0) { Show-Logs }
 }
