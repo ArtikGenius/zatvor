@@ -402,8 +402,11 @@ function Set-Protection($Settings) {
     [IO.File]::WriteAllText($f, ($Settings | ConvertTo-Json -Depth 8 -Compress), (New-Object Text.UTF8Encoding $false))
     Send-Cmd "protection-put $f"
 }
-function New-Protection([bool]$Enabled, $Groups) {
-    [ordered]@{ enabled = $Enabled; mode = 'tunnel'; keepFrozen = $false; onQuit = 'close'; closeAfterSec = 600; groups = @($Groups); trusted = @() }
+# OnProblem (stage 3a, D1): "block" is the default with the helper installed
+# (a failed check cuts the group's network, nothing is frozen); K1 asks for
+# "freeze" to test the stage 2 freeze, then "block" in a short phase of its own.
+function New-Protection([bool]$Enabled, $Groups, [string]$OnProblem = 'block') {
+    [ordered]@{ enabled = $Enabled; mode = 'tunnel'; keepFrozen = $false; onQuit = 'close'; onProblem = $OnProblem; closeAfterSec = 600; groups = @($Groups); trusted = @() }
 }
 
 # ---- the daemon alone (idle budgets): its own API with its token, no UI ----
@@ -553,8 +556,10 @@ try {
     } else {
         $k1Group = [ordered]@{ id = 'k1'; name = 'K1 webview'; apps = @(@{ exe = 'msedgewebview2.exe' }); rule = [ordered]@{ tunnelOnly = $true; countries = @(); cidrs = @() } }
         $k1On = $true
-        $put = Set-Protection (New-Protection $true @($k1Group))
-        Check ($null -ne $put -and $put.ok -and $put.groups -eq 1) "K1: protection on with the rule Exe msedgewebview2.exe (step $($put.step), code $($put.code))"
+        # onProblem "freeze": with the helper installed the default ("block")
+        # would cut the copy's network instead of freezing it (D1).
+        $put = Set-Protection (New-Protection $true @($k1Group) 'freeze')
+        Check ($null -ne $put -and $put.ok -and $put.groups -eq 1) "K1: protection on with the rule Exe msedgewebview2.exe, onProblem freeze (step $($put.step), code $($put.code))"
         [void](Wait-For { $v = Get-ProtectionView; $null -ne $v -and @($v.groups).Count -eq 1 -and "$($v.groups[0].state)" -ne 'checking' } 60 'the K1 group to be checked')
         $v = Get-ProtectionView
         $g = @($v.groups)[0]
@@ -601,6 +606,25 @@ try {
         Check ($null -ne $put -and $put.ok) "K1: protection off again (code $($put.code))"
         if ($null -ne $put -and $put.ok) { $k1On = $false }
         Check (Wait-For { Test-Counting $copyCounter } 15 'the copy to run again') 'K1: turning protection off resumed the copy'
+
+        # onProblem "block" (D1, the default with the helper): still
+        # disconnected, so the group's check fails at once; its network is
+        # cut through the helper and nothing is frozen, ours least of all.
+        $k1On = $true
+        $put = Set-Protection (New-Protection $true @($k1Group) 'block')
+        $cutSeen = $false
+        if ($null -ne $put -and $put.ok) {
+            $cutSeen = Wait-For { $v = Get-ProtectionView; $null -ne $v -and @($v.groups).Count -eq 1 -and "$(@(@($v.groups)[0].apps)[0].status)" -eq 'cut' } 60 'the K1 group to cut the copy'
+        }
+        $v = Get-ProtectionView
+        $g = if ($null -ne $v) { @($v.groups)[0] } else { $null }
+        $k1App = if ($null -ne $g) { @($g.apps)[0] } else { $null }
+        $own = @(& $ownStates | Where-Object { $null -ne $_ })
+        $c = Get-ThreadStates $copy.Id
+        $ownOk = $own.Count -ge 1 -and @($own | Where-Object { -not (Test-Untouched $_) }).Count -eq 0
+        Check ($cutSeen -and "$($k1App.status)" -eq 'cut' -and $ownOk -and (Test-Untouched $c)) "K1: with onProblem block the group cuts the copy, nothing frozen (put ok $($put.ok), state $($g.state), reason $($g.reason), level $($g.level), app $($k1App.status); copy $(Format-Threads $c); none of our $($own.Count) WebView2 processes suspended: $ownOk)"
+        $put = Set-Protection (New-Protection $false @())
+        if ($null -ne $put -and $put.ok) { $k1On = $false } else { Write-Host "K1: protection off after the block phase failed (code $($put.code))" }
     }
     Stop-GuardChild $copy
 
