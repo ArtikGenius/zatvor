@@ -178,9 +178,9 @@ func TestClosePolitely(t *testing.T) {
 		asked, grace = slices.Clone(ids), g
 		return []sysapi.ProcID{id(100), id(102)}, []sysapi.ProcID{id(101)}
 	})
-	closed, remaining, err := f.ClosePolitely("g", []sysapi.ProcID{id(100), id(102)})
-	if err != nil {
-		t.Fatal(err)
+	closed, remaining, notAsked, err := f.ClosePolitely("g", []sysapi.ProcID{id(100), id(101), id(102)})
+	if err != nil || len(notAsked) != 0 {
+		t.Fatal(notAsked, err)
 	}
 	if got := pids(asked); !slices.Equal(got, []int{100, 101, 102}) || grace != 30*time.Second {
 		t.Fatalf("asked %v with %s", got, grace)

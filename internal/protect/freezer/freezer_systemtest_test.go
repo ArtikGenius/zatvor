@@ -277,9 +277,9 @@ func TestClosePolitelyFrozenWindow(t *testing.T) {
 		t.Fatalf("Freeze = %v, %+v", frozen, np)
 	}
 	start := time.Now()
-	closed, remaining, err := f.ClosePolitely("g", nil)
-	if err != nil || len(closed) != 1 || len(remaining) != 0 {
-		t.Fatalf("ClosePolitely = %v, %v, %v", closed, remaining, err)
+	closed, remaining, notAsked, err := f.ClosePolitely("g", []sysapi.ProcID{id})
+	if err != nil || len(closed) != 1 || len(remaining) != 0 || len(notAsked) != 0 {
+		t.Fatalf("ClosePolitely = %v, %v, %v, %v", closed, remaining, notAsked, err)
 	}
 	if waited := time.Since(start); waited > 10*time.Second {
 		t.Fatalf("closing took %s", waited)

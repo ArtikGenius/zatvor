@@ -23,8 +23,11 @@
 // process is reported elevated (not protected).
 //
 // ClosePolitely is the close of a group whose network is cut (D6): it
-// resumes what the group has frozen, then asks every process to close
-// through its windows (proc/politeclose) and terminates nothing.
+// resumes the given processes the group has frozen, then asks them to
+// close through their windows (proc/politeclose) and terminates nothing.
+// A process it asked that is frozen again later (FreezePending) carries
+// the mark pending in the journal: no Close, GiveUp or CloseAll ever
+// terminates such an entry.
 package freezer
 
 import (
@@ -73,6 +76,9 @@ type Entry struct {
 	// Via is ViaHelper when the helper suspended it (our own handle was
 	// refused); "" for our own handle.
 	Via string `json:"via,omitempty"`
+	// Pending: a polite close asked this process to close (D6), so it is
+	// never terminated (Close and GiveUp skip it, CloseAll resumes it).
+	Pending bool `json:"pending,omitempty"`
 }
 
 // Helper is the privileged helper as the freezer uses it (a
@@ -211,6 +217,17 @@ func sameProc(a, b sysapi.ProcID) bool { return a.PID == b.PID && a.Created.Equa
 // denied) is done again through the helper when it is ok; the entry says
 // via "helper" before the helper acts.
 func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.ProcID, notProtected []NotProtected) {
+	return f.freeze(group, procs, false)
+}
+
+// FreezePending is Freeze for processes a polite close asked to close and
+// left running (D6): their entries carry the mark pending, on disk before
+// their Suspend, so no terminate ever acts on them.
+func (f *Freezer) FreezePending(group string, procs []ptable.Proc) (frozen []sysapi.ProcID, notProtected []NotProtected) {
+	return f.freeze(group, procs, true)
+}
+
+func (f *Freezer) freeze(group string, procs []ptable.Proc, pending bool) (frozen []sysapi.ProcID, notProtected []NotProtected) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -243,7 +260,7 @@ func (f *Freezer) Freeze(group string, procs []ptable.Proc) (frozen []sysapi.Pro
 	at := f.now().UTC()
 	for i, j := range todo {
 		id := j.id
-		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at, Via: j.via})
+		f.entries = append(f.entries, Entry{Group: group, ID: id, Suspends: 1, At: at, Via: j.via, Pending: pending})
 		if err := f.save(); err != nil {
 			f.logf("freezer: group %q: not frozen: %v", group, err)
 			f.entries = f.entries[:len(f.entries)-1]
@@ -341,7 +358,7 @@ func rootFirst(procs []ptable.Proc) []ptable.Proc {
 // An entry whose Resume failed otherwise stays, and the error is returned.
 // A group with no entries is a no-op.
 func (f *Freezer) Resume(group string) error {
-	_, err := f.act(group, "resume", nil, sysapi.ProcessControl.Resume)
+	_, _, err := f.act(group, "resume", nil, sysapi.ProcessControl.Resume)
 	return err
 }
 
@@ -351,53 +368,68 @@ func (f *Freezer) ResumeOnly(group string, ids ...sysapi.ProcID) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	only := func(id sysapi.ProcID) bool {
-		return slices.ContainsFunc(ids, func(x sysapi.ProcID) bool { return sameProc(x, id) })
-	}
-	_, err := f.act(group, "resume", only, sysapi.ProcessControl.Resume)
+	_, _, err := f.act(group, "resume", among(ids), sysapi.ProcessControl.Resume)
 	return err
+}
+
+// among accepts the entries whose process is one of ids.
+func among(ids []sysapi.ProcID) func(Entry) bool {
+	return func(e Entry) bool {
+		return slices.ContainsFunc(ids, func(x sysapi.ProcID) bool { return sameProc(x, e.ID) })
+	}
 }
 
 // Close terminates every process the journal holds for group while it is
 // still frozen: never Resume first. It returns how many it terminated.
-// Entries are removed like in Resume.
+// Entries are removed like in Resume. An entry marked pending (a polite
+// close asked it, D6) is never terminated: it stays frozen and journaled.
 func (f *Freezer) Close(group string) (closed int, err error) {
-	return f.act(group, "terminate", nil, sysapi.ProcessControl.Terminate)
+	closed, _, err = f.act(group, "terminate", func(e Entry) bool { return !e.Pending }, sysapi.ProcessControl.Terminate)
+	return closed, err
 }
 
 // ClosePolitely closes group the polite way (D6), for a group whose
-// network is cut: it resumes every process the journal holds for the group
-// (entries removed like in Resume), then asks those and ids to close
-// through their windows (politeclose.Close) and waits up to
-// politeclose.Grace. It never terminates. closed are the processes that
-// exited (or were gone), remaining those that still run; err is a failed
-// resume (that process stays frozen and journaled). The freezer's lock is
-// not held during the wait. Held entries are left alone.
-func (f *Freezer) ClosePolitely(group string, ids []sysapi.ProcID) (closed, remaining []sysapi.ProcID, err error) {
+// network is cut: it resumes the processes among ids that the journal
+// holds for the group (entries removed like in Resume), then asks ids to
+// close through their windows (politeclose.Close) and waits up to
+// politeclose.Grace. It never terminates. Only ids are resumed and asked:
+// the group's other entries stay frozen, since the caller checked only ids
+// against the cut. closed are the processes that exited (or were gone),
+// remaining those that still run, notAsked those it did not ask: a failed
+// resume (err says why; that process stays frozen and journaled) or a held
+// entry. The freezer's lock is not held during the wait.
+func (f *Freezer) ClosePolitely(group string, ids []sysapi.ProcID) (closed, remaining, notAsked []sysapi.ProcID, err error) {
 	f.mu.Lock()
-	all := slices.DeleteFunc(slices.Clone(ids), f.isHeld)
-	for _, e := range f.entries {
-		if e.Group == group && !f.isHeld(e.ID) && !slices.ContainsFunc(all, func(id sysapi.ProcID) bool { return sameProc(id, e.ID) }) {
-			all = append(all, e.ID)
-		}
-	}
 	polite := f.polite
+	held := slices.Clone(f.held)
 	f.mu.Unlock()
-	_, err = f.act(group, "resume", nil, sysapi.ProcessControl.Resume)
-	closed, remaining = polite(all, politeclose.Grace)
-	return closed, remaining, err
+	_, failed, err := f.act(group, "resume", among(ids), sysapi.ProcessControl.Resume)
+	var ask []sysapi.ProcID
+	for _, id := range ids {
+		is := func(x sysapi.ProcID) bool { return sameProc(x, id) }
+		if slices.ContainsFunc(held, is) || slices.ContainsFunc(failed, is) {
+			notAsked = append(notAsked, id)
+			continue
+		}
+		ask = append(ask, id)
+	}
+	if len(ask) > 0 {
+		closed, remaining = polite(ask, politeclose.Grace)
+	}
+	return closed, remaining, notAsked, err
 }
 
 // act does do to the entries of group (only those only accepts, when not
-// nil), through the ProcessControl of each entry (doOn).
-func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func(sysapi.ProcessControl, sysapi.ProcID) error) (done int, err error) {
+// nil), through the ProcessControl of each entry (doOn). failed are the
+// processes whose action failed (their entries stay).
+func (f *Freezer) act(group, what string, only func(Entry) bool, do func(sysapi.ProcessControl, sysapi.ProcID) error) (done int, failed []sysapi.ProcID, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var errs []error
 	changed := false
 	kept := f.entries[:0:0]
 	for _, e := range f.entries {
-		if e.Group != group || f.isHeld(e.ID) || only != nil && !only(e.ID) {
+		if e.Group != group || f.isHeld(e.ID) || only != nil && !only(e) {
 			kept = append(kept, e)
 			continue
 		}
@@ -409,6 +441,7 @@ func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func
 			changed = true
 		default:
 			kept = append(kept, e)
+			failed = append(failed, e.ID)
 			errs = append(errs, aerr)
 		}
 	}
@@ -419,9 +452,9 @@ func (f *Freezer) act(group, what string, only func(sysapi.ProcID) bool, do func
 		}
 	}
 	if len(errs) > 0 {
-		return done, fmt.Errorf("freezer: %s group %q: %w", what, group, errors.Join(errs...))
+		return done, failed, fmt.Errorf("freezer: %s group %q: %w", what, group, errors.Join(errs...))
 	}
-	return done, nil
+	return done, nil, nil
 }
 
 // doOn does do to e: through the helper for an entry via "helper" while the
@@ -519,8 +552,9 @@ type GiveUpResult struct {
 
 // GiveUp applies the give-up policy to the journal at journalPath when the
 // daemon cannot come back: with keepFrozen false every journaled process is
-// terminated (on its verified handle, never resumed); with keepFrozen true
-// none is touched. Whatever stays frozen afterwards is written to
+// terminated (on its verified handle, never resumed), except one marked
+// pending (a polite close asked it, D6), which stays frozen; with
+// keepFrozen true none is touched. Whatever stays frozen afterwards is written to
 // markerPath for the UI. Without journal entries nothing is done.
 func GiveUp(pc sysapi.ProcessControl, journalPath, markerPath string, keepFrozen bool, now time.Time) (GiveUpResult, error) {
 	f, err := New(pc, journalPath)
@@ -570,7 +604,9 @@ func (f *Freezer) closeEvery() (closed int, errs []error) {
 // every journaled process is terminated while frozen (on its verified
 // handle, never resumed), gone or reused ones are dropped without action,
 // and then the journal file is removed whatever the outcome, since nothing
-// will adopt it any more. It returns how many processes it terminated and
+// will adopt it any more. A process marked pending (a polite close asked
+// it, D6) is never terminated: it is resumed instead, since nothing would
+// ever resume it once the journal is gone. It returns how many processes it terminated and
 // the failures. Without a journal nothing is done.
 func CloseAll(pc sysapi.ProcessControl, journalPath string) (closed int, err error) {
 	f, err := New(pc, journalPath)
@@ -584,6 +620,11 @@ func CloseAll(pc sysapi.ProcessControl, journalPath string) (closed int, err err
 		return 0, nil
 	}
 	closed, errs := f.closeEvery()
+	for g := range f.Frozen() {
+		if _, _, err := f.act(g, "resume", func(e Entry) bool { return e.Pending }, sysapi.ProcessControl.Resume); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := os.Remove(journalPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, fmt.Errorf("freezer: remove the journal: %w", err))
 	}

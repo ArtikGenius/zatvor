@@ -805,7 +805,7 @@ func (m *Manager) QuitBlocks() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				j.closed, j.remaining, j.err = m.d.Freezer.ClosePolitely(j.g.cfg.ID, j.ids)
+				j.closed, j.remaining, _, j.err = m.d.Freezer.ClosePolitely(j.g.cfg.ID, j.ids)
 			}()
 		}
 		wg.Wait()

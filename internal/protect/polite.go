@@ -84,7 +84,7 @@ func (m *Manager) closePolitely(g *group, now time.Time) {
 	names, reason := g.runningNames(m.cat), g.fsm.View().Reason
 	m.d.Logf("protect: group %q: asking %d processes to close", g.cfg.ID, len(ids))
 	go func() {
-		closed, remaining, err := m.d.Freezer.ClosePolitely(g.cfg.ID, ids)
+		closed, remaining, _, err := m.d.Freezer.ClosePolitely(g.cfg.ID, ids)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.politeDone(g, closed, remaining, err, names, reason)
