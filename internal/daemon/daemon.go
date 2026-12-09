@@ -90,11 +90,11 @@ const (
 
 // Options configure Run.
 type Options struct {
-	Dirs       appdir.Dirs
-	Mode       safemode.Mode
+	Dirs appdir.Dirs
+	Mode safemode.Mode
 	// LiveBuild: the binary was linked as an MSI build (safemode.LiveBuild).
 	// On Windows it passes the live gate without ZATVOR_ALLOW_LIVE=1.
-	LiveBuild bool
+	LiveBuild  bool
 	XrayPath   string // the Xray binary
 	BundledGeo string // the bundled geo directory (tools/geofetch output)
 	Version    string
@@ -467,6 +467,7 @@ func (d *daemon) startProtection(ctx context.Context, done chan struct{}, b *bac
 		ExitsPath:  filepath.Join(o.Dirs.Data, protect.ExitsFile),
 		RunsPath:   RunsFileFor(o.Dirs, o.Mode),
 		DevToolsOn: b.devOn.Load,
+		Blocker:    b.NetBlocker(),
 		NetwatchOK: func() bool { return d.netwatchState() != netwatchPending && d.netwatchState() != netwatchUnavailable },
 		OnChange:   func(v protect.View) { b.fan.publish(api.ProtectionEvent(v)) },
 		Logf:       d.logf,
@@ -646,6 +647,12 @@ func (d *daemon) checkDiscovery(srv *api.Server) {
 
 func (d *daemon) shutdown(b *backend, srv *api.Server, stopSvc context.CancelFunc, svcDone <-chan struct{},
 	gs *guardedStore, stopPump context.CancelFunc, pumpDone <-chan struct{}, sys *system) {
+	if d.userQuit && b.prot != nil {
+		// D4: OnQuit decides for the cut groups, every other block is
+		// lifted; before the frozen apps are settled below, so a resumed
+		// app has its network back.
+		b.prot.QuitBlocks()
+	}
 	if d.stopProtection != nil {
 		d.stopProtection()
 	}
@@ -754,8 +761,8 @@ type system struct {
 	procs sysapi.ProcessControl
 	// net blocks apps' network through the privileged helper: the helper
 	// client live (helper is the same value), the safe-mode Recorder
-	// otherwise. Nothing uses it yet (the protection manager takes it
-	// later); the daemon only owns its life and publishes its status.
+	// otherwise. The protection manager blocks through it (Deps.Blocker);
+	// the daemon owns its life and publishes its status.
 	net    sysapi.NetBlocker
 	helper *client.Client // nil in safe mode and with a hook
 }
