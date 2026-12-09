@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -20,8 +21,7 @@ import (
 	"github.com/ArtikGenius/zatvor/internal/systest"
 )
 
-// TestDiagnoseMatch is a diagnostic (it runs first: its file sorts before
-// wfp_systemtest_test.go). It logs, as "DIAG" lines, how the blocked copy's
+// TestDiagnoseMatch is a diagnostic. It logs, as "DIAG" lines, how the blocked copy's
 // path is spelled (as given, long, short), the app ID WFP computes for each
 // form, the kernel's image name of a running copy, and then, one filter at a
 // time in our sublayer, which conditions actually block the copy's connect
@@ -34,9 +34,23 @@ import (
 //
 // It fails only on setup errors and when even the port-only filter does not
 // block (then nothing of ours can work).
+//
+// It is opt-in (ZATVOR_WFP_DIAG=1; ruling R4-2): its job, finding that the
+// kernel keeps the as-launched spelling of the image path, is done.
 func TestDiagnoseMatch(t *testing.T) {
 	systest.Require(t)
+	if os.Getenv("ZATVOR_WFP_DIAG") != "1" {
+		t.Skip("diagnostic; set ZATVOR_WFP_DIAG=1 to run")
+	}
 	r := newRig(t)
+	// newRig cleaned up our provider and sublayer; the diagnostic filters
+	// need them, so add them (through the production path).
+	r.e.mu.Lock()
+	err := r.e.ensure()
+	r.e.mu.Unlock()
+	if err != nil {
+		t.Fatalf("add provider and sublayer: %v", err)
+	}
 	diag := func(format string, a ...any) { t.Logf("DIAG "+format, a...) }
 
 	given := r.copy

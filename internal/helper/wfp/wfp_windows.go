@@ -324,6 +324,11 @@ var errNoFile = errors.New("no such executable")
 // (read off the app ID of the long form, and spelled in its case).
 // Duplicates are dropped.
 //
+// Confirmed on CI (run 48213720768): the kernel's image name of a running
+// copy is the as-launched spelling (\device\harddiskvolume3\users\
+// runner~1\...\x.exe, 8.3 components included), not the long form the API
+// returns for it, so a filter on the long form alone never matched.
+//
 // A missing file or directory gives errNoFile; any other failure is an
 // error (the caller fails closed).
 func appIDs(path string) ([]string, error) {

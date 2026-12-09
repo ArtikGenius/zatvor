@@ -151,7 +151,11 @@ func TestEveryFilterIsOurUsers(t *testing.T) {
 	if len(fs) != len(rs)*len(r.ids) {
 		t.Fatalf("%d filters, want %d (%d rules x %d app IDs)", len(fs), len(rs)*len(r.ids), len(rs), len(r.ids))
 	}
-	want, _ := UserSDDL(r.sid)
+	wantSDDL, err := UserSDDL(r.sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := daclACEs(t, wantSDDL)
 	for _, f := range fs {
 		if f.Sublayer != windows.GUID(SublayerID) {
 			t.Errorf("filter %s is in sublayer %s", f.ID, f.Sublayer)
@@ -166,8 +170,10 @@ func TestEveryFilterIsOurUsers(t *testing.T) {
 				}
 			case windows.GUID(wf.FieldALEUserID):
 				user++
-				if c.SDDL != want {
-					t.Errorf("filter %s: user condition %q, want %q", f.ID, c.SDDL, want)
+				// Compared by SID value and mask: Windows renders some SIDs
+				// as aliases (the built-in Administrator as LA).
+				if got := daclACEs(t, c.SDDL); !slices.Equal(got, want) {
+					t.Errorf("filter %s: user condition %q has ACEs %v, want %v (%q)", f.ID, c.SDDL, got, want, wantSDDL)
 				}
 			}
 		}
@@ -175,6 +181,31 @@ func TestEveryFilterIsOurUsers(t *testing.T) {
 			t.Errorf("filter %s: %d app ID and %d user conditions, want 1 and 1", f.ID, app, user)
 		}
 	}
+}
+
+// daclACEs returns the ACEs of the DACL of the security descriptor sddl as
+// "type:flags:mask:SID" strings, in order, the SID in its S-1-... form
+// (windows.SID.String), whatever alias the SDDL used for it.
+func daclACEs(t *testing.T, sddl string) []string {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("parse SDDL %q: %v", sddl, err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		t.Fatalf("DACL of %q: %v", sddl, err)
+	}
+	var out []string
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			t.Fatalf("GetAce %d of %q: %v", i, sddl, err)
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		out = append(out, fmt.Sprintf("%d:%d:%#x:%s", ace.Header.AceType, ace.Header.AceFlags, ace.Mask, sid.String()))
+	}
+	return out
 }
 
 // TestOtherUserNotBlocked runs the blocked copy as SYSTEM (a scheduled
