@@ -1,6 +1,7 @@
 package protect
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -388,4 +389,65 @@ func TestPoliteLeftoverNeverTerminated(t *testing.T) {
 			t.Fatalf("terminated %d times after it was asked to close", n)
 		}
 	})
+}
+
+// Findings r1 M1: a process whose resume failed is not asked to close and
+// is not shown as asked (close_pending): it stays frozen and cut, and the
+// next close of the group tries it again.
+func TestPoliteFailedResumeNotAsked(t *testing.T) {
+	blk := &fakeBlocker{}
+	h := newHarness(t, onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemBlockFreeze), withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	if h.ctl.get(h.ctl.suspends, 100) != 1 {
+		t.Fatal("setup: not frozen")
+	}
+	h.ctl.mu.Lock()
+	h.ctl.failResume = map[int]error{100: errors.New("boom")}
+	h.ctl.mu.Unlock()
+	if err := h.m.CloseNow("claude"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitPolite("claude", 0)
+	if n := len(h.polite.calls()); n != 0 {
+		t.Fatalf("asked %v though its resume failed", h.polite.calls())
+	}
+	if frozen := h.m.d.Freezer.Frozen()["claude"]; len(frozen) != 1 {
+		t.Fatalf("frozen %v, want it to stay frozen", frozen)
+	}
+	if g := h.group("claude"); g.Apps[0].Status == StatusClosePending || g.Apps[0].Status == StatusClosed {
+		t.Fatalf("shown as asked: %+v", g)
+	}
+	h.ctl.mu.Lock()
+	h.ctl.failResume = nil
+	h.ctl.mu.Unlock()
+	h.run(2 * time.Minute) // the close timer of the re-armed group
+	h.waitPolite("claude", 1)
+	if got := askedPIDs(h.polite.calls()[0]); !slices.Equal(got, []int{100}) {
+		t.Fatalf("asked %v", got)
+	}
+	if h.ctl.get(h.ctl.closes, 100) != 0 {
+		t.Fatal("terminated")
+	}
+}
+
+// Findings r1 M1, quit: a process the quit's polite close could not resume
+// is not asked, stays frozen and keeps the group's cut.
+func TestQuitPoliteNotAskedKeepsCut(t *testing.T) {
+	blk := &fakeBlocker{}
+	p := onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemBlockFreeze)
+	p.OnQuit = settings.OnQuitClose
+	h := newHarness(t, p, withBlocker(blk))
+	h.tbl.set(proc(100, claudeExe))
+	cutByTunnelLoss(t, h)
+	h.ctl.mu.Lock()
+	h.ctl.failResume = map[int]error{100: errors.New("boom")}
+	h.ctl.mu.Unlock()
+	h.m.QuitBlocks()
+	if n := len(h.polite.calls()); n != 0 || h.ctl.get(h.ctl.closes, 100) != 0 {
+		t.Fatalf("asked %v, terminated %d", h.polite.calls(), h.ctl.get(h.ctl.closes, 100))
+	}
+	if bs, _ := blk.last(); levelIn(bs, "claude") != hrules.LevelCut {
+		t.Fatalf("the cut was lifted over a frozen process: %+v", bs)
+	}
 }

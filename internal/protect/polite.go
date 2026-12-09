@@ -84,17 +84,17 @@ func (m *Manager) closePolitely(g *group, now time.Time) {
 	names, reason := g.runningNames(m.cat), g.fsm.View().Reason
 	m.d.Logf("protect: group %q: asking %d processes to close", g.cfg.ID, len(ids))
 	go func() {
-		closed, remaining, _, err := m.d.Freezer.ClosePolitely(g.cfg.ID, ids)
+		closed, remaining, notAsked, err := m.d.Freezer.ClosePolitely(g.cfg.ID, ids)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.politeDone(g, closed, remaining, err, names, reason)
+		m.politeDone(g, closed, remaining, notAsked, err, names, reason)
 	}()
 }
 
 // politeDone takes the outcome of g's polite close (with the lock held).
 // What remains stays running and cut (g.pending); a Close that came in the
 // meantime runs now.
-func (m *Manager) politeDone(g *group, closed, remaining []sysapi.ProcID, err error, names []string, reason string) {
+func (m *Manager) politeDone(g *group, closed, remaining, notAsked []sysapi.ProcID, err error, names []string, reason string) {
 	g.closing = false
 	if !slices.Contains(m.groups, g) {
 		return // the group was removed meanwhile
@@ -103,6 +103,7 @@ func (m *Manager) politeDone(g *group, closed, remaining []sysapi.ProcID, err er
 	if err != nil {
 		m.d.Logf("protect: group %q: polite close: %v", g.cfg.ID, err)
 	}
+	m.notAsked(g, notAsked)
 	g.closed = addIDs(g.closed, closed...)
 	g.closed = addIDs(g.closed, remaining...)
 	g.pending = slices.Clone(remaining)
@@ -120,6 +121,20 @@ func (m *Manager) politeDone(g *group, closed, remaining []sysapi.ProcID, err er
 		m.closeGroup(g, now)
 	}
 	m.changed()
+}
+
+// notAsked takes back what a polite close of g did not ask (its resume
+// failed, or its entry is held): it stays frozen and cut, leaves g.closed
+// and so is not shown as asked, and the group's automaton owns it again
+// (the next close tries it once more).
+func (m *Manager) notAsked(g *group, ids []sysapi.ProcID) {
+	if len(ids) == 0 {
+		return
+	}
+	m.d.Logf("protect: group %q: %d processes could not be resumed to be asked to close; they stay frozen", g.cfg.ID, len(ids))
+	g.closed = slices.DeleteFunc(g.closed, func(id sysapi.ProcID) bool {
+		return slices.ContainsFunc(ids, func(x sysapi.ProcID) bool { return sameID(x, id) })
+	})
 }
 
 // addIDs adds the ids that to does not hold yet.
