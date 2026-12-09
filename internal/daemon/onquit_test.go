@@ -267,3 +267,27 @@ func TestQuitSettlesBlocks(t *testing.T) {
 		})
 	}
 }
+
+// D6 (task 7 findings r1 I1): a process a polite close asked, frozen again
+// while the cut was in doubt (journal mark pending), is never terminated by
+// the quit settle: it stays frozen and journaled; the others close.
+func TestSettleOnQuitNeverTerminatesPending(t *testing.T) {
+	c := &recControl{}
+	path := frozenJournal(t, c)
+	fz, err := freezer.New(c, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := ptable.Proc{ID: sysapi.ProcID{PID: 103, Created: time.Unix(1_700_000_000, 0)}, PPID: 1, Image: `C:\Apps\x.exe`}
+	fz.FreezePending("a", []ptable.Proc{asked})
+	c.mu.Lock()
+	c.calls = nil
+	c.mu.Unlock()
+	settleFrozenOnQuit(c, nil, path, settings.Protection{OnQuit: "close"}, func(string, ...any) {})
+	if got := c.got(); !slices.Equal(got, []string{"terminate 101", "terminate 102", "terminate 201"}) {
+		t.Fatalf("calls %v", got)
+	}
+	if es, _ := freezer.Load(path); len(es) != 1 || es[0].ID.PID != 103 || !es[0].Pending {
+		t.Fatalf("journal %+v", es)
+	}
+}

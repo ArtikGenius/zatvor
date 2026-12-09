@@ -935,10 +935,15 @@ func (g *group) fresh() []ptable.Proc {
 // failed list, failed ones (WhyError) get their next retry, elevated ones
 // are remembered. allFailed: something failed and nothing was frozen.
 func (m *Manager) freeze(g *group, procs []ptable.Proc, now time.Time) (frozen []sysapi.ProcID, allFailed bool) {
+	return m.freezeWith(m.d.Freezer.Freeze, g, procs, now)
+}
+
+// freezeWith is freeze through fz (Freezer.Freeze or FreezePending).
+func (m *Manager) freezeWith(fz func(string, []ptable.Proc) ([]sysapi.ProcID, []freezer.NotProtected), g *group, procs []ptable.Proc, now time.Time) (frozen []sysapi.ProcID, allFailed bool) {
 	if len(procs) == 0 {
 		return nil, false
 	}
-	frozen, np := m.d.Freezer.Freeze(g.cfg.ID, procs)
+	frozen, np := fz(g.cfg.ID, procs)
 	for _, id := range frozen {
 		if i := g.failedAt(id); i >= 0 {
 			g.failed = slices.Delete(g.failed, i, i+1)

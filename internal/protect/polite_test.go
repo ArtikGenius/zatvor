@@ -332,3 +332,60 @@ func TestPoliteLeftoverProtectedAgain(t *testing.T) {
 		t.Fatalf("suspends %d: the leftover was not frozen on the next problem", h.ctl.get(h.ctl.suspends, 100))
 	}
 }
+
+// leftoverFrozen: claude (100) did not close politely, then the helper
+// stopped, so the leftover was frozen (fail closed).
+func leftoverFrozen(t *testing.T, h *harness, blk *fakeBlocker) {
+	t.Helper()
+	h.polite.mu.Lock()
+	h.polite.remain[100] = true
+	h.polite.mu.Unlock()
+	if err := h.m.CloseNow("claude"); err != nil {
+		t.Fatal(err)
+	}
+	h.waitPolite("claude", 1)
+	before := h.ctl.get(h.ctl.suspends, 100)
+	blk.set(func(f *fakeBlocker) { f.state = sysapi.StatusStopped })
+	h.run(scanFast)
+	if n := h.ctl.get(h.ctl.suspends, 100); n != before+1 {
+		t.Fatalf("setup: suspends %d, want %d", n, before+1)
+	}
+}
+
+// D6 (findings r1 I1): what a polite close asked is never terminated, also
+// once it was frozen again because the cut was in doubt: not by a quit
+// "close", not by a later close of the group (the close timer), not by the
+// quit settle of the freeze journal.
+func TestPoliteLeftoverNeverTerminated(t *testing.T) {
+	t.Run("quit close", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		p := tunnelMode(pathGroup("claude", claudeExe))
+		p.OnQuit = settings.OnQuitClose
+		h := newHarness(t, p, withBlocker(blk))
+		h.tbl.set(proc(100, claudeExe))
+		cutByTunnelLoss(t, h)
+		leftoverFrozen(t, h, blk)
+		blk.set(func(f *fakeBlocker) { f.state = sysapi.StatusOK })
+		h.m.QuitBlocks()
+		if n := h.ctl.get(h.ctl.closes, 100); n != 0 {
+			t.Fatalf("terminated %d times after it was asked to close", n)
+		}
+	})
+	t.Run("close timer", func(t *testing.T) {
+		blk := &fakeBlocker{}
+		h := newHarness(t, onProblem(tunnelMode(pathGroup("claude", claudeExe)), settings.OnProblemBlockFreeze), withBlocker(blk))
+		h.tbl.set(proc(100, claudeExe))
+		cutByTunnelLoss(t, h)
+		leftoverFrozen(t, h, blk)
+		// A new process re-arms the group; without a cut its close is the
+		// stage 2 one.
+		h.tbl.add(kid(102, `C:\Apps\Claude\resources\helper.exe`))
+		h.run(2 * time.Minute)
+		if h.ctl.get(h.ctl.closes, 102) != 1 {
+			t.Fatalf("setup: the new process was not closed (closes %d)", h.ctl.get(h.ctl.closes, 102))
+		}
+		if n := h.ctl.get(h.ctl.closes, 100); n != 0 {
+			t.Fatalf("terminated %d times after it was asked to close", n)
+		}
+	})
+}

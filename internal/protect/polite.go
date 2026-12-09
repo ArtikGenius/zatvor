@@ -139,8 +139,9 @@ func (g *group) isPending(id sysapi.ProcID) bool {
 
 // holdPending keeps what a polite close left running (g.pending) under the
 // cut, fail closed: while the confirmed cut does not cover one of them (the
-// helper failed or stopped) it is frozen, and it is resumed once the cut
-// covers it again. Only while the group is closed or suspect; what leaves
+// helper failed or stopped) it is frozen, marked pending in the journal so
+// that it is never terminated, and it is resumed once the cut covers it
+// again. Only while the group is closed or suspect; what leaves
 // that episode is settled by endPending.
 func (m *Manager) holdPending(g *group, now time.Time) {
 	if len(g.pending) == 0 || g.closing {
@@ -168,7 +169,9 @@ func (m *Manager) holdPending(g *group, now time.Time) {
 	}
 	if len(freeze) > 0 {
 		m.d.Logf("protect: group %q: the cut no longer covers what did not close; frozen", g.cfg.ID)
-		m.freeze(g, freeze, now)
+		// Marked pending in the journal: it was asked to close, so no
+		// terminate (a later close, a quit, a give-up) ever touches it (D6).
+		m.freezeWith(m.d.Freezer.FreezePending, g, freeze, now)
 	}
 	if len(thaw) > 0 {
 		if err := m.d.Freezer.ResumeOnly(g.cfg.ID, thaw...); err != nil {

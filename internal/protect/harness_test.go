@@ -116,6 +116,7 @@ type fakeControl struct {
 	suspends, resumes, closes map[int]int
 	calls                     []string
 	failSuspend               map[int]error
+	failResume                map[int]error
 }
 
 func newControl() *fakeControl {
@@ -135,7 +136,7 @@ func (c *fakeControl) Resume(id sysapi.ProcID) error {
 	defer c.mu.Unlock()
 	c.resumes[id.PID]++
 	c.calls = append(c.calls, "resume")
-	return nil
+	return c.failResume[id.PID]
 }
 
 func (c *fakeControl) Terminate(id sysapi.ProcID) error {
